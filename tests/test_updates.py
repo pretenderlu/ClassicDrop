@@ -76,6 +76,8 @@ class CheckTests(unittest.TestCase):
         request = opened.call_args.args[0]
         self.assertEqual(request.full_url, "https://api.github.com/repos/pretenderlu/ClassicDrop/releases/latest")
         self.assertEqual(request.get_header("User-agent"), f"ClassicDrop/{__version__}")
+        import ssl
+        self.assertIsInstance(opened.call_args.kwargs.get("context"), ssl.SSLContext)
         if system.MAC:
             # macOS is never offered the Windows installer; the release page opens instead.
             self.assertEqual((info.version, info.download_url, info.installer_name, info.size, info.sha256,

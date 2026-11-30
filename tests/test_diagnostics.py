@@ -126,5 +126,57 @@ class DiagnosticsTests(unittest.TestCase):
         for secret in ("0011223344556677", "ZZ1234567AB", "SN987654321", "小明的 iPod"):
             self.assertNotIn(secret, text)
 
+    def test_friendly_error_translates_os_network_format_and_preserves_custom_messages(self):
+        import errno
+        import socket
+        import ssl
+        from urllib.error import HTTPError, URLError
+        from PIL import UnidentifiedImageError
+
+        def win_err(err_no, text, filename, winerror):
+            err = OSError(err_no, text, filename)
+            err.winerror = winerror
+            return err
+
+        # WinError 1005: Mac-formatted (HFS+) iPod on Windows
+        mac_vol = win_err(errno.EINVAL, "此卷不包含可识别的文件系统", r"H:\iPod_Control\iTunes\iTunesDB", 1005)
+        msg = diagnostics.friendly_error(mac_vol)
+        self.assertIn("H:", msg)
+        self.assertIn("Macintosh", msg)
+        self.assertIn("不要点击 Windows 弹出的「格式化」", msg)
+        self.assertNotIn("WinError 1005", msg)
+
+        # Common disk / sharing / disconnect / permission errors
+        disk_full = OSError(errno.ENOSPC, "No space left on device")
+        self.assertIn("磁盘空间不足", diagnostics.friendly_error(disk_full))
+
+        in_use = win_err(errno.EACCES, "being used", r"H:\iPod_Control\iTunes\iTunesDB", 32)
+        self.assertIn("正被其他程序占用", diagnostics.friendly_error(in_use))
+        self.assertIn("iTunesDB", diagnostics.friendly_error(in_use))
+
+        not_ready = win_err(errno.EIO, "device not ready", r"H:\\", 21)
+        self.assertIn("可能已断开连接", diagnostics.friendly_error(not_ready))
+
+        # Network & SSL errors
+        self.assertIn("网络连接超时", diagnostics.friendly_error(URLError(TimeoutError("timed out"))))
+        self.assertIn("安全连接", diagnostics.friendly_error(URLError(ssl.SSLError("cert verify failed"))))
+        self.assertIn("无法解析服务器地址", diagnostics.friendly_error(URLError(socket.gaierror("getaddrinfo failed"))))
+        self.assertIn("HTTP 503", diagnostics.friendly_error(HTTPError("https://x", 503, "err", {}, None)))
+
+        # Format / image / raw FFmpeg dump cleanup
+        self.assertIn("无法识别这张图片", diagnostics.friendly_error(UnidentifiedImageError("bad image")))
+        raw_ffmpeg = ValueError("020. song.flac\n处理音频失败。\n[alac @ 0x12760d0d0] invalid samples per frame: 0")
+        cleaned = diagnostics.friendly_error(raw_ffmpeg)
+        self.assertIn("020. song.flac", cleaned)
+        self.assertIn("处理音频失败", cleaned)
+        self.assertNotIn("0x12760d0d0", cleaned)
+
+        # Already-human custom errors pass through verbatim
+        self.assertEqual(diagnostics.friendly_error(ValueError("这个 GUID 与当前曲库校验不匹配。")),
+                         "这个 GUID 与当前曲库校验不匹配。")
+        self.assertEqual(diagnostics.friendly_error(OSError("offline")), "offline")
+        self.assertIn("division by zero", diagnostics.friendly_error(ZeroDivisionError("division by zero")))
+
+
 if __name__ == "__main__":
     unittest.main()

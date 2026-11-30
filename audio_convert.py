@@ -807,7 +807,7 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                 elif needs_48k_alac(audio):
                     formats[item] = "alac-48"
             except Exception as exc:
-                raise ValueError(f"{item.name}\n{exc}") from exc
+                raise ValueError(f"{item.name}\n{diagnostics.friendly_error(exc)}") from exc
     if not any(formats.get(p, "copy") != "copy" for p in files) and not any(s.needs_copy for s in reviewed.values()):
         yield files
         return
@@ -849,5 +849,5 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                 output.append(dest)
             except Exception as exc:
                 err_name = song.display_name if song else source.name
-                raise ValueError(f"{err_name}\n{exc}") from exc
+                raise ValueError(f"{err_name}\n{diagnostics.friendly_error(exc)}") from exc
         yield output

@@ -178,6 +178,69 @@ class TransferTests(unittest.TestCase):
         self.assertEqual((other.writable, other.readonly_reason, other.signature_scheme), (False, "unsupported_signature", 9))
         self.assertIn("不支持的签名", readonly_message(other))
 
+    def test_invalid_usb_serial_mac_ipod_plist_and_windows_scsi_guid_fallback(self):
+        from datetime import datetime, timezone
+        import library
+        import system
+        from library import readonly_explanation, readonly_message
+
+        info = self.root / "iPod_Control/Device/SysInfoExtended"
+        info.unlink()
+        short_usb = ("DISK:disk4", r"USB\VID_05AC&PID_1261\0000005BCD15")
+        plist_file = self.site / "com.apple.iPod.plist"
+
+        # 1. Apple iPod USB with truncated 12-char serial and no fallback -> invalid_usb_serial (not no_apple_usb).
+        with patch.object(system, "is_volume_root", return_value=True), \
+                patch.object(system, "volume_ids", return_value=short_usb), \
+                patch.object(system, "MAC", True), \
+                patch.object(system, "WINDOWS", False), \
+                patch.object(library, "_mac_ipod_plist_path", return_value=plist_file):
+            dev = Device.open(self.root)
+            self.assertIn("com.apple.iPod.plist", readonly_explanation(dev))
+        self.assertEqual((dev.writable, dev.readonly_reason, dev.guid_candidates), (False, "invalid_usb_serial", 0))
+        self.assertIn("不是 16 位 GUID", readonly_message(dev))
+
+        # 2. macOS com.apple.iPod.plist with only an unrelated device must NOT cause a false guid_mismatch.
+        plist_file.write_bytes(plistlib.dumps({
+            "Devices": {
+                "1122334455667788": {"ID": "1122334455667788", "Connected": datetime(2026, 11, 29, tzinfo=timezone.utc)},
+            }
+        }))
+        with patch.object(system, "is_volume_root", return_value=True), \
+                patch.object(system, "volume_ids", return_value=short_usb), \
+                patch.object(system, "MAC", True), \
+                patch.object(system, "WINDOWS", False), \
+                patch.object(library, "_mac_ipod_plist_path", return_value=plist_file):
+            still_ro = Device.open(self.root)
+        self.assertEqual((still_ro.writable, still_ro.readonly_reason), (False, "invalid_usb_serial"))
+
+        # 3. macOS com.apple.iPod.plist containing the real matching 16-hex GUID unlocks writable automatically.
+        plist_file.write_bytes(plistlib.dumps({
+            "Devices": {
+                "1122334455667788": {"ID": "1122334455667788", "Connected": datetime(2025, 1, 1, tzinfo=timezone.utc)},
+                GUID.hex().upper(): {"ID": GUID.hex().upper(), "Connected": datetime(2026, 11, 30, tzinfo=timezone.utc)},
+            }
+        }))
+        with patch.object(system, "is_volume_root", return_value=True), \
+                patch.object(system, "volume_ids", return_value=short_usb), \
+                patch.object(system, "MAC", True), \
+                patch.object(system, "WINDOWS", False), \
+                patch.object(library, "_mac_ipod_plist_path", return_value=plist_file):
+            unlocked = Device.open(self.root)
+        self.assertTrue(unlocked.writable)
+        self.assertEqual(unlocked.guid, GUID)
+
+        # 4. Windows SCSI SysInfoExtended fallback also rescues truncated USB serials automatically.
+        scsi_xml = plistlib.dumps({"FireWireGUID": GUID.hex().upper(), "ModelNumStr": "MC293"})
+        with patch.object(system, "is_volume_root", return_value=True), \
+                patch.object(system, "volume_ids", return_value=short_usb), \
+                patch.object(system, "WINDOWS", True), \
+                patch.object(system, "MAC", False), \
+                patch.object(system, "scsi_sysinfo", return_value=scsi_xml):
+            win_unlocked = Device.open(self.root)
+        self.assertTrue(win_unlocked.writable)
+        self.assertEqual(win_unlocked.guid, GUID)
+
     def test_interruption_before_and_after_commit(self):
         files = [self.audio, FIXTURES / "aac.m4a"]
         def crash(message):

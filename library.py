@@ -15,6 +15,7 @@ from device_identity import device_secrets, identify, read_device_files
 from audio_convert import MAX_ALAC_RATE, lossless_profile, needs_48k_alac, source_audio, source_tags, tag_text
 
 import cpuarch
+import diagnostics
 import shuffle_db
 import system
 cpuarch.import_wasmtime()  # under ARM64 emulation platform.machine() reports the host, not the x64 process
@@ -89,24 +90,80 @@ def _guid(value):
     return None
 
 
+def _plist_guids(data):
+    if not data:
+        return
+    if not data.startswith(b"bplist"):
+        data = data.strip(b"\x00\r\n ")
+    try:
+        parsed = plistlib.loads(data)
+    except (ValueError, TypeError, ExpatError, plistlib.InvalidFileException):
+        return
+    if not isinstance(parsed, dict):
+        return
+    for key, value in parsed.items():
+        if str(key).strip().lower() in ("firewireguid", "firewireid"):
+            yield _guid(value)
+
+
+def _mac_ipod_plist_path():
+    return Path.home() / "Library/Preferences/com.apple.iPod.plist"
+
+
+def _mac_ipod_plist_guids():
+    """Read previously synced 16-hex iPod GUIDs from macOS's com.apple.iPod.plist.
+
+    Some iPod classic units report a truncated 12-char USB serial over macOS USB while Finder stores
+    their real 16-hex FireWireGUID here. Every candidate is still cryptographically verified against iTunesDB.
+    """
+    if not system.MAC:
+        return
+    path = _mac_ipod_plist_path()
+    try:
+        if not path.is_file() or not 0 < path.stat().st_size <= 4 * 1024 * 1024:
+            return
+        parsed = plistlib.loads(path.read_bytes())
+    except (OSError, ValueError, TypeError, ExpatError, plistlib.InvalidFileException):
+        return
+    devices = parsed.get("Devices") if isinstance(parsed, dict) else None
+    if not isinstance(devices, dict):
+        return
+    # Try the most recently connected iPod first.
+    def sort_key(pair):
+        info = pair[1] if isinstance(pair[1], dict) else {}
+        connected = info.get("Connected")
+        return getattr(connected, "timestamp", lambda: 0.0)()
+    for key, info in sorted(devices.items(), key=sort_key, reverse=True):
+        if isinstance(info, dict):
+            yield _guid(info.get("ID"))
+            yield _guid(info.get("FireWireGUID"))
+        yield _guid(key)
+
+
+def _scsi_guids(root, usb_instance):
+    if not (system.WINDOWS and usb_instance and system.is_volume_root(root)):
+        return
+    try:
+        data = system.scsi_sysinfo(root.drive)
+    except OSError:
+        return
+    yield from _plist_guids(data)
+
+
 def _device_guids(root, disk_ids, files=None):
     raw_files = read_device_files(root, inside) if files is None else files
     for name in ("SysInfoExtended", "SysInfo"):
         data = raw_files.get(name)
         if not data:
             continue
-        if not data.startswith(b"bplist"):
-            data = data.strip(b"\x00\r\n ")
         if name == "SysInfoExtended":
-            try:
-                pairs = plistlib.loads(data).items()
-            except (ValueError, TypeError, AttributeError, ExpatError, plistlib.InvalidFileException):
-                continue
+            yield from _plist_guids(data)
         else:
-            pairs = (line.split(":", 1) for line in data.decode("utf-8", "replace").splitlines() if ":" in line)
-        for key, value in pairs:
-            if key.strip().lower() in ("firewireguid", "firewireid"):
-                yield _guid(value)
+            for line in data.decode("utf-8", "replace").splitlines():
+                if ":" in line:
+                    key, value = line.split(":", 1)
+                    if key.strip().lower() in ("firewireguid", "firewireid"):
+                        yield _guid(value)
 
     for value in disk_ids:
         yield _guid(value.split("\\")[-1].split("&")[0])
@@ -349,8 +406,19 @@ class Device:
         profile = identify(root, usb_instance, files=files)
         db_relative, original, library, is_cdb, synthesized_db = _open_database_file(root, shuf)
         scheme = int.from_bytes(original[48:50], "little")
-        raw_candidates = (_guid(manual_guid),) if manual_guid else _device_guids(root, disk_ids, files)
-        candidates = tuple(dict.fromkeys(g for g in raw_candidates if g))
+        direct_raw = (_guid(manual_guid),) if manual_guid else _device_guids(root, disk_ids, files)
+        direct_candidates = tuple(dict.fromkeys(g for g in direct_raw if g))
+
+        def all_candidates():
+            yield from direct_candidates
+            if manual_guid:
+                return
+            seen = set(direct_candidates)
+            for source in (_scsi_guids(root, usb_instance), _mac_ipod_plist_guids()):
+                for candidate in source:
+                    if candidate and candidate not in seen:
+                        seen.add(candidate)
+                        yield candidate
 
         shuffle_version = shuf[1] if shuf is not None else 0
         uses_sqlite = is_cdb
@@ -387,40 +455,42 @@ class Device:
 
         # Verify GUID & signing material for signed models.
         if checksum is WriteChecksum.NONE:
-            guid = candidates[0] if candidates else None
+            guid = direct_candidates[0] if direct_candidates else None
         elif not reason:
             if checksum is WriteChecksum.HASH58:
-                guid = next((g for g in candidates if verify_hash58(original, g)), None)
+                guid = next((g for g in all_candidates() if verify_hash58(original, g)), None)
             elif checksum is WriteChecksum.HASHAB:
-                guid = next((g for g in candidates if verify_hashab(original, g)), None)
+                guid = next((g for g in all_candidates() if verify_hashab(original, g)), None)
             elif checksum is WriteChecksum.HASH72:
-                guid = next((g for g in candidates if verify_hash58(original, g)), None)
+                guid = next((g for g in all_candidates() if verify_hash58(original, g)), None)
                 if guid is not None:
                     hash72_material = _recover_hash72(root, original, guid, scheme)
                     if hash72_material is None:
                         reason = "missing_hash72"
             if manual_guid and not guid:
-                if not candidates:
+                if not direct_candidates:
                     raise ValueError("请输入 16 位十六进制 FireWire GUID。")
                 raise ValueError("这个 GUID 与当前曲库校验不匹配。")
             if not guid and not reason:
-                if candidates:
+                if direct_candidates:
                     reason = "guid_mismatch"
                 elif not system.is_volume_root(root):
                     reason = "not_volume"
                 elif not disk_ids:
                     reason = "no_hardware_id"
+                elif usb_instance:
+                    reason = "invalid_usb_serial"
                 else:
                     reason = "no_apple_usb"
         elif manual_guid:
-            if not candidates:
+            if not direct_candidates:
                 raise ValueError("请输入 16 位十六进制 FireWire GUID。")
             raise ValueError("当前曲库的签名状态不支持通过填写 GUID 解锁写入。")
 
         version = hashlib.sha256(original).hexdigest()
         return cls(
             root, original, version, library, guid, usb_instance, profile, disk_ids, device_secrets(files),
-            reason, scheme, len(candidates), len(files), db_relative, checksum, is_cdb, uses_sqlite,
+            reason, scheme, len(direct_candidates), len(files), db_relative, checksum, is_cdb, uses_sqlite,
             hash72_material, shuffle_version, synthesized_db,
         )
 
@@ -457,6 +527,7 @@ def readonly_message(device):
         "guid_mismatch": "当前为只读：读到的设备标识与曲库校验不匹配。可用 iTunes 同步重签，或在「工具与备份」填写正确 GUID。",
         "not_volume": f"当前为只读：当前打开的是本地文件夹，且缺少设备标识。真机请选择{root_word}，或在「工具与备份」填写 GUID。",
         "no_hardware_id": "当前为只读：未能向系统读取 iPod 的 USB 硬件标识。请直连电脑 USB 后刷新，或在「工具与备份」填写 GUID。",
+        "invalid_usb_serial": "当前为只读：已连上 iPod，但设备上报的 USB 序列号不是 16 位 GUID（常见于 Rockbox 模式或部分批次）。请在「工具与备份」填写 GUID。",
         "no_apple_usb": "当前为只读：未检测到直连的 Apple iPod USB 标识（读卡器或部分扩展坞无法读取）。请用数据线直连电脑，或在「工具与备份」填写 GUID。",
     }
     return messages.get(reason, "当前为只读。可以浏览、导出，或在「工具与备份」填写设备 GUID。")
@@ -466,6 +537,12 @@ def readonly_explanation(device):
     """Detailed troubleshooting text shown when the user clicks the 只读 badge."""
     reason = getattr(device, "readonly_reason", "")
     root_word = "盘符根目录（例如 H:\\）" if system.WINDOWS else "宗卷根目录（例如 /Volumes/IPOD）"
+    mac_plist_tip = (
+        "· 若在 Mac 访达（Finder）中可正常同步，可先用访达连接一次再点「刷新」（ClassicDrop 会自动从系统同步记录读取），"
+        "或在终端运行 plutil -p ~/Library/Preferences/com.apple.iPod.plist，把 ID 后的 16 位字符填入「工具与备份 → 填写设备 GUID」。"
+        if system.MAC else
+        "· 可先用官方 iTunes 连接同步一次，或在「工具与备份 → 填写设备 GUID」手动填入这台 iPod 的 16 位十六进制 FireWire GUID。"
+    )
     guide = {
         "unsigned": (
             "该机型（如 iPod classic 或 nano 第 3、4 代）需要 Hash58 签名，但当前曲库缺少签名标记。\n\n"
@@ -497,6 +574,14 @@ def readonly_explanation(device):
             "解决方法：\n"
             "· 将数据线直连电脑主板 USB 口后点「刷新」；\n"
             "· 或点「工具与备份 → 填写设备 GUID」，手动填入这台 iPod 的 16 位十六进制 FireWire GUID。"
+        ),
+        "invalid_usb_serial": (
+            "程序已识别到直连的 Apple iPod，但设备通过 USB 上报的序列号不是标准的 16 位 FireWire GUID。\n\n"
+            "常见原因：\n"
+            "· 双系统机器当前处于 Rockbox 模式（请拔线切回苹果原厂系统后再连接）；\n"
+            "· 部分批次或改机主板的 USB 描述符上报了截断的短序列号。\n\n"
+            "解决方法：\n"
+            + mac_plist_tip
         ),
         "no_apple_usb": (
             "程序读取到了磁盘信息，但没有检测到直连的 Apple iPod USB 设备标识。\n\n"
@@ -661,7 +746,7 @@ def select_additions(device, files, report):
             seen[digest] = track.track_id
             track_ids.append(track.track_id)
         except Exception as exc:
-            raise ValueError(f"{source.name}\n{exc}") from exc
+            raise ValueError(f"{source.name}\n{diagnostics.friendly_error(exc)}") from exc
     return additions, skipped, track_ids
 
 

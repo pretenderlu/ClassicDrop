@@ -28,9 +28,10 @@ $argsList = @(
     "--add-binary", ((Join-Path $qaac "qaac64.exe") + ";qaac"),
     "--add-binary", ((Join-Path $qaac "refalac64.exe") + ";qaac"),
     "--add-binary", ((Join-Path $qaac "libsoxr64.dll") + ";qaac"),
-    "--collect-binaries", "wasmtime"
+    "--collect-binaries", "wasmtime",
+    "--collect-data", "certifi"
 )
-foreach ($dist in @("mutagen","imageio-ffmpeg","pycryptodome","pillow","wasmtime","whenever","tkinterdnd2","tzdata")) {
+foreach ($dist in @("mutagen","imageio-ffmpeg","pycryptodome","pillow","wasmtime","whenever","tkinterdnd2","tzdata","certifi")) {
     $argsList += @("--copy-metadata", $dist)
 }
 $argsList += (Join-Path $projectPath "app.py")

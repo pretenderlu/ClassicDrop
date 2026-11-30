@@ -10,6 +10,7 @@ from mutagen import MutagenError
 from PIL import Image, ImageTk
 from tkinterdnd2 import DND_FILES
 from audio_convert import DSD_FILES, LABELS, READERS
+import diagnostics
 from library import editable_playlist, validate_playlist_name
 from music_import import Cover, FIELDS, scan_inputs, thumbnail
 import system
@@ -230,7 +231,8 @@ class ImportDialog(tk.Toplevel):
             try:
                 result = scan_inputs(paths, known, lambda s: messages.put(("progress", s)), cancelled.is_set)
             except Exception as exc:
-                result = [], [str(exc) or type(exc).__name__]
+                diagnostics.log.warning("扫描待导入文件失败：%s", exc)
+                result = [], [diagnostics.friendly_error(exc)]
             messages.put(("done", result))
         Thread(target=worker, daemon=True).start()
         self.timer = self.after(45, self._poll)
@@ -402,7 +404,7 @@ class ImportDialog(tk.Toplevel):
             try:
                 self.set_cover(Cover.from_file(path))
             except (OSError, ValueError, Image.DecompressionBombError) as exc:
-                messagebox.showerror("读取封面", str(exc), parent=self)
+                messagebox.showerror("读取封面", diagnostics.friendly_error(exc), parent=self)
 
     def set_cover(self, cover):
         for p in self.selected_paths:

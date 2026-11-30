@@ -45,8 +45,9 @@ PYI_ARGS=(
     --add-binary "$ENCODER:imageio_ffmpeg/binaries"
     --hidden-import imageio_ffmpeg.binaries
     --collect-binaries wasmtime
+    --collect-data certifi
 )
-for dist in mutagen imageio-ffmpeg pycryptodome pillow wasmtime whenever tkinterdnd2 tzdata; do
+for dist in mutagen imageio-ffmpeg pycryptodome pillow wasmtime whenever tkinterdnd2 tzdata certifi; do
     PYI_ARGS+=(--copy-metadata "$dist")
 done
 "$PYTHON" "${PYI_ARGS[@]}" "$ROOT/app.py"

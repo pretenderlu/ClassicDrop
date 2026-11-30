@@ -14,6 +14,7 @@ from mutagen.mp4 import MP4, MP4Cover
 from mutagen.wave import WAVE
 
 from cue import CueSlice, parse_cue
+import diagnostics
 import system
 from audio_convert import (ASK_FORMAT, GENERIC_FOLDERS, READERS, _ape_pictures, is_native_playable, lossless_profile,
                            needs_48k_alac, riff_tags, source_audio, source_tags, tag_text)
@@ -342,7 +343,7 @@ def scan_inputs(inputs, known, report, cancelled):
             songs.extend(expanded)
             seen.update(consumed)
         except (OSError, ValueError, MutagenError, Image.DecompressionBombError) as exc:
-            errors.append(f"{cue_path}　{exc}")
+            errors.append(f"{cue_path}　{diagnostics.friendly_error(exc)}")
 
     def read(path):
         try:
@@ -355,10 +356,10 @@ def scan_inputs(inputs, known, report, cancelled):
             previous = known.get(path)
             songs.append(previous if previous and previous.stamp == _stamp(path) else _read_song(path, folder_covers))
         except (OSError, ValueError, MutagenError, Image.DecompressionBombError) as exc:
-            errors.append(f"{path}　{exc}")
+            errors.append(f"{path}　{diagnostics.friendly_error(exc)}")
 
     def walk_error(exc):
-        errors.append(str(exc))
+        errors.append(diagnostics.friendly_error(exc))
 
     items = [Path(p) for p in inputs]
     # Parse any directly dropped .cue files first so their paired image audio files are not duplicated.

@@ -350,9 +350,9 @@ class App(RatingMixin):
                 result = function(report)
                 self.events.put(("done", (done, result)))
             except Exception as exc:
-                message = str(exc) or type(exc).__name__
-                diagnostics.remember(message, exc)
-                self.events.put(("error", message))
+                raw = str(exc) or type(exc).__name__
+                diagnostics.remember(raw, exc)
+                self.events.put(("error", diagnostics.friendly_error(exc)))
         Thread(target=worker, daemon=True).start()
 
     def _show_error(self, title, message):
@@ -360,8 +360,10 @@ class App(RatingMixin):
                              parent=self.window)
 
     def _fail(self, title, message, exc=None):
-        diagnostics.remember(message, exc)
-        self._show_error(title, message)
+        raw = (str(exc) or message) if exc is not None else message
+        diagnostics.remember(raw, exc)
+        shown = diagnostics.friendly_error(exc) if exc is not None else message
+        self._show_error(title, shown)
 
     def _show_progress(self):
         self.progress_after = None
@@ -1363,7 +1365,7 @@ class App(RatingMixin):
     def _update_checked(self, found, asked):
         if isinstance(found, Exception):
             if asked:
-                self.status.set(f"检查更新失败：{found}")
+                self.status.set(f"检查更新失败：{diagnostics.friendly_error(found)}")
             return
         if not found:
             if asked:
@@ -1461,7 +1463,7 @@ class App(RatingMixin):
         if stamp != self.history_stamp or not (self.update_dialog and self.update_dialog.winfo_exists()):
             return
         if isinstance(found, Exception):
-            self._show_versions((), f"无法读取更新记录：{found}", checked=False)
+            self._show_versions((), f"无法读取更新记录：{diagnostics.friendly_error(found)}", checked=False)
             return
         releases, update = found
         if update:
@@ -1554,9 +1556,11 @@ class App(RatingMixin):
             else:
                 self.window.destroy()
                 return
-        self.status.set(f"自动更新失败：{installer}")
+        diagnostics.remember(str(installer) or type(installer).__name__, installer)
+        shown = diagnostics.friendly_error(installer)
+        self.status.set(f"自动更新失败：{shown}")
         choice = messagebox.askyesnocancel(
-            "自动更新失败", f"{installer}\n\n选择「是」重试下载，选择「否」打开发布页手动下载。", parent=self.window)
+            "自动更新失败", f"{shown}\n\n选择「是」重试下载，选择「否」打开发布页手动下载。", parent=self.window)
         if choice:
             self.download_update()
         elif choice is False and info:

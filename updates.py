@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import ssl
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,9 +97,21 @@ def version_key(value):
     return tuple(numbers + [0] * (4 - len(numbers)))
 
 
+def _ssl_context():
+    """Prefer certifi's CA bundle so frozen macOS .app builds always verify HTTPS certificates."""
+    try:
+        import certifi
+        cafile = certifi.where()
+        if cafile and Path(cafile).is_file():
+            return ssl.create_default_context(cafile=cafile)
+    except ImportError:
+        pass
+    return ssl.create_default_context()
+
+
 def _open(url, accept, timeout):
     request = Request(url, headers={"Accept": accept, "User-Agent": f"ClassicDrop/{__version__}"})
-    return urlopen(request, timeout=timeout)
+    return urlopen(request, timeout=timeout, context=_ssl_context())
 
 
 def _mirror_asset_url(repository, tag, name):
@@ -282,11 +295,11 @@ def download_update(info, destination, progress=None):
                     last = exc
                 continue
             if not _retryable(exc):
-                raise UpdateError(f"下载失败：{exc}") from exc
+                raise UpdateError(f"下载失败：{diagnostics.friendly_error(exc)}") from exc
             diagnostics.log.info("下载更新失败（%s），将尝试下一个地址。", exc)
             last = exc
         finally:
             temporary.unlink(missing_ok=True)
     if isinstance(last, _IncompleteDownload):
         raise UpdateError("更新包下载不完整，请重试。") from last
-    raise UpdateError(f"下载失败：{last}")
+    raise UpdateError(f"下载失败：{diagnostics.friendly_error(last)}")

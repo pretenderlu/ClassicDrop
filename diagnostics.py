@@ -4,12 +4,19 @@ Song file names may appear in the log. The serial number, FireWire GUID and devi
 scrubbed everywhere, and the user's home folder is shown as ~.
 """
 
+import errno
+import json
 import logging
 from logging.handlers import RotatingFileHandler
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import plistlib
 import re
+import socket
+import ssl
 import time
 import traceback
+from urllib.error import HTTPError, URLError
+import zipfile
 
 import system
 
@@ -128,3 +135,169 @@ def report(device=""):
         pass
     lines += tail or ["（还没有日志）"]
     return scrub("\n".join(lines))
+
+
+def _short_target(exc):
+    name = getattr(exc, "filename", None)
+    if not name:
+        return ""
+    text = str(name)
+    cls = PureWindowsPath if getattr(exc, "winerror", None) is not None else Path
+    leaf = cls(text).name
+    return leaf or cls(text).drive or text
+
+
+def _drive_hint(exc):
+    name = getattr(exc, "filename", None)
+    if not name:
+        return ""
+    drive = PureWindowsPath(str(name)).drive
+    return f"（{drive}）" if drive else ""
+
+
+def _friendly_os_error(exc):
+    win = getattr(exc, "winerror", None)
+    code = getattr(exc, "errno", None)
+    if win is None and code is None:
+        return None
+    target = _short_target(exc)
+    suffix = f"（{target}）" if target else ""
+
+    # Windows-specific error codes first (more granular than errno on Windows).
+    if win == 1005:  # ERROR_UNRECOGNIZED_VOLUME
+        drive = _drive_hint(exc)
+        return (f"Windows 无法识别该磁盘{drive}的文件系统，最常见的原因是这台 iPod 为 Mac 格式（HFS+）。\n\n"
+                "请先不要点击 Windows 弹出的「格式化」，先在 iPod 上打开「设置 → 关于本机」查看「格式」：\n"
+                "· 若显示 Macintosh：请改用 Mac 电脑管理（可保留歌曲），或在 Windows 安装官方 iTunes 点击「恢复 iPod」转为 Windows 格式（会清空歌曲）；\n"
+                "· 若显示 Windows：请更换数据线直插电脑 USB 口重试，或检查磁盘是否损坏。")
+    if win in (21, 55, 433, 1006, 1167):
+        return "无法访问设备，iPod 可能已断开连接或尚未就绪。请检查数据线并直插电脑 USB 口后点「刷新」。"
+    if win in (23, 1117):
+        return "读写设备时发生硬件 I/O 错误（可能是数据线接触不良、供电不足，或老硬盘/改卡存在坏道）。请更换数据线并直插电脑后置 USB 口重试。"
+    if win in (39, 112):
+        return "磁盘空间不足，无法继续写入。请先清理 iPod 或电脑临时盘的可用空间后再试。"
+    if win == 19:
+        return "目标磁盘处于写保护或只读状态，无法写入。请检查设备或存储卡的写保护设置。"
+    if win in (32, 33):
+        return f"文件正被其他程序占用，暂时无法操作{suffix}。请关闭 iTunes、播放器、杀毒软件或打开了该目录的窗口后重试。"
+    if win == 5:
+        return f"没有访问该文件或设备的权限{suffix}。请检查文件是否为只读、是否被杀毒软件拦截，或关闭占用程序后重试。"
+    if win in (2, 3):
+        return f"找不到所需的文件或文件夹{suffix}。可能已被移动、删除，或设备已断开连接，请刷新后重试。"
+    if win == 123:
+        return "路径或文件名包含系统不支持的特殊字符，请重命名后再试。"
+    if win == 206:
+        return "文件路径或文件名过长，系统无法处理。请先缩短文件夹或歌曲文件名后再试。"
+    if win in (1392, 1393):
+        return "磁盘上的文件或目录结构已损坏，系统拒绝读写。请先检查磁盘错误，或备份音乐后再修复。"
+    if win == 183:
+        return "目标位置已存在同名文件，已停止覆盖以防数据丢失。请刷新后重试。"
+    if win == 10060:
+        return "网络连接超时，请检查网络或代理设置后重试。"
+    if win in (10053, 10054, 10061):
+        return "网络连接被中断或拒绝，请检查网络或代理设置后重试。"
+    if win in (11001, 11002):
+        return "无法解析服务器地址，请检查网络连接或 DNS 设置。"
+
+    # POSIX / cross-platform errno codes.
+    edquot = getattr(errno, "EDQUOT", None)
+    if code == errno.ENOSPC or (edquot is not None and code == edquot):
+        return "磁盘空间不足，无法继续写入。请先清理 iPod 或电脑临时盘的可用空间后再试。"
+    if code == errno.EROFS:
+        return "目标磁盘处于只读状态，无法写入。请检查磁盘格式或权限设置。"
+    if code in (errno.EACCES, errno.EPERM):
+        if system.MAC:
+            return (f"没有访问该文件或设备的权限{suffix}。请在 macOS「系统设置 → 隐私与安全性 → 文件与文件夹」中"
+                    "允许 ClassicDrop 访问可移动宗卷和对应文件夹。")
+        return f"没有访问该文件或设备的权限{suffix}。请检查文件是否为只读、是否被杀毒软件拦截，或关闭占用程序后重试。"
+    if code == errno.ENOENT:
+        return f"找不到所需的文件或文件夹{suffix}。可能已被移动、删除，或设备已断开连接，请刷新后重试。"
+    if code in (errno.EIO, errno.ENXIO, errno.ENODEV):
+        return "无法读写设备，iPod 可能已断开连接、数据线接触不良或磁盘存在读写错误。请重新插紧数据线后点「刷新」。"
+    if code == errno.EBUSY:
+        return f"设备或文件正被其他程序占用，暂时无法操作{suffix}。请关闭占用程序后重试。"
+    if code == errno.ENAMETOOLONG:
+        return "文件路径或文件名过长，系统无法处理。请先缩短文件夹或歌曲文件名后再试。"
+    if code == errno.EEXIST:
+        return "目标位置已存在同名文件，已停止覆盖以防数据丢失。请刷新后重试。"
+    if code in (errno.EISDIR, errno.ENOTDIR):
+        return "文件路径类型不正确（文件与文件夹不匹配），请重新选择后再试。"
+    if code == errno.ETIMEDOUT:
+        return "连接或操作超时，请检查网络或设备连接后重试。"
+
+    err_code = f"WinError {win}" if win is not None else f"Errno {code}"
+    return f"系统读写操作失败（{err_code}），请检查设备连接、磁盘状态或权限后重试。"
+
+
+def _clean_ffmpeg_message(text):
+    marker = "处理音频失败。\n"
+    if marker not in text:
+        return text
+    head, tail = text.split(marker, 1)
+    # Only replace raw FFmpeg internal diagnostics (e.g. "[alac @ 0x...] ..."); keep plain messages intact.
+    if not re.search(r"\[[^\]]+@\s*0x[0-9a-fA-F]+\]|Invalid data found|Error (while|processing)|Terminating thread", tail):
+        return text
+    return f"{head}处理音频失败：音频文件可能已损坏、编码异常或暂不支持转换。详细解码日志已记录，点右下角「反馈」可查看。"
+
+
+def friendly_error(exc):
+    """Turn low-level OS, network, and format exceptions into clear Chinese messages for users.
+
+    Already-human messages (ValueError, custom OSError without errno/winerror, etc.) pass through cleanly,
+    while diagnostics.remember() continues storing the full raw exception and traceback for logs/feedback.
+    """
+    if isinstance(exc, HTTPError):
+        if exc.code in (403, 429):
+            return f"服务器暂时限制访问或请求过于频繁（HTTP {exc.code}），请稍后再试。"
+        if exc.code == 404:
+            return "服务器上找不到请求的资源（HTTP 404），请稍后再试。"
+        if exc.code >= 500:
+            return f"服务器暂时繁忙（HTTP {exc.code}），请稍后再试。"
+        return f"网络请求失败（HTTP {exc.code}），请稍后再试。"
+    if isinstance(exc, URLError):
+        reason = exc.reason
+        if isinstance(reason, TimeoutError):
+            return "网络连接超时，请检查网络或代理设置后重试。"
+        if isinstance(reason, BaseException):
+            translated = friendly_error(reason)
+            if translated and translated != str(reason):
+                return translated
+        return "网络连接失败，请检查网络或代理设置后重试。"
+    if isinstance(exc, ssl.SSLError):
+        return "安全连接（HTTPS）验证失败，请检查系统时间、代理或网络环境。"
+    if isinstance(exc, socket.gaierror):
+        return "无法解析服务器地址，请检查网络连接或 DNS 设置。"
+    if isinstance(exc, TimeoutError):
+        return "连接或操作超时，请检查网络或设备连接后重试。"
+    if isinstance(exc, ConnectionError):
+        return "网络连接被中断或拒绝，请检查网络或代理设置后重试。"
+    name = type(exc).__name__
+    module = type(exc).__module__
+    if name == "UnidentifiedImageError":
+        return "无法识别这张图片，请选择有效的 JPG、PNG 等常见图片文件。"
+    if name == "DecompressionBombError":
+        return "这张图片分辨率过大，已停止读取以保护内存。请换一张较小的封面图片。"
+    if isinstance(exc, zipfile.BadZipFile):
+        return "压缩包损坏或格式无效，无法读取。"
+    if isinstance(exc, (json.JSONDecodeError, plistlib.InvalidFileException)):
+        return "数据或配置文件格式损坏，无法解析。"
+    if isinstance(exc, UnicodeDecodeError):
+        return "文件内容编码无法识别，无法正常读取。"
+    if module.startswith("mutagen"):
+        return "无法读取该音频文件的格式或标签信息，文件可能已损坏或格式不受支持。"
+    if isinstance(exc, OSError):
+        translated = _friendly_os_error(exc)
+        if translated:
+            return translated
+        return str(exc) or "系统读写操作失败，请重试。"
+    if isinstance(exc, MemoryError):
+        return "电脑可用内存不足，操作无法完成。请关闭部分程序或分批导入后再试。"
+
+    text = str(exc).strip()
+    if isinstance(exc, ValueError):
+        return _clean_ffmpeg_message(text) if text else "输入或文件数据无效，操作未能完成。"
+    if text:
+        if type(exc).__module__ == "builtins" and not isinstance(exc, RuntimeError):
+            return f"程序遇到了意外错误（{text}）。请重试，若反复出现可点「反馈」提交日志。"
+        return text
+    return f"程序遇到了意外错误（{name}）。请重试，若反复出现可点「反馈」提交日志。"

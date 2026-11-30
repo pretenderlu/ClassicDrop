@@ -95,6 +95,22 @@ def self_test(output):
 
     check("afconvert" if system.MAC else "refalac", encoder_check)
 
+    def certs_check():
+        import sys
+        import updates
+        ctx = updates._ssl_context()
+        if getattr(sys, "frozen", False) and system.MAC:
+            import certifi
+            ca = Path(certifi.where())
+            if not ca.is_file():
+                raise ValueError("缺少 certifi 根证书文件")
+        count = ctx.cert_store_stats().get("x509_ca", 0)
+        if count <= 0:
+            raise ValueError("未加载任何 CA 根证书")
+        return f"{count} CAs"
+
+    check("certs", certs_check)
+
     def tkdnd_check():
         from tkinterdnd2 import TkinterDnD
         window = TkinterDnD.Tk()

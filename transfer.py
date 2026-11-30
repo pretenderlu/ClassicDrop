@@ -524,5 +524,5 @@ def export_tracks(device, tracks, directory, report=lambda _: None):
             finally:
                 temp.unlink(missing_ok=True)
         except Exception as exc:
-            raise OSError(f"已新导出 {written} 首。处理「{track.title}」时出错：{exc}") from exc
+            raise OSError(f"已新导出 {written} 首。处理「{track.title}」时出错：{diagnostics.friendly_error(exc)}") from exc
     return written
