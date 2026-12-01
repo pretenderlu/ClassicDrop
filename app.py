@@ -32,7 +32,7 @@ import theme
 from library import (CDB, DB, SD, UNSIGNABLE_REASONS, Device, editable_playlist, is_music, listening,
                      move_playlist_entries, playlist_edit, readonly_explanation, readonly_log_detail, readonly_message,
                      rename_device, rename_playlist)
-from native_covers import device_covers, load_cover
+from native_covers import COVER_MODES, DEFAULT_COVER_MODE, device_covers, load_cover
 from transfer import STAGE, export_tracks, recover_interrupted, transfer
 from updates import PROJECT_URL, Release, check_for_updates, download_update, issue_url, plain_notes, release_history, version_key
 from version import __version__
@@ -81,6 +81,7 @@ class App(RatingMixin):
         theme.use(saved.get("theme") if saved.get("theme") in theme.THEMES else "light")
         if saved.get("browse") in ("all", "album", "artist"):
             browse = saved["browse"]
+        cover_mode = saved.get("cover_mode") if saved.get("cover_mode") in COVER_MODES else DEFAULT_COVER_MODE
         px = self.px = theme.scaler(window)
         window.title("ClassicDrop · iPod 音乐管理")
         width = min(px(1100), window.winfo_screenwidth() - px(28))
@@ -98,6 +99,7 @@ class App(RatingMixin):
         self.target_keys = [None]
         self.view = "library"
         self.browse = browse
+        self.cover_mode = cover_mode
         self.group = self.album = None
         self.album_rows = {}
         self.group_keys = []
@@ -608,9 +610,18 @@ class App(RatingMixin):
         if self.settings:
             try:
                 Path(self.settings).parent.mkdir(parents=True, exist_ok=True)
-                Path(self.settings).write_text(json.dumps({"theme": theme.CURRENT, "browse": self.browse}), encoding="utf8")
+                Path(self.settings).write_text(
+                    json.dumps({"theme": theme.CURRENT, "browse": self.browse, "cover_mode": self.cover_mode}),
+                    encoding="utf8")
             except OSError:
                 pass
+
+    def set_cover_mode(self, mode):
+        if mode == self.cover_mode or mode not in COVER_MODES or self.busy or _disabled(self.window):
+            return
+        self.cover_mode = mode
+        self._remember()
+        self.status.set(f"非正方形封面已设为：{COVER_MODES[mode]}（对后续传入和补齐的封面生效）。")
 
     def set_theme(self, name):
         if name == theme.CURRENT or name not in theme.THEMES or self.busy or _disabled(self.window):
@@ -1021,9 +1032,10 @@ class App(RatingMixin):
                 self.render()
             self.load(dev.root, _guid_hex(dev), message + "可以安全弹出设备。", show_target)
         formats = {p: s.mode for p, s in reviewed.items()}
+        cover_mode = self.cover_mode
         self._work("准备传歌…", lambda report: transfer(dev, tuple(reviewed), BACKUPS, report, reviewed=reviewed,
                                                     formats=formats, playlist_id=target if new_name is None else None,
-                                                    new_playlist_name=new_name), done)
+                                                    new_playlist_name=new_name, cover_mode=cover_mode), done)
 
     def _save(self, desired, message, after_load=None):
         dev = self.device
@@ -1067,7 +1079,9 @@ class App(RatingMixin):
             if missing:
                 message += f"{missing} 首歌曲没有可读取的内嵌封面。"
             self.load(dev.root, _guid_hex(dev), message + "可以安全弹出设备。")
-        self._work("正在检查原厂封面…", lambda report: transfer(dev, (), BACKUPS, report, repair_covers=True), done)
+        cover_mode = self.cover_mode
+        self._work("正在检查原厂封面…", lambda report: transfer(dev, (), BACKUPS, report, repair_covers=True,
+                                                              cover_mode=cover_mode), done)
 
     def delete_music(self, *, all_music=False):
         self._flush_ratings(lambda: self._delete_music(all_music=all_music))
@@ -1307,6 +1321,12 @@ class App(RatingMixin):
             looks.add_radiobutton(label=label, value=name, variable=self.theme_choice,
                                   command=lambda name=name: self.window.after(20, self.set_theme, name))
         menu.add_cascade(label="主题", menu=looks, state="disabled" if self.busy else "normal")
+        cover_menu = tk.Menu(menu, tearoff=False)
+        self.cover_mode_choice = tk.StringVar(self.window, self.cover_mode)
+        for mode, label in COVER_MODES.items():
+            cover_menu.add_radiobutton(label=label, value=mode, variable=self.cover_mode_choice,
+                                       command=lambda mode=mode: self.set_cover_mode(mode))
+        menu.add_cascade(label="非正方形封面", menu=cover_menu, state="disabled" if self.busy else "normal")
         menu.add_command(label="检查更新", command=lambda: self.check_updates(asked=True))
         menu.add_command(label="使用说明", command=lambda: messagebox.showinfo(
             "ClassicDrop " + __version__, dialogs.help_text(BACKUPS), parent=self.window))

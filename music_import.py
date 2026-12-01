@@ -60,10 +60,20 @@ def _open_image(data):
     return image
 
 
-def thumbnail(data, side):
+def _to_rgb(image, background=(255, 255, 255)):
+    image = ImageOps.exif_transpose(image)
+    if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+        rgba = image.convert("RGBA")
+        canvas = Image.new("RGBA", rgba.size, (*background, 255))
+        return Image.alpha_composite(canvas, rgba).convert("RGB")
+    return image.convert("RGB")
+
+
+def thumbnail(data, side, *, background=(255, 255, 255)):
     with _open_image(data) as image:
-        image.thumbnail((side, side), Image.Resampling.LANCZOS)
-        return ImageOps.exif_transpose(image).convert("RGB")
+        rgb = _to_rgb(image, background)
+        rgb.thumbnail((side, side), Image.Resampling.LANCZOS)
+        return rgb
 
 
 @dataclass(frozen=True)
@@ -101,7 +111,7 @@ class Cover:
             if image.format in ("JPEG", "PNG"):
                 return bytes(data), "image/jpeg" if image.format == "JPEG" else "image/png"
             output = io.BytesIO()
-            ImageOps.exif_transpose(image).convert("RGB").save(output, format="PNG")
+            _to_rgb(image).save(output, format="PNG")
             return output.getvalue(), "image/png"
 
 

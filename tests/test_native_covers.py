@@ -38,7 +38,7 @@ class NativeCoverTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.site = Path(tmp.name)
+        self.site = Path(tmp.name).resolve()
         self.root = self.site / "IPC3"
         self.backups = self.site / "backups"
         self.device = mock_device(self.root)
@@ -207,3 +207,63 @@ class NativeCoverTests(unittest.TestCase):
         recover_interrupted(self.device, self.backups)
         self.assertFalse(self.art_files())
         self.assertFalse(list((self.root / MUSIC).rglob("*.m4a")))
+
+    def test_non_square_and_transparent_covers_support_white_black_and_crop_modes(self):
+        from native_covers import load_cover, square_cover
+
+        # 320x160 wide cover: pure red across the full width, so top/bottom letterbox bars appear unless cropped.
+        wide_buf = io.BytesIO()
+        Image.new("RGB", (320, 160), (255, 0, 0)).save(wide_buf, format="PNG")
+        wide_png = wide_buf.getvalue()
+
+        # 160x160 transparent RGBA PNG with a blue 80x80 center square.
+        alpha_img = Image.new("RGBA", (160, 160), (0, 0, 0, 0))
+        alpha_img.paste((0, 0, 255, 255), (40, 40, 120, 120))
+        alpha_buf = io.BytesIO()
+        alpha_img.save(alpha_buf, format="PNG")
+        alpha_png = alpha_buf.getvalue()
+
+        # Unit check on square_cover for all three modes + RGBA compositing.
+        white_sq = square_cover(wide_png, 320, "white")
+        self.assertEqual(white_sq.size, (320, 320))
+        self.assertEqual(white_sq.getpixel((10, 10)), (255, 255, 255))
+        self.assertEqual(white_sq.getpixel((160, 160)), (255, 0, 0))
+
+        black_sq = square_cover(wide_png, 320, "black")
+        self.assertEqual(black_sq.size, (320, 320))
+        self.assertEqual(black_sq.getpixel((10, 10)), (0, 0, 0))
+        self.assertEqual(black_sq.getpixel((160, 160)), (255, 0, 0))
+
+        crop_sq = square_cover(wide_png, 320, "crop")
+        self.assertEqual(crop_sq.size, (160, 160))
+        self.assertEqual(crop_sq.getpixel((10, 10)), (255, 0, 0))
+        self.assertEqual(crop_sq.getpixel((80, 80)), (255, 0, 0))
+
+        self.assertEqual(square_cover(alpha_png, 320, "white").getpixel((5, 5)), (255, 255, 255))
+        self.assertEqual(square_cover(alpha_png, 320, "white").getpixel((80, 80)), (0, 0, 255))
+        self.assertEqual(square_cover(alpha_png, 320, "black").getpixel((5, 5)), (0, 0, 0))
+
+        # End-to-end transfer check: default white, black, and crop write exact pixels into iPod iTHMB.
+        def make_wide_m4a(name, tag_title):
+            target = self.site / name
+            shutil.copyfile(FIXTURES / "aac.m4a", target)
+            audio = MP4(target)
+            audio["©nam"] = [tag_title]
+            audio["covr"] = [MP4Cover(wide_png, imageformat=MP4Cover.FORMAT_PNG)]
+            audio.save()
+            return target
+
+        for mode, corner_rgb in (("white", (255, 255, 255)), ("black", (0, 0, 0)), ("crop", (255, 0, 0))):
+            song = make_wide_m4a(f"wide_{mode}.m4a", f"标题-{mode}")
+            self.send([song], cover_mode=mode)
+            lib = self.library()
+            track = lib.snapshot.tracks[-1]
+            read = lib.artwork_read(track.artwork_id, (FORMATS[0],), FORMATS[0].width)
+            img = load_cover(self.root, read)
+            corner = img.getpixel((4, 4))
+            center = img.getpixel((img.width // 2, img.height // 2))
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(corner, corner_rgb)), 8, (mode, corner))
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(center, (255, 0, 0))), 8, (mode, center))
+
+        with self.assertRaisesRegex(ValueError, "封面填充方式"):
+            self.send([], cover_mode="invalid")

@@ -21,7 +21,7 @@ from iPodDB.library import IPodLibrary, WriteResources
 from library import (CDB, DB, MUSIC, PLAY_COUNTS, SD, SQLITE_DIR, SQLITE_NAMES, STAGE, delete_playlist,
                      fingerprint, inside, is_music, playlist_edit, prepared_database, read_sqlite_sources,
                      select_additions, validate_playlist_name, with_listening, without_music, write_file)
-from native_covers import prepare_covers, publish_covers, settle_covers
+from native_covers import COVER_MODES, DEFAULT_COVER_MODE, prepare_covers, publish_covers, settle_covers
 from removal import (GENIUS, checked_receipt, genius_source, merge_receipt, quarantine, removal_receipt,
                      settle_removal)
 
@@ -198,7 +198,7 @@ def recover_interrupted(device, backups=None):
 
 
 def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_playlist_id, playlist_id,
-                    new_playlist_name, repair_covers, reviewed, ratings):
+                    new_playlist_name, repair_covers, reviewed, ratings, cover_mode=DEFAULT_COVER_MODE):
     """Build the target library snapshot, optional artwork/Genius/SQLite/iTunesSD updates and final DB."""
     counts = None
     if ratings:
@@ -236,6 +236,8 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
              else dict(zip(track_ids, ready, strict=True)))
     sqlite_sources = read_sqlite_sources(device)
     cover_kwargs = {"sqlite_sources": sqlite_sources} if sqlite_sources else {}
+    if cover_mode != DEFAULT_COVER_MODE:
+        cover_kwargs["cover_mode"] = cover_mode
     covers, missing = prepare_covers(device, additions, desired, paths, stack, report, **cover_kwargs)
     if not covers and not additions and (desired is None or desired == before):
         return None, (0, missing if repair_covers else skipped, None)
@@ -402,8 +404,10 @@ def _commit_stage(device, backups, database, new_hash, backup, plan, receipt, ad
 
 def transfer(device, files, backups, report=lambda _: None, *, desired=None, remove_ids=(),
              formats=None, playlist_id=None, new_playlist_name=None, delete_playlist_id=None, repair_covers=False, reviewed=None,
-             ratings=None):
+             ratings=None, cover_mode=DEFAULT_COVER_MODE):
     """ratings maps track ids to a new rating from 0 to 100, in steps of 20 for whole stars."""
+    if cover_mode not in COVER_MODES:
+        raise ValueError("不支持的封面填充方式。")
     removed = frozenset(remove_ids)
     if sum((bool(files), desired is not None, bool(removed), delete_playlist_id is not None, repair_covers, bool(ratings))) > 1:
         raise ValueError("传歌、删除和其他编辑需要分别提交。")
@@ -422,7 +426,7 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
             device, ready, stack, report, desired=desired, removed=removed,
             delete_playlist_id=delete_playlist_id, playlist_id=playlist_id,
             new_playlist_name=new_playlist_name, repair_covers=repair_covers,
-            reviewed=reviewed, ratings=ratings,
+            reviewed=reviewed, ratings=ratings, cover_mode=cover_mode,
         )
         if noop is not None:
             return noop
@@ -441,9 +445,9 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
 
 
 def import_tracks(device, files, backups, report=lambda _: None, *, formats=None,
-                  playlist_id=None, new_playlist_name=None, reviewed=None):
+                  playlist_id=None, new_playlist_name=None, reviewed=None, cover_mode=DEFAULT_COVER_MODE):
     return transfer(device, files, backups, report, formats=formats, playlist_id=playlist_id,
-                    new_playlist_name=new_playlist_name, reviewed=reviewed)
+                    new_playlist_name=new_playlist_name, reviewed=reviewed, cover_mode=cover_mode)
 
 
 def update_library(device, desired, backups, report=lambda _: None):
@@ -458,8 +462,8 @@ def delete_playlist_on_device(device, playlist_id, backups, report=lambda _: Non
     return transfer(device, (), backups, report, delete_playlist_id=playlist_id)
 
 
-def repair_device_covers(device, backups, report=lambda _: None):
-    return transfer(device, (), backups, report, repair_covers=True)
+def repair_device_covers(device, backups, report=lambda _: None, *, cover_mode=DEFAULT_COVER_MODE):
+    return transfer(device, (), backups, report, repair_covers=True, cover_mode=cover_mode)
 
 
 def save_ratings(device, ratings, backups, report=lambda _: None):

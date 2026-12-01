@@ -1,10 +1,10 @@
-# ClassicDrop 1.7.4
+# ClassicDrop 1.7.5
 
 Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classic（已在 2009 年末 160 GB 薄款上真机验证）、iPod video（5/5.5 代）、iPod 1–4 代、iPod mini（1/2 代）、iPod nano（1–7 代）与 iPod shuffle（1–4 代），所有日常操作都在本地完成，见「支持的机型」。支持 Windows 10/11 x64 与 macOS 12+（Apple 芯片和 Intel）；在 Windows 11 ARM64 电脑上以模拟方式运行 x64 版（Windows 10 ARM64 不能运行 x64 程序，不支持）。
 
 ## 安装与更新
 
-从 [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) 或中国大陆镜像 [CNB 发行版](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)（免登录直下）下载 `ClassicDropSetup-v1.7.4.exe` 并运行。程序装在 `%LOCALAPPDATA%\Programs\ClassicDrop`，安装和卸载都不需要管理员权限。同一页面的 `ClassicDrop-Windows-x64.zip` 是免安装版，解压后运行其中的 ClassicDrop.exe。
+从 [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) 或中国大陆镜像 [CNB 发行版](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)（免登录直下）下载 `ClassicDropSetup-v1.7.5.exe` 并运行。程序装在 `%LOCALAPPDATA%\Programs\ClassicDrop`，安装和卸载都不需要管理员权限。同一页面的 `ClassicDrop-Windows-x64.zip` 是免安装版，解压后运行其中的 ClassicDrop.exe。
 
 启动后程序会查询最新的正式版本（优先 GitHub，无法访问时自动切换至 CNB 国内镜像）。窗口右下角有 GitHub 链接、「反馈」和当前版本号。点「反馈」会打开一个小窗口，列出诊断信息（软件版本、Windows 版本、iPod 机型、最近一次报错和最近的运行日志）供先过目，再复制到剪贴板并打开 GitHub 的新建 Issue 页面。运行日志存在 `%LOCALAPPDATA%\ClassicDrop\Logs`，最多 3 个文件、每个 1 MB，会自动轮替。日志里会记录歌曲文件名；设备序列号、FireWire GUID 和设备名称一律不写入，写日志和诊断信息前会被替换成「[已隐藏]」，你的用户文件夹显示为 `~`。点版本号可以查看各个版本的更新记录。有新版本时，版本号旁边会出现一个红点，更新记录里会多出「下载并安装」按钮。点它之后程序下载安装包（GitHub 连接失败或中断时会自动切换至 CNB 镜像下载），核对 SHA-256 校验值，再自动安装并重新打开。正在传歌，或待传列表里还有歌曲时，需要先处理完再更新。也可以随时点「工具与备份 → 检查更新」。下载失败时可以重试，或打开发布页手动下载。查询只访问发布接口，不上传任何曲库或设备信息。
 
@@ -21,8 +21,9 @@ Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classi
 | 机型 | 曲库与校验 | 状态 |
 |---|---|---|
 | iPod classic（第 6 / 6.5 / 7 代） | `iTunesDB`（HASH58） | 在 2009 年末 160 GB 薄款上实际使用 |
+| iPod video（第 5 / 5.5 代） | `iTunesDB`（无签名） | 5.5 代 30 GB 已真机反馈可用 |
 | iPod nano 第 3、4 代 | `iTunesDB`（HASH58） | 可读写，尚未真机验证 |
-| iPod video（第 5 / 5.5 代）、iPod 1–4 代、iPod mini（第 1 / 2 代）、iPod nano 第 1、2 代 | `iTunesDB`（无签名） | 可读写，尚未真机验证 |
+| iPod 1–4 代、iPod mini（第 1 / 2 代）、iPod nano 第 1、2 代 | `iTunesDB`（无签名） | 可读写，尚未真机验证 |
 | iPod nano 第 5 代 | `iTunesCDB` + SQLite（HASH72） | 可读写，尚未真机验证 |
 | iPod nano 第 6、7 代 | `iTunesCDB` + SQLite（HASHAB） | 可读写，尚未真机验证 |
 | iPod shuffle 第 1–4 代 | `iTunesSD`（v1 / v2）+ `iTunesDB` | 可读写，尚未真机验证 |
@@ -55,7 +56,7 @@ Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classi
 
 转码器随软件提供（macOS 转换 AAC 时使用系统内置的 afconvert 作为 Apple 编码器，ALAC 无损直接使用内置 FFmpeg 编码）。FFmpeg 负责全部解码（FLAC、WAV、DSD、重采样和混音）。编码时优先使用 Apple 品质的编码器：Windows 上 ALAC 使用随软件提供的 refalac（启用 Apple 组件时为 qaac），AAC 在启用 Apple 组件时使用 qaac，其余情况用 FFmpeg 编码。启用方法是「工具与备份 → Apple 编码器」：程序会从 Apple 官网下载 iTunes 安装包（约 200 MB），校验 Apple 签名后只提取编码器需要的组件（约 43 MB）到 `%LOCALAPPDATA%\ClassicDrop\QTfiles64`，不安装 iTunes。电脑上装有从 Apple 官网下载的 iTunes 时，程序会自动使用其中的组件，不需要另外下载：第一次转码，或打开「Apple 编码器」菜单时检测（每次运行检测一次，软件运行期间新装的 iTunes 需要重启软件或打开该菜单后才会用上）。微软商店版 iTunes 的组件无法使用，需要通过菜单下载。如果菜单显示未启用，同样可以直接下载。同一菜单可以移除提取的组件。编码器失败或产物校验未通过会自动回退到 FFmpeg 并记入运行日志。确认传输后才开始准备音频，支持无 DRM 的本地文件。「保留原格式」保留音频编码。有标签或封面需要补全、修改时，程序在电脑上的临时副本写入这些信息，再将副本传入 iPod。源文件保留原样。
 
-带内嵌封面的歌曲传入时，ClassicDrop 会为 iPod 原厂播放界面生成缩略图，并把封面关联到对应的歌曲。FLAC、WAV、DSF 或 DFF 内嵌的 JPEG、PNG 封面也会随转码保存在 M4A 中，有多张时优先使用标记为正面的图片。
+带内嵌封面的歌曲传入时，ClassicDrop 会为 iPod 原厂播放界面生成缩略图，并把封面关联到对应的歌曲。FLAC、WAV、DSF 或 DFF 内嵌的 JPEG、PNG 封面也会随转码保存在 M4A 中，有多张时优先使用标记为正面的图片。非正方形封面默认使用白底居中留白补齐（融入 iPod 白色播放界面，同时正确合成带透明通道的 PNG），也可以在「工具与备份 → 非正方形封面」切换为黑底留白或居中裁剪填满。
 
 如果旧版传入的歌在 iPod 上缺封面，连接设备后点「工具与备份 → 补齐设备封面」。程序从机内音频读取内嵌图，只更新原厂曲库索引和封面缩略图。状态栏会显示补齐数量和缺少可用图片的歌曲数。操作完成后即可安全弹出，在 iPod 上打开歌曲查看。
 

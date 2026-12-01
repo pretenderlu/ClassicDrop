@@ -212,17 +212,21 @@ class BrowseTests(unittest.TestCase):
         self.assertEqual(theme.CURRENT, "dark")
         ui.set_theme("unknown")
         self.assertEqual(theme.CURRENT, "dark")
+        ui.set_cover_mode("crop")
+        self.assertEqual(ui.cover_mode, "crop")
+        ui.set_cover_mode("unknown")
+        self.assertEqual(ui.cover_mode, "crop")
         window = app.TkinterDnD.Tk()
         self.addCleanup(window.destroy)
         again = app.App(window, browse="all", settings=saved)
-        self.assertEqual((theme.CURRENT, again.browse), ("dark", "artist"))
+        self.assertEqual((theme.CURRENT, again.browse, again.cover_mode), ("dark", "artist", "crop"))
         for timer in window.tk.call("after", "info"):
             window.after_cancel(timer)
         saved.write_text("{broken", encoding="utf8")
         window = app.TkinterDnD.Tk()
         self.addCleanup(window.destroy)
         fresh = app.App(window, browse="album", settings=saved)
-        self.assertEqual((theme.CURRENT, fresh.browse), ("light", "album"))
+        self.assertEqual((theme.CURRENT, fresh.browse, fresh.cover_mode), ("light", "album", "white"))
         for timer in window.tk.call("after", "info"):
             window.after_cancel(timer)
 

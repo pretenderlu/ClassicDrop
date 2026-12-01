@@ -23,6 +23,12 @@ from music_import import picture_data, thumbnail
 ART_DIR = "iPod_Control/Artwork"
 ART_DB = ART_DIR + "/ArtworkDB"
 SHARD = re.compile(r"iPod_Control/Artwork/F[0-9]+_[0-9]+\.ithmb", re.I)
+COVER_MODES = {
+    "white": "白底留白（默认）",
+    "black": "黑底留白",
+    "crop": "居中裁剪填满",
+}
+DEFAULT_COVER_MODE = "white"
 
 
 def cover_formats(artwork):
@@ -129,12 +135,37 @@ def device_covers(device):
     return small, large
 
 
-def embedded_pixels(path):
-    """Use the front picture when tagged, and reduce it to the largest native display size."""
+def square_cover(data, side=320, mode=DEFAULT_COVER_MODE):
+    """Prepare a square RGB cover for iPod iTHMB slots without introducing unintended black bars."""
+    if mode not in COVER_MODES:
+        mode = DEFAULT_COVER_MODE
+    background = (0, 0, 0) if mode == "black" else (255, 255, 255)
+    rgb = thumbnail(data, side, background=background)
+    if rgb.width == rgb.height:
+        return rgb
+    if mode == "crop":
+        # Crop from the original aspect ratio before resizing to avoid magnifying thin strips.
+        from music_import import _open_image, _to_rgb
+        with _open_image(data) as image:
+            full = _to_rgb(image, background)
+            span = min(full.width, full.height)
+            left = (full.width - span) // 2
+            top = (full.height - span) // 2
+            cropped = full.crop((left, top, left + span, top + span))
+            cropped.thumbnail((side, side), Image.Resampling.LANCZOS)
+            return cropped
+    edge = max(rgb.width, rgb.height)
+    canvas = Image.new("RGB", (edge, edge), background)
+    canvas.paste(rgb, ((edge - rgb.width) // 2, (edge - rgb.height) // 2))
+    return canvas
+
+
+def embedded_pixels(path, cover_mode=DEFAULT_COVER_MODE):
+    """Use the front picture when tagged, and prepare it for the largest native display size."""
     try:
         for data in picture_data(path):
             try:
-                rgb = thumbnail(data, 320)
+                rgb = square_cover(data, 320, cover_mode)
                 return ArtworkPixels(rgb.width, rgb.height, rgb.tobytes())
             except (OSError, ValueError, Image.DecompressionBombError):
                 continue
@@ -182,14 +213,15 @@ class CoverWrite:
     sqlite: object = None
 
 
-def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_sources=()):
+def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_sources=(),
+                   cover_mode=DEFAULT_COVER_MODE):
     if not paths or cover_layout(device) is None:
         return None, 0
     prefetched = {}
     if additions:
         # A coverless import can proceed even when an unrelated artwork index is unreadable.
         for key, path in paths.items():
-            prefetched[key] = embedded_pixels(path)
+            prefetched[key] = embedded_pixels(path, cover_mode)
             if prefetched[key] is not None:
                 break
         else:
@@ -210,7 +242,7 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
         if track.track_id in paths and (original is None or not artwork_id):
             report(f"读取内嵌封面 · {track.title}")
             pixels = (prefetched[track.track_id] if track.track_id in prefetched
-                      else embedded_pixels(paths[track.track_id]))
+                      else embedded_pixels(paths[track.track_id], cover_mode))
             if pixels is None:
                 missing += 1
             else:
