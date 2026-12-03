@@ -267,3 +267,66 @@ class NativeCoverTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "封面填充方式"):
             self.send([], cover_mode="invalid")
+
+    def test_aspect_mode_writes_native_mhni_padding_and_decodes_true_non_square_size(self):
+        from coverflow import cover_with_reflection
+        from iPodDB.ArtworkDB.parser.parse_ArtworkDB import parse_ArtworkDB
+        from iPodDB.ArtworkDB.shared.artwork_index import build_artwork_index
+        from native_covers import VIDEO_5, cover_formats, load_cover
+        from test_all_ipods import make_unsigned_device
+
+        def rect_m4a(name, dims, color):
+            buf = io.BytesIO()
+            Image.new("RGB", dims, color).save(buf, format="PNG")
+            target = self.site / name
+            shutil.copyfile(FIXTURES / "aac.m4a", target)
+            audio = MP4(target)
+            audio["©nam"] = [target.stem]
+            audio["covr"] = [MP4Cover(buf.getvalue(), imageformat=MP4Cover.FORMAT_PNG)]
+            audio.save()
+            return target
+
+        # 1. iPod video 5.5G (1028: 100x100, 1029: 200x200) with wide (even & odd margins) and tall covers.
+        vroot = self.site / "video55"
+        vdev = make_unsigned_device(vroot, "MA444")
+        wide = rect_m4a("wide.m4a", (320, 160), (255, 0, 0))        # 2:1 -> 100x50 (vp=25), 200x100 (vp=50)
+        odd_wide = rect_m4a("odd.m4a", (320, 214), (0, 255, 0))     # ~3:2 -> 100x67 (vp=16, odd margin 33)
+        tall = rect_m4a("tall.m4a", (160, 320), (0, 0, 255))        # 1:2 -> 50x100 (hp=25), 100x200 (hp=50)
+        transfer(vdev, [wide, odd_wide, tall], self.backups, cover_mode="aspect")
+        vdev = Device.open(vroot)
+        art_bytes = (vroot / ART_DB).read_bytes()
+        vlib = vdev.library.with_artwork(art_bytes)
+        vformats = cover_formats(VIDEO_5)
+        art_index = build_artwork_index(parse_ArtworkDB(art_bytes))
+        by_fmt = {}
+        for track in vlib.snapshot.tracks:
+            for loc in art_index.item_for_image_id(track.artwork_id).locations:
+                by_fmt.setdefault(loc.format_id, []).append(
+                    (loc.width, loc.height, loc.horizontal_padding, loc.vertical_padding)
+                )
+        self.assertEqual(by_fmt[1028], [(100, 75, 0, 25), (100, 83, 0, 16), (75, 100, 25, 0)])
+        self.assertEqual(by_fmt[1029], [(200, 150, 0, 50), (200, 167, 0, 33), (150, 200, 50, 0)])
+
+        expected_video = [((100, 50), (200, 100), (255, 0, 0)),
+                          ((100, 67), (200, 134), (0, 255, 0)),
+                          ((50, 100), (100, 200), (0, 0, 255))]
+        for track, (sz100, sz200, rgb) in zip(vlib.snapshot.tracks, expected_video, strict=True):
+            for fmt, expected_sz in zip(vformats, (sz100, sz200), strict=True):
+                read = vlib.artwork_read(track.artwork_id, (fmt,), fmt.width)
+                img = load_cover(vroot, read)
+                self.assertEqual(img.size, expected_sz)
+                # Every corner of the decoded visible image is pure cover color (no white/black borders).
+                for pt in ((2, 2), (img.width - 3, img.height - 3), (img.width // 2, img.height // 2)):
+                    self.assertLessEqual(max(abs(a - b) for a, b in zip(img.getpixel(pt), rgb)), 8)
+            # Cover Flow reflection handles non-square decoded covers cleanly without stretching or error.
+            reflected = cover_with_reflection(img, 120)
+            self.assertEqual(reflected.width, 120)
+
+        # 2. iPod classic (including odd-width 55x55 F1061 with 112-byte row stride) also round-trips cleanly.
+        self.send([tall], cover_mode="aspect")
+        clib = self.library()
+        track = clib.snapshot.tracks[0]
+        f1061 = next(f for f in FORMATS if f.format_id == 1061)
+        img55 = load_cover(self.root, clib.artwork_read(track.artwork_id, (f1061,), 55))
+        self.assertEqual(img55.size, (28, 55))
+        self.assertLessEqual(max(abs(a - b) for a, b in zip(img55.getpixel((2, 2)), (0, 0, 255))), 8)

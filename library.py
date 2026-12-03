@@ -382,7 +382,7 @@ class Device:
     def lock_target_relative(self):
         return SD if self.synthesized_db else self.db_relative
 
-    def write_target(self, *, cover_formats=(), artwork=None):
+    def write_target(self, *, cover_formats=(), artwork=None, preserve_artwork_aspect=False):
         return WriteTarget(
             checksum=self.checksum,
             firewire_guid=self.guid or b"",
@@ -393,6 +393,7 @@ class Device:
             cover_formats=cover_formats,
             artwork_root_value=artwork.artwork_root_value if artwork is not None else None,
             supports_sparse_artwork=artwork.supports_sparse_artwork if artwork is not None else True,
+            preserve_artwork_aspect=preserve_artwork_aspect,
             include_auxiliary_image_records=getattr(artwork, "include_auxiliary_image_records", True) if artwork is not None else True,
         )
 

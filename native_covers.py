@@ -27,6 +27,7 @@ COVER_MODES = {
     "white": "白底留白（默认）",
     "black": "黑底留白",
     "crop": "居中裁剪填满",
+    "aspect": "保留原图比例（实验）",
 }
 DEFAULT_COVER_MODE = "white"
 
@@ -136,12 +137,12 @@ def device_covers(device):
 
 
 def square_cover(data, side=320, mode=DEFAULT_COVER_MODE):
-    """Prepare a square RGB cover for iPod iTHMB slots without introducing unintended black bars."""
+    """Prepare an RGB cover for iPod iTHMB slots according to the chosen non-square policy."""
     if mode not in COVER_MODES:
         mode = DEFAULT_COVER_MODE
     background = (0, 0, 0) if mode == "black" else (255, 255, 255)
     rgb = thumbnail(data, side, background=background)
-    if rgb.width == rgb.height:
+    if rgb.width == rgb.height or mode == "aspect":
         return rgb
     if mode == "crop":
         # Crop from the original aspect ratio before resizing to avoid magnifying thin strips.
@@ -267,7 +268,8 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
         formats = tuple(f for f in formats if f.format_id in declared)
         if not formats:
             raise ValueError("设备封面库使用的格式与这台 iPod 不匹配。")
-    target = device.write_target(cover_formats=formats, artwork=layout)
+    target = device.write_target(cover_formats=formats, artwork=layout,
+                                 preserve_artwork_aspect=(cover_mode == "aspect"))
     if Path(tempfile.gettempdir()).resolve().is_relative_to(device.root):
         raise ValueError("处理封面需要电脑上的临时目录。")
     names = {name.casefold(): name for name in library.artwork_file_paths()}

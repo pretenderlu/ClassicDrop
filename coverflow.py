@@ -32,9 +32,22 @@ def _perspective(corners, width, height):
     return [row[8] for row in rows]
 
 
+def _fit_cover(cover, size):
+    rgb = cover.convert("RGB")
+    if rgb.width == rgb.height:
+        return rgb.resize((size, size), Image.Resampling.LANCZOS)
+    scale = min(size / rgb.width, size / rgb.height)
+    fitted = rgb.resize((max(1, round(rgb.width * scale)), max(1, round(rgb.height * scale))),
+                        Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", (size, size), theme.FLOW)
+    # Rest wide covers on the bottom edge so the reflection meets the artwork cleanly.
+    canvas.paste(fitted, ((size - fitted.width) // 2, size - fitted.height))
+    return canvas
+
+
 def cover_with_reflection(cover, size):
     """The cover above its mirror image: clear where the two meet, then blurring and fading into the background."""
-    cover = cover.convert("RGB").resize((size, size), Image.Resampling.LANCZOS)
+    cover = _fit_cover(cover, size)
     depth = round(size * MIRROR)
     mirror = cover.transpose(Image.Transpose.FLIP_TOP_BOTTOM).crop((0, 0, size, depth))
     distance = Image.linear_gradient("L").resize((size, depth))  # 0 at the cover's edge, 255 at the far end

@@ -349,12 +349,27 @@ def verify_artwork(
             if bounded is None:
                 raise ValueError("Created artwork has an unbounded raster.")
             cover = formats[location.format_id]
-            if (
-                location.image_width,
-                location.image_height,
-                location.horizontal_padding,
-                location.vertical_padding,
-            ) != (cover.width, cover.height, 0, 0):
+            if target.preserve_artwork_aspect:
+                valid_geom = (
+                    0 <= location.horizontal_padding < location.image_width <= cover.width
+                    and 0 <= location.vertical_padding < location.image_height <= cover.height
+                    and (
+                        location.horizontal_padding == 0
+                        or location.image_width + location.horizontal_padding <= cover.width
+                    )
+                    and (
+                        location.vertical_padding == 0
+                        or location.image_height + location.vertical_padding <= cover.height
+                    )
+                )
+            else:
+                valid_geom = (
+                    location.image_width,
+                    location.image_height,
+                    location.horizontal_padding,
+                    location.vertical_padding,
+                ) == (cover.width, cover.height, 0, 0)
+            if not valid_geom:
                 raise ValueError(
                     "Created artwork dimensions or padding differ from the target layout."
                 )

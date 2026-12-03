@@ -758,8 +758,25 @@ def reconcile_artwork(
                     layout = IthmbLayout(
                         cover.width, cover.height, cover.row_bytes, cover.pixel_format
                     )
+                    if target.preserve_artwork_aspect:
+                        scale = min(
+                            cover.width / pixels.width, cover.height / pixels.height
+                        )
+                        vis_w = max(1, min(cover.width, round(pixels.width * scale)))
+                        vis_h = max(1, min(cover.height, round(pixels.height * scale)))
+                        hp = (cover.width - vis_w) // 2
+                        vp = (cover.height - vis_h) // 2
+                        mhni_w = hp + vis_w
+                        mhni_h = vp + vis_h
+                    else:
+                        hp = vp = 0
+                        mhni_w, mhni_h = cover.width, cover.height
                     encoded = encode_ithmb(
-                        DecodedImage(pixels.width, pixels.height, pixels.rgb888), layout
+                        DecodedImage(pixels.width, pixels.height, pixels.rgb888),
+                        layout,
+                        background=(255, 255, 255)
+                        if target.preserve_artwork_aspect
+                        else (0, 0, 0),
                     )
                     if cover.format_id in retained_sizes and retained_sizes[
                         cover.format_id
@@ -848,10 +865,10 @@ def reconcile_artwork(
                             ithmb_offset=offset,
                             image_size=len(encoded),
                             image_size_2=len(encoded),
-                            image_width=cover.width,
-                            image_height=cover.height,
-                            horizontal_padding=0,
-                            vertical_padding=0,
+                            image_width=mhni_w,
+                            image_height=mhni_h,
+                            horizontal_padding=hp,
+                            vertical_padding=vp,
                         ),
                         children=tuple(names),
                     )

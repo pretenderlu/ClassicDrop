@@ -535,7 +535,16 @@ class App(RatingMixin):
             covers_bundle = None
             if not light:
                 small, large = device_covers(device)
-                thumbs = {art: image.resize((side, side), Image.Resampling.LANCZOS) for art, image in small.items()}
+                thumbs = {}
+                for art, image in small.items():
+                    if image.width == image.height:
+                        thumbs[art] = image.resize((side, side), Image.Resampling.LANCZOS)
+                    else:
+                        fitted = image.copy()
+                        fitted.thumbnail((side, side), Image.Resampling.LANCZOS)
+                        box = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+                        box.paste(fitted.convert("RGBA"), ((side - fitted.width) // 2, (side - fitted.height) // 2))
+                        thumbs[art] = box
                 covers_bundle = (small, large, thumbs)
             return device, usage, covers_bundle, listening(device)
         def loaded(result):

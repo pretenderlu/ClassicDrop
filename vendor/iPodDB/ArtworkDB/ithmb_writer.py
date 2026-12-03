@@ -14,8 +14,13 @@ from iPodDB.ArtworkDB.ithmb import (
 from iPodDB.ArtworkDB.ithmb_reordering import reorder_recursive_rgb555
 
 
-def encode_ithmb(pixels: DecodedImage, layout: IthmbLayout) -> bytes:
-    """Fit without cropping, center on black, then encode the complete raster."""
+def encode_ithmb(
+    pixels: DecodedImage,
+    layout: IthmbLayout,
+    *,
+    background: tuple[int, int, int] = (0, 0, 0),
+) -> bytes:
+    """Fit without cropping, center on background, then encode the complete raster."""
     if (
         pixels.width > 8192
         or pixels.height > 8192
@@ -48,7 +53,7 @@ def encode_ithmb(pixels: DecodedImage, layout: IthmbLayout) -> bytes:
     size = (max(1, round(pixels.width * scale)), max(1, round(pixels.height * scale)))
     # Pillow's optional NumPy size annotation is unresolved without NumPy.
     image = image.resize(size, Image.Resampling.LANCZOS)  # pyright: ignore[reportUnknownMemberType]
-    canvas = Image.new("RGB", (stored_width, stored_height))
+    canvas = Image.new("RGB", (stored_width, stored_height), background)
     left = layout.horizontal_padding if symmetric else 0
     top = layout.vertical_padding if symmetric else 0
     canvas.paste(

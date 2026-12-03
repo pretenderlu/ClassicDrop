@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 
-from iPodDB.ArtworkDB.ithmb import IthmbLayout, decode_ithmb
+from iPodDB.ArtworkDB.ithmb import IthmbLayout, IthmbPaddingMode, decode_ithmb
 from iPodDB.ArtworkDB.ithmb import IthmbPixelFormat as CoverPixelFormat
 from iPodDB.ArtworkDB.shared.artwork_index import ArtworkItem, IthmbLocation
 from iPodDB.library._artwork_paths import artwork_path
@@ -88,18 +88,29 @@ def select_artwork(
         return (0, edge, area) if edge >= target_px else (1, -edge, -area)
 
     location, cover, path = min(candidates, key=score)
+    vis_w = _visible_dimension(location.width, cover.width)
+    vis_h = _visible_dimension(location.height, cover.height)
+    hp = min(location.horizontal_padding, cover.width)
+    vp = min(location.vertical_padding, cover.height)
+    symmetric = (
+        (0 < hp < vis_w < cover.width and vis_w + hp <= cover.width)
+        or (0 < vp < vis_h < cover.height and vis_h + vp <= cover.height)
+    )
     return ArtworkRead(
         format_id=cover.format_id,
         relative_path=path,
         offset=location.offset,
         length=location.byte_length,
         _layout=IthmbLayout(
-            width=_visible_dimension(location.width, cover.width),
-            height=_visible_dimension(location.height, cover.height),
+            width=vis_w,
+            height=vis_h,
             row_bytes=cover.row_bytes,
             pixel_format=cover.pixel_format,
-            horizontal_padding=min(location.horizontal_padding, cover.width),
-            vertical_padding=min(location.vertical_padding, cover.height),
+            horizontal_padding=hp,
+            vertical_padding=vp,
+            padding_mode=(
+                IthmbPaddingMode.SYMMETRIC if symmetric else IthmbPaddingMode.TRAILING
+            ),
         ),
     )
 

@@ -86,6 +86,7 @@ class WriteTarget:
     include_auxiliary_image_records: bool = field(default=True, kw_only=True)
     artwork_checksum: WriteChecksum = WriteChecksum.NONE
     supports_sparse_artwork: bool = True
+    preserve_artwork_aspect: bool = field(default=False, kw_only=True)
     supports_lyrics: bool = field(default=True, kw_only=True)
     photo_formats: tuple[PhotoThumbnailFormat, ...] = ()
     photos_root_value: int | None = None
