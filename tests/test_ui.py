@@ -13,11 +13,15 @@ from test_classicdrop import FIXTURES, ROOT, mock_device
 from test_formats_playlists import write_wave
 from test_native_covers import ART_DB, FORMATS, covered_m4a, picture
 sys.path.insert(0, str(ROOT))
+import io
+import json
 from tkinter import ttk
+from PIL import Image
 import app
 import system
 from import_dialog import MODE_NAMES
 from library import Device, playlist_edit
+from native_covers import COVER_MODES
 from transfer import transfer
 
 
@@ -524,3 +528,126 @@ class WindowsUITests(unittest.TestCase):
                 ui.render()
                 ui.tools_button.invoke()
                 self.assertEqual(popup.call_args.args[0].entrycget("填写设备 GUID", "state"), "disabled")
+
+    def test_import_dialog_live_cover_mode_preview_and_default_persistence(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            settings = site / "settings.json"
+            track = site / "portrait.m4a"
+            # Tall 9:16 portrait image: green top/bottom bands, red middle square so every mode has a distinct visual result.
+            portrait = Image.new("RGB", (450, 800), (20, 180, 40))
+            portrait.paste(Image.new("RGB", (450, 450), (220, 30, 30)), (0, 175))
+            buf = io.BytesIO()
+            portrait.save(buf, format="PNG")
+            from mutagen.mp4 import MP4, MP4Cover
+            import shutil
+            shutil.copyfile(FIXTURES / "aac.m4a", track)
+            audio = MP4(track)
+            audio["©nam"] = ["竖图测试"]
+            audio["covr"] = [MP4Cover(buf.getvalue(), imageformat=MP4Cover.FORMAT_PNG)]
+            audio.save()
+
+            window = self.make_window()
+            ui = app.App(window, settings=settings)
+            window.geometry("900x560+28000+28000")
+            window.update()
+
+            def check(d):
+                self.assertEqual(d.cover_mode, "white")
+                self.assertEqual(d.cover_mode_box.get(), COVER_MODES["white"])
+                self.assertEqual(d.preview_image.width, d.preview_image.height)
+                self.assertEqual(d.preview_image.getpixel((1, d.preview_image.height // 2)), (255, 255, 255))
+                self.assertIn("450×800", d.hint["text"])
+                self.assertIn(COVER_MODES["white"], d.hint["text"])
+
+                d.cover_mode_box.set(COVER_MODES["black"])
+                d.cover_mode_box.event_generate("<<ComboboxSelected>>")
+                window.update()
+                self.assertEqual(d.cover_mode, "black")
+                self.assertEqual(ui.cover_mode, "black")
+                self.assertEqual(json.loads(settings.read_text(encoding="utf8"))["cover_mode"], "black")
+                self.assertEqual(d.preview_image.width, d.preview_image.height)
+                self.assertEqual(d.preview_image.getpixel((1, d.preview_image.height // 2)), (0, 0, 0))
+
+                d.cover_mode_box.set(COVER_MODES["crop"])
+                d.cover_mode_box.event_generate("<<ComboboxSelected>>")
+                window.update()
+                self.assertEqual(d.preview_image.width, d.preview_image.height)
+                r, g, b = d.preview_image.getpixel((2, 2))
+                self.assertGreater(r, 180)
+                self.assertLess(g, 80)
+
+                d.cover_mode_box.set(COVER_MODES["aspect"])
+                d.cover_mode_box.event_generate("<<ComboboxSelected>>")
+                window.update()
+                self.assertLess(d.preview_image.width, d.preview_image.height)
+                self.assertEqual(ui.cover_mode, "aspect")
+                self.assertEqual(json.loads(settings.read_text(encoding="utf8"))["cover_mode"], "aspect")
+                self.assertTrue(any(d.canvas.type(i) == "rectangle" for i in d.canvas.find_all()))
+                self.assertIn(COVER_MODES["aspect"], d.hint["text"])
+                d.cancel()
+
+            self.review(window, lambda: ui.add_files([track]), check)
+
+            # Reopening the dialog starts in the remembered default ("aspect") and previews non-square immediately.
+            def reopen(d):
+                self.assertEqual(d.cover_mode, "aspect")
+                self.assertEqual(d.cover_mode_box.get(), COVER_MODES["aspect"])
+                self.assertLess(d.preview_image.width, d.preview_image.height)
+                d.cancel()
+
+            self.review(window, lambda: ui.add_files([track]), reopen)
+
+            # Screenless devices disable the cover mode selector.
+            ui.device = SimpleNamespace(
+                writable=True, supports_alac=True, supports_covers=False,
+                profile=SimpleNamespace(name="iPod shuffle"),
+                library=SimpleNamespace(snapshot=SimpleNamespace(device_name="iPod shuffle", playlists=())),
+            )
+            def screenless(d):
+                self.assertEqual(str(d.cover_mode_box["state"]), "disabled")
+                self.assertIn("不支持显示封面", d.hint["text"])
+                d.cancel()
+
+            self.review(window, lambda: ui.add_files([track]), screenless)
+
+    def test_progress_bar_resets_maximum_and_glides_across_indeterminate_steps(self):
+        window = self.make_window()
+        ui = app.App(window)
+        window.geometry("900x560+28000+28000")
+        window.update()
+        try:
+            ui._show_progress()
+            ui._track_progress("检查歌曲 1/1 · portrait.m4a")
+            self.assertEqual(str(ui.progress["mode"]), "determinate")
+            self.assertEqual(float(ui.progress["maximum"]), 1.0)
+            self.assertAlmostEqual(float(ui.progress["value"]), 0.5)
+
+            # Returning to indeterminate after a 1-track step must restore maximum=100 instead of blinking 0<->1.
+            ui._track_progress("读取内嵌封面 · 竖图测试")
+            self.assertEqual(str(ui.progress["mode"]), "indeterminate")
+            self.assertEqual(float(ui.progress["maximum"]), 100.0)
+
+            # Consecutive indeterminate updates keep gliding smoothly instead of snapping back to 0.
+            ui.progress.step(12)
+            before = float(ui.progress["value"])
+            ui._track_progress("生成 1 首歌曲的原厂封面缩略图…")
+            self.assertEqual(str(ui.progress["mode"]), "indeterminate")
+            self.assertEqual(float(ui.progress["maximum"]), 100.0)
+            self.assertGreaterEqual(float(ui.progress["value"]), before)
+
+            ui._track_progress("正在下载更新 5.0 MB · 42%")
+            self.assertEqual(str(ui.progress["mode"]), "determinate")
+            self.assertEqual(float(ui.progress["maximum"]), 100.0)
+            self.assertEqual(float(ui.progress["value"]), 42.0)
+
+            # Ending after a small determinate batch must also restore maximum=100 for the next task.
+            ui._track_progress("准备删除 1/1 · track.m4a")
+            self.assertEqual(float(ui.progress["maximum"]), 1.0)
+            ui._end_progress()
+            self.assertEqual(str(ui.progress["mode"]), "indeterminate")
+            self.assertEqual(float(ui.progress["maximum"]), 100.0)
+            self.assertEqual(float(ui.progress["value"]), 0.0)
+            self.assertFalse(ui.progress.winfo_manager())
+        finally:
+            ui._end_progress()

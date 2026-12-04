@@ -76,6 +76,15 @@ def thumbnail(data, side, *, background=(255, 255, 255)):
         return rgb
 
 
+def cover_size(data):
+    """Return the EXIF-oriented pixel dimensions of an image without decoding all pixels."""
+    with _open_image(data) as image:
+        width, height = image.size
+        if image.getexif().get(274) in (5, 6, 7, 8):
+            return height, width
+        return width, height
+
+
 @dataclass(frozen=True)
 class Cover:
     path: Path

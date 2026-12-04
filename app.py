@@ -371,18 +371,24 @@ class App(RatingMixin):
         self.progress_after = None
         self.progress.pack(side="right", padx=self.px(0, 14))
         if str(self.progress["mode"]) == "indeterminate":
+            if float(self.progress["maximum"]) != 100:
+                self.progress.configure(maximum=100, value=0)
             self.progress.start(18)
 
     def _track_progress(self, text):
         step = re.match(r"\D*(\d+)/(\d+) · ", text)
         share = re.search(r" · (\d+)%$", text)
-        self.progress.stop()
         if share:
-            self.progress.configure(mode="determinate", maximum=100, value=int(share[1]))
+            self.progress.stop()
+            self.progress.configure(mode="determinate", maximum=100, value=max(0, min(int(share[1]), 100)))
         elif step and int(step[2]):
-            self.progress.configure(mode="determinate", maximum=int(step[2]), value=int(step[1]) - 0.5)
+            total = int(step[2])
+            self.progress.stop()
+            self.progress.configure(mode="determinate", maximum=total, value=max(0.0, min(int(step[1]) - 0.5, total)))
         else:
-            self.progress.configure(mode="indeterminate", value=0)
+            if str(self.progress["mode"]) != "indeterminate" or float(self.progress["maximum"]) != 100:
+                self.progress.stop()
+                self.progress.configure(mode="indeterminate", maximum=100, value=0)
             if self.progress.winfo_manager():
                 self.progress.start(18)
 
@@ -391,7 +397,7 @@ class App(RatingMixin):
             self.window.after_cancel(self.progress_after)
             self.progress_after = None
         self.progress.stop()
-        self.progress.configure(mode="indeterminate", value=0)
+        self.progress.configure(mode="indeterminate", maximum=100, value=0)
         self.progress.pack_forget()
 
     def _poll(self):
@@ -625,12 +631,13 @@ class App(RatingMixin):
             except OSError:
                 pass
 
-    def set_cover_mode(self, mode):
-        if mode == self.cover_mode or mode not in COVER_MODES or self.busy or _disabled(self.window):
+    def set_cover_mode(self, mode, *, from_dialog=False):
+        if mode == self.cover_mode or mode not in COVER_MODES or self.busy or (not from_dialog and _disabled(self.window)):
             return
         self.cover_mode = mode
         self._remember()
-        self.status.set(f"非正方形封面已设为：{COVER_MODES[mode]}（对后续传入和补齐的封面生效）。")
+        if not from_dialog:
+            self.status.set(f"非正方形封面已设为：{COVER_MODES[mode]}（对后续传入和补齐的封面生效）。")
 
     def set_theme(self, name):
         if name == theme.CURRENT or name not in theme.THEMES or self.busy or _disabled(self.window):
@@ -977,7 +984,10 @@ class App(RatingMixin):
                          snapshot=dev.library.snapshot if dev else None,
                          device_name=(dev.library.snapshot.device_name or (dev.profile.name if dev.profile else "iPod classic"))
                          if writable else "",
-                         allow_alac=dev.supports_alac if dev else True)
+                         allow_alac=dev.supports_alac if dev else True,
+                         cover_mode=self.cover_mode,
+                         supports_covers=dev.supports_covers if dev else True,
+                         on_cover_mode=lambda mode: self.set_cover_mode(mode, from_dialog=True))
         except Exception:
             system.WINDOWS and self.window.attributes("-disabled", False)
             raise

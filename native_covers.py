@@ -24,10 +24,10 @@ ART_DIR = "iPod_Control/Artwork"
 ART_DB = ART_DIR + "/ArtworkDB"
 SHARD = re.compile(r"iPod_Control/Artwork/F[0-9]+_[0-9]+\.ithmb", re.I)
 COVER_MODES = {
-    "white": "白底留白（默认）",
+    "white": "白底留白",
     "black": "黑底留白",
     "crop": "居中裁剪填满",
-    "aspect": "保留原图比例（实验）",
+    "aspect": "保留原图比例",
 }
 DEFAULT_COVER_MODE = "white"
 

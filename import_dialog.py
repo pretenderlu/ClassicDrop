@@ -12,7 +12,8 @@ from tkinterdnd2 import DND_FILES
 from audio_convert import DSD_FILES, LABELS, READERS
 import diagnostics
 from library import editable_playlist, validate_playlist_name
-from music_import import Cover, FIELDS, scan_inputs, thumbnail
+from music_import import Cover, FIELDS, cover_size, scan_inputs
+from native_covers import COVER_MODES, DEFAULT_COVER_MODE, square_cover
 import system
 import theme
 
@@ -37,7 +38,8 @@ def playlist_targets(snapshot, selected=None):
 
 class ImportDialog(tk.Toplevel):
     def __init__(self, parent, *, on_close, paths=(), initial=(), known=None, device_name="", snapshot=None,
-                 target=None, new_playlist=False, allow_alac=True):
+                 target=None, new_playlist=False, allow_alac=True, cover_mode=DEFAULT_COVER_MODE,
+                 on_cover_mode=None, supports_covers=True):
         super().__init__(parent)
         self.withdraw()
         self.title("导入预览")
@@ -47,6 +49,11 @@ class ImportDialog(tk.Toplevel):
         self.px = theme.scaler(parent)
         self.known = known or {}
         self.allow_alac = allow_alac
+        self.cover_mode = cover_mode if cover_mode in COVER_MODES else DEFAULT_COVER_MODE
+        self.on_cover_mode = on_cover_mode
+        self.supports_covers = supports_covers
+        self.preview_image = None
+        self._cover_size = None
         self.rows = {s.key: self._fit_song(s) for s in initial}
         self.key_by_iid = {str(s.key): s.key for s in initial}
         self.editing = bool(self.rows)
@@ -77,9 +84,9 @@ class ImportDialog(tk.Toplevel):
             widget.drop_target_register(DND_FILES)
             widget.dnd_bind("<<Drop>>", self._drop)
         self.update_idletasks()
-        width = min(self.px(940), self.winfo_screenwidth() - self.px(24))
+        width = min(self.px(960), self.winfo_screenwidth() - self.px(24))
         height = min(self.px(640), self.winfo_screenheight() - self.px(68))
-        self.minsize(min(width, self.px(760)), min(height, self.px(480)))
+        self.minsize(min(width, self.px(780)), min(height, self.px(500)))
         x = max(0, min(parent.winfo_rootx() + (parent.winfo_width() - width) // 2, self.winfo_screenwidth() - width))
         y = max(0, min(parent.winfo_rooty() + (parent.winfo_height() - height) // 2, self.winfo_screenheight() - height - 40))
         self.geometry(f"{width}x{height}+{x}+{y}")
@@ -134,31 +141,43 @@ class ImportDialog(tk.Toplevel):
 
         edit = ttk.Frame(content, padding=px(16, 0, 4, 0), style="Import.TFrame")
         edit.grid(row=0, column=1, sticky="ns")
-        edit.columnconfigure(0, minsize=px(280))
-        self.cover_side = px(144)
-        self.canvas = tk.Canvas(edit, width=self.cover_side, height=self.cover_side, bd=0, highlightthickness=1,
+        edit.columnconfigure(0, minsize=px(312))
+        cover_head = ttk.Frame(edit, style="Import.TFrame")
+        cover_head.grid(row=0, sticky="ew", pady=px(1, 6))
+        cover_head.columnconfigure(1, weight=1, minsize=px(172))
+        self.cover_side = px(128)
+        self.canvas = tk.Canvas(cover_head, width=self.cover_side, height=self.cover_side, bd=0, highlightthickness=1,
                                 highlightbackground=theme.LINE, bg=theme.SIDE)
-        self.canvas.grid(row=0, pady=px(1, 4))
-        self.cover_name = ttk.Label(edit, anchor="center", style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 9))
-        self.cover_name.grid(row=1, sticky="ew")
-        art = ttk.Frame(edit, style="Import.TFrame")
-        art.grid(row=2, pady=px(6, 8))
+        self.canvas.grid(row=0, column=0, rowspan=4, sticky="nw", padx=px(0, 12))
+        self.cover_name = ttk.Label(cover_head, anchor="w", wraplength=px(170), style="Import.TLabel",
+                                    foreground=theme.MUTED, font=(theme.FONT, 9))
+        self.cover_name.grid(row=0, column=1, sticky="ew", pady=px(0, 5))
+        art = ttk.Frame(cover_head, style="Import.TFrame")
+        art.grid(row=1, column=1, sticky="w", pady=px(0, 8))
         self.replace_button = ttk.Button(art, text="更换封面", command=self.pick_cover)
         self.replace_button.pack(side="left", padx=px(0, 6))
         self.clear_button = ttk.Button(art, text="移除封面", command=lambda: self.set_cover(None))
         self.clear_button.pack(side="left")
+        ttk.Label(cover_head, text="非正方形封面（默认）", style="Import.TLabel", foreground=theme.MUTED,
+                  font=(theme.FONT, 9)).grid(row=2, column=1, sticky="w", pady=px(2, 2))
+        self.cover_mode_box = ttk.Combobox(
+            cover_head, width=14, state="readonly" if self.supports_covers else "disabled",
+            values=list(COVER_MODES.values()))
+        self.cover_mode_box.grid(row=3, column=1, sticky="ew")
+        self.cover_mode_box.set(COVER_MODES[self.cover_mode])
+        self.cover_mode_box.bind("<<ComboboxSelected>>", self.change_cover_mode)
         def field(row, label, widget):
             ttk.Label(edit, text=label, style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 9)).grid(
                 row=row, sticky="w", pady=px(5, 1))
             widget.grid(row=row + 1, sticky="ew")
             return widget
-        for row, (key, label) in zip((3, 5, 7), zip(FIELDS, ("歌名", "歌手", "专辑"))):
+        for row, (key, label) in zip((1, 3, 5), zip(FIELDS, ("歌名", "歌手", "专辑"))):
             self.entries[key] = field(row, label, ttk.Entry(edit, textvariable=self.values[key]))
-        self.mode = field(9, "传输格式", ttk.Combobox(edit, state="readonly"))
+        self.mode = field(7, "传输格式", ttk.Combobox(edit, state="readonly"))
         self.mode.bind("<<ComboboxSelected>>", self.change_mode)
         self.hint_box = tk.Frame(edit, bg=theme.BAR, padx=px(10), pady=px(7))
-        self.hint_box.grid(row=11, sticky="ew", pady=px(10, 0))
-        self.hint = tk.Label(self.hint_box, wraplength=px(258), justify="left", anchor="w", bg=theme.BAR, fg=theme.MUTED,
+        self.hint_box.grid(row=9, sticky="ew", pady=px(10, 0))
+        self.hint = tk.Label(self.hint_box, wraplength=px(290), justify="left", anchor="w", bg=theme.BAR, fg=theme.MUTED,
                              font=(theme.FONT, 9))
         self.hint.pack(fill="x")
 
@@ -351,6 +370,11 @@ class ImportDialog(tk.Toplevel):
             lines.append("兼容转换保留采样率，最多输出双声道。")
         elif any(s.mode == "aac" for s in songs):
             lines.append("AAC-LC 使用立体声 256 / 单声道 128 kbps。")
+        if not self.supports_covers and any(s.cover for s in songs):
+            lines.append("当前机型不支持显示封面。")
+        elif self.supports_covers and self._cover_size and self._cover_size[0] != self._cover_size[1]:
+            width, height = self._cover_size
+            lines.append(f"原图 {width}×{height}，将按「{COVER_MODES[self.cover_mode]}」生成设备封面。")
         self.hint.configure(text="\n".join(lines))
         if lines:
             self.hint_box.grid()
@@ -362,16 +386,25 @@ class ImportDialog(tk.Toplevel):
         common = next(iter(covers)) if len(covers) == 1 else None
         note = "多张封面" if len(covers) > 1 else "无封面"
         self.photo = None
+        self.preview_image = None
+        self._cover_size = None
         if common:
             try:
-                self.photo = ImageTk.PhotoImage(thumbnail(common.read(), self.cover_side - self.px(2)), master=self)
+                data = common.read()
+                self._cover_size = cover_size(data)
+                preview = square_cover(data, self.cover_side - self.px(4), self.cover_mode)
+                self.preview_image = preview
+                self.photo = ImageTk.PhotoImage(preview, master=self)
                 note = common.label
             except (OSError, ValueError, MutagenError, Image.DecompressionBombError):
                 note = "封面无法读取"
         self.canvas.delete("all")
         center = self.cover_side // 2 + 1
         if self.photo:
-            self.canvas.create_image(center, center, image=self.photo)
+            item = self.canvas.create_image(center, center, image=self.photo)
+            if self.preview_image.width != self.preview_image.height:
+                x0, y0, x1, y1 = self.canvas.bbox(item)
+                self.canvas.create_rectangle(x0 - 1, y0 - 1, x1, y1, outline=theme.LINE)
         else:
             self.canvas.create_text(center, center, text="多张封面" if len(covers) > 1 else "无预览", fill=theme.MUTED)
         self.cover_name.configure(text=note)
@@ -398,6 +431,17 @@ class ImportDialog(tk.Toplevel):
                 self._row(self.rows[p])
         self._hint([self.rows[p] for p in self.selected_paths])
 
+    def change_cover_mode(self, _=None):
+        selected = next((k for k, v in COVER_MODES.items() if v == self.cover_mode_box.get()), None)
+        if not selected:
+            return
+        self.cover_mode = selected
+        if self.on_cover_mode:
+            self.on_cover_mode(selected)
+        songs = [self.rows[p] for p in self.selected_paths]
+        self._show_cover(songs)
+        self._hint(songs)
+
     def pick_cover(self):
         path = filedialog.askopenfilename(parent=self, title="选择专辑封面", filetypes=[("图片", "*.jpg *.jpeg *.png *.webp *.bmp")])
         if path:
@@ -409,7 +453,9 @@ class ImportDialog(tk.Toplevel):
     def set_cover(self, cover):
         for p in self.selected_paths:
             self.rows[p] = replace(self.rows[p], cover=cover)
-        self._show_cover([self.rows[p] for p in self.selected_paths])
+        songs = [self.rows[p] for p in self.selected_paths]
+        self._show_cover(songs)
+        self._hint(songs)
 
     def select_all(self, _=None):
         self.tree.selection_set(self.tree.get_children())
