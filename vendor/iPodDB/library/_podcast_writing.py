@@ -119,7 +119,9 @@ def normalize_podcast_order(
     generated: frozenset[int] = frozenset()
     if original_members != desired_members or (normalize and desired_members):
         if not special and desired_members:
-            if not any(kind == 3 for kind, _ in playlist_rows(document)):
+            has_ds3 = any(kind == 3 for kind, _ in playlist_rows(document))
+            has_ds2 = any(kind == 2 for kind, _ in playlist_rows(document))
+            if not has_ds3 and not (normalize and has_ds2):
                 issues.append(
                     WriteIssue(
                         "playlist.podcast_capability",

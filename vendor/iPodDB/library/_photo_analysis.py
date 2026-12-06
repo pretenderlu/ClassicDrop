@@ -322,6 +322,13 @@ def _analyze_albums(
                 "album_id",
                 detail="Authorize deletion only when this removal is intentional.",
             )
+    missing_master = not any(
+        album.kind is PhotoAlbumKind.MASTER for album in original.albums
+    )
+    desired_masters = sum(
+        1 for album in desired.albums if album.kind is PhotoAlbumKind.MASTER
+    )
+    allow_master_create = (creating or missing_master) and desired_masters == 1
     for album_id, album in wanted.items():
         prior = previous.get(album_id)
         if prior is None:
@@ -331,7 +338,7 @@ def _analyze_albums(
                 or not 0 < album_id <= 0xFFFFFFFF
                 or (
                     album.kind is not PhotoAlbumKind.ALBUM
-                    and not (creating and album.kind is PhotoAlbumKind.MASTER)
+                    and not (allow_master_create and album.kind is PhotoAlbumKind.MASTER)
                 )
                 or album.ipod is None
                 or type(album.ipod.album_type) is not int
@@ -339,7 +346,7 @@ def _analyze_albums(
                 or (album.kind is PhotoAlbumKind.MASTER and album.ipod.album_type != 1)
                 or (
                     album.ipod.album_type == 1
-                    and not (creating and album.kind is PhotoAlbumKind.MASTER)
+                    and not (allow_master_create and album.kind is PhotoAlbumKind.MASTER)
                 )
                 or type(album.ipod.transition_direction) is not int
                 or not 0 <= album.ipod.transition_direction <= 0xFF
@@ -428,8 +435,18 @@ def _analyze_albums(
                 artifact="PhotosDB",
             )
         )
+    retained_check_albums = (
+        desired.albums[1:]
+        if (
+            allow_master_create
+            and desired.albums
+            and desired.albums[0].album_id not in previous
+            and desired.albums[0].kind is PhotoAlbumKind.MASTER
+        )
+        else desired.albums
+    )
     desired_retained_prefix = tuple(
-        album.album_id for album in desired.albums[: len(original_order)]
+        album.album_id for album in retained_check_albums[: len(original_order)]
     )
     if desired_retained_prefix != original_order:
         issues.append(

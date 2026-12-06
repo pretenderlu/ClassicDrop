@@ -40,6 +40,7 @@ from iPodDB.iTunesDB.shared.chunk_defs.mhbd import MhbdHeader
 from iPodDB.iTunesDB.shared.chunk_defs.mhit import MhitHeader
 from iPodDB.library._artwork_paths import artwork_path as artwork_path
 from iPodDB.library._artwork_paths import validated_path as validated_path
+from iPodDB.library._identities import IdentityAllocator
 from iPodDB.library._artwork_timing import (
     artwork_formats,
     checked_artwork_count,
@@ -521,12 +522,21 @@ def reconcile_artwork(
         )
         for f in all_formats
     }
-    next_id = max(
-        artwork.header.next_mhii_id,
-        max(rows, default=0) + 1,
-        max((chunk.header.artwork_id_ref for chunk in track_chunks.values()), default=0)
-        + 1,
-        1,
+    used_artwork_ids = set(rows) | {
+        chunk.header.artwork_id_ref
+        for chunk in track_chunks.values()
+        if chunk.header.artwork_id_ref
+    }
+    id_allocator = IdentityAllocator(used_artwork_ids, 32)
+    max_used_artwork_id = max(used_artwork_ids, default=0)
+    header_next = artwork.header.next_mhii_id
+    preferred_next = max(
+        header_next if 0 < header_next < 0xFFFFFFFF else 0,
+        max_used_artwork_id + 1 if max_used_artwork_id < 0xFFFFFFFF else 0,
+        100 if max_used_artwork_id == 0 else 1,
+    )
+    id_allocator.cursor = (
+        preferred_next if 0 < preferred_next < id_allocator.limit else 100
     )
     art_mappings: list[IdentityMapping] = []
     resolved_assets: dict[int, int] = {}
@@ -681,9 +691,10 @@ def reconcile_artwork(
                     raise ValueError(
                         "Artwork replacement would leave an unsupported representation stale."
                     )
-            image_id, next_id = next_id, next_id + 1
-            if next_id > 0xFFFFFFFF:
-                raise ValueError("Artwork identities are exhausted.")
+            try:
+                image_id = id_allocator.take()
+            except ValueError as error:
+                raise ValueError("Artwork identities are exhausted.") from error
             row = source_row or new_artwork_chunk(MHII, MhiiHeader())
             children: list[ParsedChunk[ChunkHeader]] = []
             for frame in frames:
@@ -914,9 +925,10 @@ def reconcile_artwork(
             # own MHII identity and reverse link, sharing immutable byte ranges.
             if sum(thumbnail_payload(c) is not None for c in row.children) > 0xFFFF:
                 raise ValueError("Artwork exceeds the native thumbnail count limit.")
-            image_id, next_id = next_id, next_id + 1
-            if next_id > 0xFFFFFFFF:
-                raise ValueError("Artwork identities are exhausted.")
+            try:
+                image_id = id_allocator.take()
+            except ValueError as error:
+                raise ValueError("Artwork identities are exhausted.") from error
             row = replace(
                 row,
                 header=replace(row.header, image_id=image_id, db_track_id_ref=owner),
@@ -964,7 +976,13 @@ def reconcile_artwork(
         ),
     )
     if art_mappings:
-        artwork = replace(artwork, header=replace(artwork.header, next_mhii_id=next_id))
+        try:
+            next_mhii_id = id_allocator.take()
+        except ValueError:
+            next_mhii_id = 0xFFFFFFFF
+        artwork = replace(
+            artwork, header=replace(artwork.header, next_mhii_id=next_mhii_id)
+        )
     file_dataset = next(
         (
             s

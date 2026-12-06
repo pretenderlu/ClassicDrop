@@ -109,7 +109,11 @@ def verify_artwork(
         raise ValueError(
             "Created artwork reused a retained image or Track artwork reference."
         )
-    if generated and artwork.header.next_mhii_id <= max(rows):
+    if generated and (
+        artwork.header.next_mhii_id == 0
+        or artwork.header.next_mhii_id in rows
+        or (max(rows) < 0xFFFFFFFF and artwork.header.next_mhii_id <= max(rows))
+    ):
         raise ValueError("ArtworkDB next image identity would reuse an existing image.")
     index = build_artwork_index(artwork)
     outputs = {f.relative_path.casefold(): f.data for f in files}

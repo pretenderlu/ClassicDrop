@@ -998,6 +998,7 @@ def _friendly_write_issues(issues):
     seen = set()
     for issue in issues:
         raw = (issue.message or "").strip()
+        code = (getattr(issue, "code", "") or "").strip()
         if not raw or raw in seen:
             continue
         seen.add(raw)
@@ -1006,10 +1007,22 @@ def _friendly_write_issues(issues):
             msg = "设备原有曲库排序索引结构异常，已中止写入以保护原有数据。"
         elif "references the deleted playlist" in low:
             msg = "设备上有智能播放列表引用了这个歌单，请先在 iTunes 中解除引用后再删除。"
-        elif "not understood" in low or "unsupported" in low:
-            msg = "设备曲库包含暂不支持改写的扩展索引，已中止写入以保护原有数据。"
+        elif code == "playlist.podcast_capability" or "podcast-aware dataset" in low:
+            msg = "设备现有曲库缺少播客专用分区结构，无法写入播客。"
         elif "conflicting source identities" in low:
             msg = "播客节目与同作者的音乐专辑名称冲突，请区分名称后再试。"
+        elif "podcast" in low and ("ambiguous" in low or "conflicting" in low or "must remain together" in low):
+            msg = "设备原有播客分组结构存在异常，已中止写入以保护原有数据。"
+        elif "artwork" in low and ("exhausted" in low or "unsupported" in low or "malformed" in low or "stale" in low):
+            msg = "设备原有封面库索引存在异常或不兼容格式，已中止写入以保护原有数据。"
+        elif "video metadata" in low:
+            msg = "视频播放信息校验未通过，请重新选择视频文件后再试。"
+        elif code == "library.identity_exhausted" or "identities are exhausted" in low or "no unused" in low:
+            msg = "设备曲库编号空间已满，无法分配新编号。"
+        elif "genius" in low:
+            msg = "设备包含原厂 Genius 播放列表限制，已中止写入以保护原有数据。"
+        elif "not understood" in low or "unsupported" in low:
+            msg = "设备曲库包含暂不支持改写的扩展索引，已中止写入以保护原有数据。"
         else:
             msg = raw
         if msg not in lines:

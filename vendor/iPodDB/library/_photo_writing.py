@@ -10,6 +10,7 @@ from iPodDB.library._document_edit import rebuild
 from iPodDB.library.photos import (
     Photo,
     PhotoAlbum,
+    PhotoAlbumKind,
     PhotoLibrary,
     PhotoRepresentationKind,
 )
@@ -190,7 +191,11 @@ def reconcile_photos(
         )
         container = rebuild(album_dataset.chunk.children[0], replacements)
         for album in additions:
-            container = container.append_child(_new_album(album, persistent_track_ids))
+            chunk = _new_album(album, persistent_track_ids)
+            if album.kind is PhotoAlbumKind.MASTER and container.children:
+                container = replace(container, children=(chunk, *container.children))
+            else:
+                container = container.append_child(chunk)
         replacements[id(album_dataset.chunk)] = replace(
             album_dataset.chunk,
             children=(container, *album_dataset.chunk.children[1:]),
@@ -198,13 +203,12 @@ def reconcile_photos(
 
     result = rebuild(document, replacements)
     if photo_additions:
-        next_identity = (
+        next_identity = min(
+            0xFFFFFFFF,
             max((photo.photo_id for photo in desired.photos), default=99)
             + len(desired.albums)
-            + 1
+            + 1,
         )
-        if next_identity > 0xFFFFFFFF:
-            raise ValueError("The Photo identity space is exhausted.")
         result = replace(
             result,
             header=replace(

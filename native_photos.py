@@ -101,6 +101,54 @@ def load_photo_thumbnail(root, photo, formats, target_px=160):
     return Image.frombytes("RGB", (pixels.width, pixels.height), pixels.rgb888)
 
 
+def _next_u32_id(used, start=1):
+    """Allocate a unique unsigned 32-bit identity in [1, 0xFFFFFFFF], wrapping safely past 0xFFFFFFFF."""
+    used_set = {int(i) for i in used}
+    if used_set:
+        cand = max(used_set) + 1
+        if start <= cand <= 0xFFFFFFFF and cand not in used_set:
+            return cand
+    cand = max(1, int(start))
+    while cand in used_set and cand <= 0xFFFFFFFF:
+        cand += 1
+    if cand > 0xFFFFFFFF:
+        raise ValueError("照片库编号空间已满，无法分配新编号。")
+    return cand
+
+
+def _friendly_photo_issues(issues):
+    """Deduplicate and translate low-level PhotosDB write validation issues into clear Chinese."""
+    diagnostics.log.warning("PhotosDB 写入检查未通过：%s", "; ".join(f"{i.code}: {i.message}" for i in issues))
+    lines = []
+    seen = set()
+    for issue in issues:
+        raw = (issue.message or "").strip()
+        code = (getattr(issue, "code", "") or "").strip()
+        if not raw or raw in seen:
+            continue
+        seen.add(raw)
+        low = raw.lower()
+        if code == "photos.empty_creation" or "create a photo database by adding" in low:
+            msg = "当前 iPod 还没有初始化照片库，请先添加至少一张照片，再新建相册。"
+        elif code == "photo_album.master_required" or "master album" in low:
+            msg = "设备原有照片库缺少主相册结构，已中止写入以保护原有数据。"
+        elif code == "photo_album.invalid_creation_policy" or "unique u32 identity" in low:
+            msg = "照片相册编号或机型相册类型校验未通过，已中止写入以保护原有照片库。"
+        elif code == "photos.read_only_formats" or "file formats are retained" in low:
+            msg = "设备现有照片库的缩略图格式声明与当前机型不一致，已中止写入。"
+        elif code == "photos.read_only_order" or "cannot be rearranged" in low:
+            msg = "原厂照片库不支持重排照片顺序。"
+        elif "unsupported" in low or "not supported" in low:
+            msg = "当前设备照片库包含暂不支持改写的扩展结构，已中止写入。"
+        else:
+            msg = raw
+        if msg not in lines:
+            lines.append(msg)
+        if len(lines) >= 4:
+            break
+    return "照片库未通过写入检查。\n" + ("\n".join(lines) if lines else "请点右下角「反馈」查看详细日志。")
+
+
 def _photo_target(device, artwork):
     formats = photo_formats(artwork)
     return replace(
@@ -377,7 +425,7 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
                 new_rel = f"{PHOTO_THUMBS}/F{fmt.format_id}_{next_num}.ithmb"
                 shards[fmt.format_id] = [new_rel, next_num, bytearray(), None]
 
-        next_photo_id = max((p.photo_id for p in existing.photos), default=99) + 1
+        used_photo_ids = {p.photo_id for p in existing.photos}
         now = int(time.time())
         new_photos = []
         raw_originals = {}  # rel_path -> bytes
@@ -429,14 +477,15 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
                 if fmt.format_id not in declared_formats:
                     declared_formats[fmt.format_id] = PhotoFileFormat(fmt.format_id, len(encoded))
             mtime = int(path.stat().st_mtime)
+            photo_id = _next_u32_id(used_photo_ids, 100)
+            used_photo_ids.add(photo_id)
             photo = Photo(
-                photo_id=next_photo_id,
+                photo_id=photo_id,
                 original_date=mtime or now,
                 taken_date=mtime or now,
                 source_size_bytes=len(jpeg),
                 representations=tuple(reps),
             )
-            next_photo_id += 1
             new_photos.append(photo)
             pending_records.append((photo, orig_rel, used_shard_fids))
 
@@ -474,8 +523,9 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
         albums = list(existing.albums)
         master_idx = next((i for i, a in enumerate(albums) if a.kind is PhotoAlbumKind.MASTER), None)
         if master_idx is None:
+            master_id = _next_u32_id((a.album_id for a in albums), 1)
             albums.insert(0, PhotoAlbum(
-                album_id=1, name="Photo Library", photo_ids=tuple(p.photo_id for p in all_photos),
+                album_id=master_id, name="Photo Library", photo_ids=tuple(p.photo_id for p in all_photos),
                 kind=PhotoAlbumKind.MASTER, ipod=IPodPhotoAlbumDetails(album_type=1),
             ))
         else:
@@ -483,7 +533,7 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
             albums[master_idx] = replace(m, photo_ids=m.photo_ids + new_ids)
 
         if new_album_name is not None:
-            next_alb_id = max((a.album_id for a in albums), default=1) + 1
+            next_alb_id = _next_u32_id((a.album_id for a in albums), 2)
             creation_type = getattr(artwork, "photo_album_creation_type", 2) or 2
             albums.append(PhotoAlbum(
                 album_id=next_alb_id, name=new_album_name, photo_ids=new_ids,
@@ -504,7 +554,7 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
         plan = lib.analyze(draft, target)
         result = lib.prepare(plan, WriteResources(photos=tuple(prepared_assets), pending_playback_sidecars=False))
         if result.prepared is None or result.prepared.photos is None:
-            raise ValueError("照片库未通过写入检查。\n" + "\n".join(i.message for i in result.issues[:4]))
+            raise ValueError(_friendly_photo_issues(result.issues))
 
         shard_prefixes = {rel: pref for rel, (_, pref) in shard_sources.items() if pref is not None}
         _publish_photo_files(device, backups, old_db, result.prepared.photos, file_writes,
@@ -528,22 +578,25 @@ def _commit_photo_edit(device, backups, mutator, *, delete_omissions=False, orph
         plan = lib.analyze(draft, target)
         result = lib.prepare(plan, WriteResources(pending_playback_sidecars=False))
         if result.prepared is None or result.prepared.photos is None:
-            raise ValueError("照片库未通过写入检查。\n" + "\n".join(i.message for i in result.issues[:4]))
+            raise ValueError(_friendly_photo_issues(result.issues))
         _publish_photo_files(device, backups, old_db, result.prepared.photos, {}, orphan_originals=(*orphan_originals, *orphans))
 
 
 def create_photo_album(device, name, backups, *, photo_ids=()):
     def edit(existing, artwork):
+        if not existing.photos and not inside(device.root, PHOTO_DB).is_file():
+            raise ValueError("当前 iPod 还没有初始化照片库，请先添加至少一张照片，再新建相册。")
         cleaned = _validate_album_name(existing, name)
         albums = list(existing.albums)
         if not any(a.kind is PhotoAlbumKind.MASTER for a in albums):
+            master_id = _next_u32_id((a.album_id for a in albums), 1)
             albums.insert(0, PhotoAlbum(
-                album_id=1, name="Photo Library", photo_ids=tuple(p.photo_id for p in existing.photos),
+                album_id=master_id, name="Photo Library", photo_ids=tuple(p.photo_id for p in existing.photos),
                 kind=PhotoAlbumKind.MASTER, ipod=IPodPhotoAlbumDetails(album_type=1),
             ))
         valid = {p.photo_id for p in existing.photos}
         members = tuple(dict.fromkeys(pid for pid in photo_ids if pid in valid))
-        next_id = max((a.album_id for a in albums), default=1) + 1
+        next_id = _next_u32_id((a.album_id for a in albums), 2)
         creation_type = getattr(artwork, "photo_album_creation_type", 2) or 2
         albums.append(PhotoAlbum(
             album_id=next_id, name=cleaned, photo_ids=members,

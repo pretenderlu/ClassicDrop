@@ -320,3 +320,41 @@ def ensure_companion(
     children = list(document.children)
     children.insert(source.path.child_indexes[0] + 1, companion)
     return replace(document, children=tuple(children))
+
+
+def ensure_podcast_dataset(
+    document: DatabaseDocument[MhbdHeader],
+    allocator: IdentityAllocator,
+) -> DatabaseDocument[MhbdHeader]:
+    """Create a podcast-aware dataset 3 mirroring dataset 2 when a legacy library lacks one."""
+    datasets = document.find_chunks(MhsdHeader)
+    if any(s.chunk.header.dataset_type == 3 for s in datasets):
+        return document
+    source = next((s for s in datasets if s.chunk.header.dataset_type == 2), None)
+    if source is None:
+        return document
+    rows: list[ParsedChunk[ChunkHeader]] = []
+    for child in source.chunk.children[0].children:
+        if not isinstance(child.header, MhypHeader):
+            rows.append(child)
+            continue
+        rekeyed = tuple(
+            replace(
+                entry,
+                header=replace(
+                    entry.header, mhip_persistent_id=allocator.take()
+                ),
+            )
+            if isinstance(entry.header, MhipHeader)
+            else entry
+            for entry in child.children
+        )
+        rows.append(replace(child, children=rekeyed))
+    podcast_ds = new_itunes_chunk(
+        MHSD,
+        MhsdHeader(dataset_type=3),
+        children=(replace(source.chunk.children[0], children=tuple(rows)),),
+    )
+    children = list(document.children)
+    children.insert(source.path.child_indexes[0], podcast_ds)
+    return replace(document, children=tuple(children))

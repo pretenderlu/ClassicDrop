@@ -1,19 +1,39 @@
 import gc
 import json
 import os
+import plistlib
+import shutil
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from test_classicdrop import ROOT, mock_device
+from PIL import Image
+
+from test_classicdrop import FIXTURES, GUID, ROOT, mock_device
+from test_native_covers import covered_m4a
 
 sys.path.insert(0, str(ROOT))
 import app
-from library import Device, rename_device
+from iPodDB.ArtworkDB.parser.parse_ArtworkDB import parse_ArtworkDB
+from iPodDB.ArtworkDB.shared.chunk_defs.mhii import MhiiHeader as ArtMhiiHeader
+from iPodDB.ArtworkDB.writer.write_ArtworkDB import write_ArtworkDB
+from iPodDB.iTunesDB.parser.parse_iTunesDB import parse_iTunesDB
+from iPodDB.iTunesDB.shared.chunk_defs.mhit import MhitHeader
+from iPodDB.iTunesDB.shared.chunk_defs.mhsd import MhsdHeader
+from iPodDB.iTunesDB.writer.signature import sign_hash58, verify_hash58
+from iPodDB.iTunesDB.writer.write_iTunesDB import write_iTunesDB
+from iPodDB.library import PhotoAlbumKind, WriteChecksum, WriteIssue, WriteTarget, create_empty_library
+from iPodDB.PhotosDB.parser.parse_PhotosDB import parse_PhotosDB
+from iPodDB.PhotosDB.shared.constants import PhotosDatasetType
+from iPodDB.PhotosDB.writer.write_PhotosDB import write_PhotosDB
+from library import DB, MUSIC, Device, _friendly_write_issues, is_podcast, rename_device
 from music_import import DRM_AUDIO_MESSAGE, scan_inputs
+import native_covers
+import native_photos
 from native_photos import PHOTO_STAGE
 import transfer as tr
 
@@ -293,6 +313,208 @@ class BackupRetentionAndUnverifiedGateTests(unittest.TestCase):
             self.assertEqual(songs2, [])
             self.assertEqual(len(errs2), 1)
             self.assertIn(DRM_AUDIO_MESSAGE, errs2[0])
+
+    def test_legacy_photo_db_missing_master_u32_overflow_and_uninitialized_album(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "ipod"
+            backups = site / "backups"
+            dev = mock_device(root, model="MC293")
+            img1 = site / "one.jpg"
+            img2 = site / "two.jpg"
+            Image.new("RGB", (120, 90), (210, 80, 60)).save(img1)
+            Image.new("RGB", (90, 120), (60, 130, 210)).save(img2)
+
+            # 1) Uninitialized photo DB + create_photo_album yields clear Chinese guidance (no raw English).
+            with self.assertRaises(ValueError) as ctx:
+                native_photos.create_photo_album(dev, "旅行", backups)
+            self.assertIn("请先添加至少一张照片", str(ctx.exception))
+
+            # Seed one valid photo DB, then craft legacy edge-case variants from it.
+            self.assertEqual(native_photos.add_photos(dev, [img1], backups), 1)
+            seeded_raw = (root / native_photos.PHOTO_DB).read_bytes()
+
+            # 2) Existing empty Photo Database (0 photos, 0 albums -> missing Master): add_photos heals it!
+            doc_empty = parse_PhotosDB(seeded_raw)
+            empty_children = []
+            for ds in doc_empty.children:
+                if ds.header.dataset_type in (PhotosDatasetType.IMAGE_LIST, PhotosDatasetType.PHOTO_ALBUM_LIST):
+                    empty_children.append(replace(ds, children=(replace(ds.children[0], children=()),)))
+                else:
+                    empty_children.append(ds)
+            empty_raw = write_PhotosDB(replace(doc_empty, children=tuple(empty_children)))
+            (root / native_photos.PHOTO_DB).write_bytes(empty_raw)
+            self.assertEqual(native_photos.add_photos(dev, [img1], backups), 1)
+            _, plib = native_photos.load_photo_library(dev)
+            self.assertEqual(len(plib.photos), 1)
+            self.assertEqual(plib.albums[0].kind, PhotoAlbumKind.MASTER)
+            self.assertEqual(plib.albums[0].photo_ids, (plib.photos[0].photo_id,))
+
+            # 3) Existing empty Photo Database (0 photos, 0 albums): create_photo_album heals Master + adds album!
+            (root / native_photos.PHOTO_DB).write_bytes(empty_raw)
+            native_photos.create_photo_album(dev, "回忆", backups)
+            _, plib = native_photos.load_photo_library(dev)
+            self.assertEqual(plib.albums[0].kind, PhotoAlbumKind.MASTER)
+            user_alb = next(a for a in plib.albums if a.kind is PhotoAlbumKind.ALBUM)
+            self.assertEqual(user_alb.name, "回忆")
+            self.assertEqual(native_photos.add_photos(dev, [img2], backups, album_id=user_alb.album_id), 1)
+            _, plib = native_photos.load_photo_library(dev)
+            self.assertEqual(len(plib.photos), 1)
+            self.assertEqual(next(a for a in plib.albums if a.album_id == user_alb.album_id).photo_ids,
+                             (plib.photos[0].photo_id,))
+
+            # 4) Existing Photo Database with album_id=1 (non-master) and NO Master: Master gets free ID and goes first.
+            doc_nomaster = parse_PhotosDB(seeded_raw)
+            nm_children = []
+            for ds in doc_nomaster.children:
+                if ds.header.dataset_type == PhotosDatasetType.PHOTO_ALBUM_LIST:
+                    lst = ds.children[0]
+                    mhba = lst.children[0]
+                    non_master = replace(mhba, header=replace(mhba.header, album_id=1, album_type=2))
+                    nm_children.append(replace(ds, children=(replace(lst, children=(non_master,)),)))
+                else:
+                    nm_children.append(ds)
+            (root / native_photos.PHOTO_DB).write_bytes(write_PhotosDB(replace(doc_nomaster, children=tuple(nm_children))))
+            self.assertEqual(native_photos.add_photos(dev, [img2], backups), 1)
+            _, plib = native_photos.load_photo_library(dev)
+            self.assertEqual(plib.albums[0].kind, PhotoAlbumKind.MASTER)
+            self.assertEqual(len(plib.photos), 2)
+            self.assertEqual(len(plib.albums[0].photo_ids), 2)
+
+            # 5) Existing Master album_id=0xFFFFFFFF and photo_id=0xFFFFFFFF: u32 allocator wraps safely!
+            doc_max = parse_PhotosDB(seeded_raw)
+            max_children = []
+            for ds in doc_max.children:
+                if ds.header.dataset_type == PhotosDatasetType.IMAGE_LIST:
+                    lst = ds.children[0]
+                    mhii = lst.children[0]
+                    mhii_max = replace(mhii, header=replace(mhii.header, image_id=0xFFFFFFFF))
+                    max_children.append(replace(ds, children=(replace(lst, children=(mhii_max,)),)))
+                elif ds.header.dataset_type == PhotosDatasetType.PHOTO_ALBUM_LIST:
+                    lst = ds.children[0]
+                    mhba = lst.children[0]
+                    mhias = tuple(replace(c, header=replace(c.header, image_id=0xFFFFFFFF))
+                                  if hasattr(c.header, "image_id") else c for c in mhba.children)
+                    mhba_max = replace(mhba, header=replace(mhba.header, album_id=0xFFFFFFFF), children=mhias)
+                    max_children.append(replace(ds, children=(replace(lst, children=(mhba_max,)),)))
+                else:
+                    max_children.append(ds)
+            (root / native_photos.PHOTO_DB).write_bytes(write_PhotosDB(replace(doc_max, children=tuple(max_children))))
+            native_photos.create_photo_album(dev, "溢出测试", backups)
+            self.assertEqual(native_photos.add_photos(dev, [img2], backups, new_album_name="第二册"), 1)
+            _, plib = native_photos.load_photo_library(dev)
+            self.assertEqual(len(plib.photos), 2)
+            self.assertTrue(all(0 < p.photo_id <= 0xFFFFFFFF for p in plib.photos))
+            self.assertTrue(all(0 < a.album_id <= 0xFFFFFFFF for a in plib.albums))
+            self.assertEqual({a.name for a in plib.albums if a.kind is PhotoAlbumKind.ALBUM}, {"溢出测试", "第二册"})
+
+    def test_legacy_itunesdb_without_dataset3_self_heals_on_podcast_transfer(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "ipod"
+            backups = site / "backups"
+            (root / DB).parent.mkdir(parents=True)
+            (root / MUSIC / "F00").mkdir(parents=True)
+            info = root / "iPod_Control/Device/SysInfoExtended"
+            info.parent.mkdir()
+            info.write_bytes(plistlib.dumps({"FireWireGUID": int.from_bytes(GUID, "big"), "ModelNumStr": "MC293"}))
+            # Build a legacy iTunesDB WITHOUT Dataset 3 (supports_podcasts=False).
+            target = WriteTarget(checksum=WriteChecksum.HASH58, firewire_guid=GUID, database_version=0x30)
+            legacy_db = create_empty_library("老库 iPod", target, supports_podcasts=False).prepared.itunes
+            self.assertNotIn(3, [s.chunk.header.dataset_type for s in parse_iTunesDB(legacy_db).find_chunks(MhsdHeader)])
+            (root / DB).write_bytes(legacy_db)
+
+            # Seed one normal music track + playlist first.
+            dev = Device.open(root)
+            music_src = site / "song.mp3"
+            shutil.copyfile(FIXTURES / "tone.mp3", music_src)
+            tr.transfer(dev, [music_src], backups, new_playlist_name="常听")
+
+            # Now transfer a podcast episode into this Dataset-2-only legacy DB.
+            dev = Device.open(root)
+            pod_src = site / "ep1.mp3"
+            shutil.copyfile(FIXTURES / "aac.m4a", pod_src.with_suffix(".m4a"))
+            pod_file = pod_src.with_suffix(".m4a")
+            songs, errs = scan_inputs([pod_file], {}, lambda _: None, lambda: False)
+            self.assertEqual(errs, [])
+            pod_song = replace(songs[0], title="第一期", artist="主播甲", album="技术电台", media_kind="podcast")
+            added, skipped, _ = tr.transfer(dev, [pod_song.key], backups, reviewed={pod_song.key: pod_song})
+            self.assertEqual((added, skipped), (1, 0))
+
+            dev2 = Device.open(root)
+            self.assertTrue(verify_hash58(dev2.original, GUID))
+            ds_types = [s.chunk.header.dataset_type for s in parse_iTunesDB(dev2.original).find_chunks(MhsdHeader)]
+            self.assertIn(3, ds_types)
+            self.assertLess(ds_types.index(3), ds_types.index(2))
+            self.assertEqual(len(dev2.library.snapshot.tracks), 2)
+            self.assertEqual([t.title for t in dev2.library.snapshot.tracks if is_podcast(t)], ["第一期"])
+            self.assertIn("常听", [p.name for p in dev2.library.snapshot.playlists])
+
+            # Second podcast episode also succeeds cleanly.
+            pod2_file = site / "ep2.m4a"
+            shutil.copyfile(FIXTURES / "lossless.m4a", pod2_file)
+            songs2, errs2 = scan_inputs([pod2_file], {}, lambda _: None, lambda: False)
+            self.assertEqual(errs2, [])
+            pod_song2 = replace(songs2[0], title="第二期", artist="主播甲", album="技术电台", media_kind="podcast")
+            added2, _, _ = tr.transfer(dev2, [pod_song2.key], backups, reviewed={pod_song2.key: pod_song2})
+            self.assertEqual(added2, 1)
+            self.assertEqual(len([t for t in Device.open(root).library.snapshot.tracks if is_podcast(t)]), 2)
+
+    def test_legacy_artworkdb_max_u32_identity_wraps_safely(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "ipod"
+            backups = site / "backups"
+            dev = mock_device(root, model="MC293")
+
+            first = covered_m4a(site / "first.m4a", "red")
+            second = covered_m4a(site / "second.m4a", "blue")
+            tr.transfer(dev, [first], backups)
+
+            # Mutate ArtworkDB + iTunesDB to simulate a 3rd-party DB with next_mhii_id=0xFFFFFFFF & image_id=0xFFFFFFFF.
+            art_path = root / native_covers.ART_DB
+            art_doc = parse_ArtworkDB(art_path.read_bytes())
+            mhii_sel = art_doc.find_chunks(ArtMhiiHeader)[0]
+            art_doc = art_doc.replace_chunk(
+                mhii_sel, replace(mhii_sel.chunk, header=replace(mhii_sel.chunk.header, image_id=0xFFFFFFFF)),
+            )
+            art_doc = replace(art_doc, header=replace(art_doc.header, next_mhii_id=0xFFFFFFFF))
+            art_path.write_bytes(write_ArtworkDB(art_doc))
+
+            db_doc = parse_iTunesDB((root / DB).read_bytes())
+            mhit_sel = db_doc.find_chunks(MhitHeader)[0]
+            db_doc = db_doc.replace_chunk(
+                mhit_sel, replace(mhit_sel.chunk, header=replace(mhit_sel.chunk.header, artwork_id_ref=0xFFFFFFFF)),
+            )
+            (root / DB).write_bytes(sign_hash58(write_iTunesDB(db_doc), GUID))
+
+            dev = Device.open(root)
+            added, skipped, _ = tr.transfer(dev, [second], backups)
+            self.assertEqual((added, skipped), (1, 0))
+            dev2 = Device.open(root)
+            art_ids = [t.artwork_id for t in dev2.library.snapshot.tracks]
+            self.assertEqual(len(art_ids), 2)
+            self.assertEqual(art_ids[0], 0xFFFFFFFF)
+            self.assertTrue(0 < art_ids[1] < 0xFFFFFFFF)
+            small, _ = native_covers.device_covers(dev2)
+            self.assertEqual(set(small), set(art_ids))
+
+    def test_friendly_write_and_photo_issue_translations(self):
+        msg = _friendly_write_issues([
+            WriteIssue("playlist.podcast_capability", "Creating the special Podcasts playlist requires an established podcast-aware dataset."),
+            WriteIssue("library.identity_exhausted", "No unused 32-bit identities remain."),
+            WriteIssue("resources.invalid_video_metadata", "Video metadata requires a video media write."),
+        ])
+        self.assertIn("缺少播客专用分区结构", msg)
+        self.assertIn("编号空间已满", msg)
+        self.assertIn("视频播放信息校验未通过", msg)
+
+        pmsg = native_photos._friendly_photo_issues([
+            WriteIssue("photo_album.invalid_creation_policy", "Creating a Photo Album requires a unique u32 identity."),
+            WriteIssue("photos.empty_creation", "Create a Photo Database by adding a prepared Photo."),
+        ])
+        self.assertIn("照片相册编号或机型相册类型校验未通过", pmsg)
+        self.assertIn("请先添加至少一张照片", pmsg)
 
 
 if __name__ == "__main__":

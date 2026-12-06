@@ -29,6 +29,7 @@ from iPodDB.library._hidden_writing import ensure_master_indexes, reconcile_hidd
 from iPodDB.library._identities import IdentityAllocator
 from iPodDB.library._playlist_datasets import (
     ensure_companion,
+    ensure_podcast_dataset,
     is_visible,
     playlist_rows,
 )
@@ -99,6 +100,11 @@ def reconcile(
     existing_rows = frozenset(
         (k, s.chunk.header.playlist_id) for k, s in playlist_rows(document)
     )
+    if generated_podcasts and not any(kind == 3 for kind, _ in existing_rows):
+        document = ensure_podcast_dataset(document, occurrence_allocator)
+        existing_rows = frozenset(
+            (k, s.chunk.header.playlist_id) for k, s in playlist_rows(document)
+        )
     if resolved.affected_datasets.intersection((2, 3)) and (
         not resolved.plan.target.sqlite_database
         or any(kind == 2 for kind, _ in existing_rows)
