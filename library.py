@@ -816,7 +816,7 @@ def video_track(source, track_id, destination, size, *, song=None):
     return track, info.has_audio, VideoPlaybackMetadata(subtitle=subtitle, has_closed_captions=False)
 
 
-def select_additions(device, files, report, *, reviewed_items=()):
+def select_additions(device, files, report, *, reviewed_items=(), allow_duplicate_indices=frozenset()):
     music = inside(device.root, MUSIC)
     folders = sorted(p.name for p in music.iterdir() if re.fullmatch(r"F\d\d", p.name, re.I) and p.is_dir()) if music.is_dir() else []
     folders = folders or ["F00"]
@@ -831,6 +831,7 @@ def select_additions(device, files, report, *, reviewed_items=()):
     for idx, file in enumerate(files, 1):
         source = Path(file).resolve(strict=True)
         song = reviewed_items[idx - 1] if idx - 1 < len(reviewed_items) else None
+        allow_dup = (idx - 1) in allow_duplicate_indices
         report(f"检查媒体 {idx}/{len(files)} · {source.name}")
         try:
             if source.suffix.lower() not in FORMATS or not source.is_file():
@@ -842,7 +843,7 @@ def select_additions(device, files, report, *, reviewed_items=()):
                 candidate = inside(device.root, rel)
                 if candidate.is_file():
                     seen.setdefault(fingerprint(candidate), existing_id)
-            if digest in seen:
+            if digest in seen and not allow_dup:
                 skipped += 1
                 track_ids.append(seen[digest])
                 continue
@@ -861,7 +862,7 @@ def select_additions(device, files, report, *, reviewed_items=()):
                     raise ValueError("当前连接的 iPod 机型不支持播客。")
                 track, enc = audio_track(source, -1 - len(additions), dest, size, allow_alac=device.supports_alac, song=song)
                 additions.append(Addition(source, track, FileDependency(dest, size, digest), enc))
-            seen[digest] = track.track_id
+            seen.setdefault(digest, track.track_id)
             track_ids.append(track.track_id)
         except Exception as exc:
             raise ValueError(f"{source.name}\n{diagnostics.friendly_error(exc)}") from exc

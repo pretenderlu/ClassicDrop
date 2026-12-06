@@ -18,10 +18,11 @@ import shuffle_db
 import system
 cpuarch.import_wasmtime()
 from iPodDB.library import IPodLibrary, WriteResources
-from library import (CDB, DB, MUSIC, PLAY_COUNTS, SD, SQLITE_DIR, SQLITE_NAMES, STAGE, delete_playlist,
-                     fingerprint, inside, is_managed_media, is_music, is_podcast, is_video, playlist_edit,
-                     prepared_database, read_sqlite_sources, select_additions, validate_playlist_name,
-                     with_listening, without_music, without_tracks, write_file)
+from library import (CDB, DB, MUSIC, PLAY_COUNTS, SD, SQLITE_DIR, SQLITE_NAMES, STAGE, Device, delete_playlist,
+                     editable_playlist, fingerprint, inside, is_managed_media, is_music, is_podcast, is_video,
+                     listening, playlist_edit, playlist_entries, prepared_database, read_sqlite_sources,
+                     select_additions, validate_playlist_name, with_listening, without_music, without_tracks,
+                     write_file)
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, prepare_covers, publish_covers, settle_covers
 from removal import (GENIUS, checked_receipt, genius_source, merge_receipt, quarantine, removal_receipt,
                      settle_removal)
@@ -200,7 +201,9 @@ def recover_interrupted(device, backups=None):
 
 def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_playlist_id, playlist_id,
                     new_playlist_name, repair_covers, reviewed, ratings, cover_mode=DEFAULT_COVER_MODE,
-                    custom_covers=None, reviewed_items=(), remove_music_only=True):
+                    custom_covers=None, reviewed_items=(), remove_music_only=True,
+                    allow_duplicate_indices=frozenset(), extra_playlist_track_ids=(),
+                    ordered_files=(), added_locations_out=None):
     """Build the target library snapshot, optional artwork/Genius/SQLite/iTunesSD updates and final DB."""
     counts = None
     if ratings:
@@ -225,16 +228,26 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
         desired = without_tracks(before, removed, music_only=remove_music_only)
     if delete_playlist_id is not None:
         desired = delete_playlist(before, delete_playlist_id)
-    additions, skipped, track_ids = select_additions(device, ready, report, reviewed_items=reviewed_items) if ready else ([], 0, ())
+    additions, skipped, track_ids = (
+        select_additions(device, ready, report, reviewed_items=reviewed_items,
+                         allow_duplicate_indices=allow_duplicate_indices)
+        if ready else ([], 0, ())
+    )
+    if added_locations_out is not None and additions:
+        by_draft = {a.track.track_id: a.dependency.relative_path for a in additions}
+        for orig_key, tid in zip(ordered_files, track_ids):
+            if tid in by_draft:
+                added_locations_out[orig_key] = by_draft[tid]
     if reviewed:
         for song in reviewed.values():
             song.check_source()
     if ready or repair_covers:
         desired = replace(before, tracks=before.tracks + tuple(a.track for a in additions))
-    elif custom_covers and desired is None:
+    elif (custom_covers or extra_playlist_track_ids) and desired is None:
         desired = before
     if playlist_id is not None or new_playlist_name is not None:
-        desired = playlist_edit(desired, track_ids, playlist_id=playlist_id, name=new_playlist_name)
+        playlist_targets = tuple(track_ids) + tuple(extra_playlist_track_ids)
+        desired = playlist_edit(desired, playlist_targets, playlist_id=playlist_id, name=new_playlist_name)
     paths = ({t.track_id: inside(device.root, t.metadata.location) for t in before.tracks
               if is_managed_media(t) and t.metadata.location} if repair_covers
              else dict(zip(track_ids, ready, strict=True)))
@@ -415,17 +428,19 @@ def _commit_stage(device, backups, database, new_hash, backup, plan, receipt, ad
 
 def transfer(device, files, backups, report=lambda _: None, *, desired=None, remove_ids=(),
              formats=None, playlist_id=None, new_playlist_name=None, delete_playlist_id=None, repair_covers=False, reviewed=None,
-             ratings=None, cover_mode=DEFAULT_COVER_MODE, custom_covers=None, remove_music_only=True):
+             ratings=None, cover_mode=DEFAULT_COVER_MODE, custom_covers=None, remove_music_only=True,
+             allow_duplicate_files=frozenset(), extra_playlist_track_ids=(), added_locations_out=None):
     """ratings maps track ids to a new rating from 0 to 100, in steps of 20 for whole stars."""
     if cover_mode not in COVER_MODES:
         raise ValueError("不支持的封面填充方式。")
     removed = frozenset(remove_ids)
     library_edit = desired is not None or bool(custom_covers)
-    if sum((bool(files), library_edit, bool(removed), delete_playlist_id is not None, repair_covers, bool(ratings))) > 1:
+    if sum((bool(files) or bool(extra_playlist_track_ids), library_edit, bool(removed),
+            delete_playlist_id is not None, repair_covers, bool(ratings))) > 1:
         raise ValueError("传歌、删除和其他编辑需要分别提交。")
     if playlist_id is not None and new_playlist_name is not None:
         raise ValueError("一次传输只能选择一个目标播放列表。")
-    if (playlist_id is not None or new_playlist_name is not None) and not files:
+    if (playlist_id is not None or new_playlist_name is not None) and not (files or extra_playlist_track_ids):
         raise ValueError("请先选择要传入播放列表的歌曲。")
     if not device.writable:
         raise ValueError("设备处于只读状态。")
@@ -433,6 +448,8 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
         validate_playlist_name(device.library.snapshot, new_playlist_name)
     ordered_files = tuple(files)
     reviewed_items = tuple(reviewed[item] for item in ordered_files) if reviewed else ()
+    allow_set = frozenset(allow_duplicate_files)
+    allow_duplicate_indices = frozenset(i for i, item in enumerate(ordered_files) if item in allow_set)
     with prepared_files(ordered_files, formats, device.root, report, reviewed=reviewed,
                         allow_alac=device.supports_alac, video_profile=device.video_profile) as ready, \
             device_lock(device) as release_database, ExitStack() as stack:
@@ -444,6 +461,10 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
             reviewed=reviewed, ratings=ratings, cover_mode=cover_mode,
             custom_covers=custom_covers, reviewed_items=reviewed_items,
             remove_music_only=remove_music_only,
+            allow_duplicate_indices=allow_duplicate_indices,
+            extra_playlist_track_ids=extra_playlist_track_ids,
+            ordered_files=ordered_files,
+            added_locations_out=added_locations_out,
         )
         if noop is not None:
             return noop
@@ -459,6 +480,127 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
         if repair_covers or custom_covers:
             return (covers.count if covers else 0), missing, backup
         return len(additions), skipped, backup
+
+
+def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *,
+                             decisions=None, match_existing=None, playlist_id=None, new_playlist_name=None,
+                             cover_mode=DEFAULT_COVER_MODE):
+    """Execute a reviewed import batch honoring per-item skip / replace / keep_both duplicate resolutions.
+
+    Replacing is crash-safe: the new track is verified and committed first, then playlists/ratings/play counts
+    are migrated in-place onto the new track, and only then is the replaced old track removed and freed.
+    Returns (added_new, skipped_total, replaced_count, backup).
+    """
+    decisions = decisions or {}
+    match_existing = match_existing or {}
+    skipped_keys = []
+    skipped_existing_ids = []
+    active_keys = []
+    allow_dup_keys = set()
+    replace_targets = {}  # song_key -> old_track_id (unique old_track_id per replacement)
+    claimed_old_ids = set()
+
+    for key in reviewed:
+        action = decisions.get(key)
+        old_id = match_existing.get(key)
+        if action == "skip":
+            skipped_keys.append(key)
+            if old_id is not None and old_id not in skipped_existing_ids:
+                skipped_existing_ids.append(old_id)
+        elif action == "replace" and old_id is not None:
+            active_keys.append(key)
+            allow_dup_keys.add(key)
+            if old_id not in claimed_old_ids:
+                claimed_old_ids.add(old_id)
+                replace_targets[key] = old_id
+        elif action == "keep_both":
+            active_keys.append(key)
+            allow_dup_keys.add(key)
+        else:
+            active_keys.append(key)
+
+    pre_skipped = len(skipped_keys)
+    if not active_keys:
+        if (playlist_id is not None or new_playlist_name is not None) and skipped_existing_ids:
+            _, _, backup = transfer(
+                device, (), backups, report,
+                playlist_id=playlist_id, new_playlist_name=new_playlist_name,
+                cover_mode=cover_mode, extra_playlist_track_ids=tuple(skipped_existing_ids),
+            )
+            return 0, pre_skipped, 0, backup
+        return 0, pre_skipped, 0, None
+
+    # Record ratings & play counts before Phase 1 so replaced tracks preserve user history.
+    old_stats = {}
+    if replace_targets:
+        try:
+            heard = listening(device)
+        except Exception:
+            heard = {}
+        snap_before = device.library.snapshot
+        by_id_before = {t.track_id: t for t in snap_before.tracks}
+        for old_id in replace_targets.values():
+            old_track = by_id_before.get(old_id)
+            if old_track is not None:
+                old_stats[old_id] = heard.get(old_id, (old_track.rating, old_track.play_count))
+
+    active_reviewed = {k: reviewed[k] for k in active_keys}
+    active_formats = {k: reviewed[k].mode for k in active_keys}
+    added_locations = {}
+    added, post_skipped, backup = transfer(
+        device, tuple(active_keys), backups, report,
+        reviewed=active_reviewed, formats=active_formats,
+        playlist_id=playlist_id, new_playlist_name=new_playlist_name,
+        cover_mode=cover_mode, allow_duplicate_files=frozenset(allow_dup_keys),
+        extra_playlist_track_ids=tuple(skipped_existing_ids),
+        added_locations_out=added_locations,
+    )
+
+    replaced_count = 0
+    if replace_targets and added_locations:
+        guid_hex = device.guid.hex() if device.guid else None
+        dev2 = Device.open(device.root, guid_hex)
+        snap2 = dev2.library.snapshot
+        by_loc = {t.metadata.location: t.track_id for t in snap2.tracks if t.metadata.location}
+        replace_pairs = []
+        for song_key, old_id in replace_targets.items():
+            loc = added_locations.get(song_key)
+            new_id = by_loc.get(loc) if loc else None
+            if new_id is not None and new_id != old_id:
+                replace_pairs.append((old_id, new_id))
+
+        if replace_pairs:
+            report(f"正在将原曲歌单与评级迁移至新曲目（{len(replace_pairs)} 项）…")
+            old_to_new = dict(replace_pairs)
+            new_to_stats = {new_id: old_stats[old_id] for old_id, new_id in replace_pairs if old_id in old_stats}
+
+            # Migrate playlists: replace old_id in-place with new_id, preserving exact playlist positions.
+            new_playlists = []
+            for pl in snap2.playlists:
+                if editable_playlist(pl) and any(tid in old_to_new for tid in pl.track_ids):
+                    mapped = [old_to_new.get(tid, tid) for tid in pl.track_ids]
+                    deduped = tuple(dict.fromkeys(mapped))
+                    new_playlists.append(replace(pl, entries=playlist_entries(deduped, pl.entries)))
+                else:
+                    new_playlists.append(pl)
+
+            # Migrate ratings and play counts onto the newly added replacement tracks.
+            new_tracks = tuple(
+                replace(t, rating=new_to_stats[t.track_id][0], play_count=new_to_stats[t.track_id][1])
+                if t.track_id in new_to_stats else t
+                for t in snap2.tracks
+            )
+            migrated = replace(snap2, tracks=new_tracks, playlists=tuple(new_playlists))
+            if migrated != snap2:
+                transfer(dev2, (), backups, report, desired=migrated)
+                dev2 = Device.open(device.root, guid_hex)
+
+            report(f"正在清理被替换的原曲目（{len(replace_pairs)} 项）…")
+            old_ids = [old_id for old_id, _ in replace_pairs]
+            transfer(dev2, (), backups, report, remove_ids=old_ids, remove_music_only=False)
+            replaced_count = len(replace_pairs)
+
+    return max(0, added - replaced_count), pre_skipped + post_skipped, replaced_count, backup
 
 
 def import_tracks(device, files, backups, report=lambda _: None, *, formats=None,

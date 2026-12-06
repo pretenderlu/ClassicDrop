@@ -1,10 +1,10 @@
-# ClassicDrop 1.9.2
+# ClassicDrop 1.9.3
 
 Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classic（已在 2009 年末 160 GB 薄款上真机验证）、iPod video（5/5.5 代）、iPod 1–4 代、iPod mini（1/2 代）、iPod nano（1–7 代）与 iPod shuffle（1–4 代），所有日常操作都在本地完成，见「支持的机型」。支持 Windows 10/11 x64 与 macOS 12+（Apple 芯片和 Intel）；在 Windows 11 ARM64 电脑上以模拟方式运行 x64 版（Windows 10 ARM64 不能运行 x64 程序，不支持）。
 
 ## 安装与更新
 
-从 [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) 或中国大陆镜像 [CNB 发行版](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)（免登录直下）下载 `ClassicDropSetup-v1.9.2.exe` 并运行。程序装在 `%LOCALAPPDATA%\Programs\ClassicDrop`，安装和卸载都不需要管理员权限。同一页面的 `ClassicDrop-Windows-x64.zip` 是免安装版，解压后运行其中的 ClassicDrop.exe。
+从 [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) 或中国大陆镜像 [CNB 发行版](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)（免登录直下）下载 `ClassicDropSetup-v1.9.3.exe` 并运行。程序装在 `%LOCALAPPDATA%\Programs\ClassicDrop`，安装和卸载都不需要管理员权限。同一页面的 `ClassicDrop-Windows-x64.zip` 是免安装版，解压后运行其中的 ClassicDrop.exe。
 
 启动后程序会查询最新的正式版本（优先 GitHub，无法访问时自动切换至 CNB 国内镜像）。窗口右下角有 GitHub 链接、「反馈」和当前版本号。点「反馈」会打开一个小窗口，列出诊断信息（软件版本、Windows 版本、iPod 机型、最近一次报错和最近的运行日志）供先过目，再复制到剪贴板并打开 GitHub 的新建 Issue 页面。运行日志存在 `%LOCALAPPDATA%\ClassicDrop\Logs`，最多 3 个文件、每个 1 MB，会自动轮替。日志里会记录歌曲文件名；设备序列号、FireWire GUID 和设备名称一律不写入，写日志和诊断信息前会被替换成「[已隐藏]」，你的用户文件夹显示为 `~`。点版本号可以查看各个版本的更新记录。有新版本时，版本号旁边会出现一个红点，更新记录里会多出「下载并安装」按钮。点它之后程序下载安装包（GitHub 连接失败或中断时会自动切换至 CNB 镜像下载），核对 SHA-256 校验值，再自动安装并重新打开。正在传歌，或待传列表里还有歌曲时，需要先处理完再更新。也可以随时点「工具与备份 → 检查更新」。下载失败时可以重试，或打开发布页手动下载。查询只访问发布接口，不上传任何曲库或设备信息。
 
@@ -41,7 +41,7 @@ Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classi
 1. 用可传数据的 30 针线连接 iPod，让 Windows 能看到设备盘符。关闭正在同步这台设备的软件。
 2. 点「刷新」自动识别。也可以点「选择设备」打开含有隐藏目录 `iPod_Control` 的盘符根目录。
 3. 点「导入文件夹」或「添加歌曲」，也可以把文件和文件夹一起拖进窗口。文件夹会包含子目录中的 MP3、M4A、FLAC、WAV、APE、WV（WavPack）、TTA、AIFF、DSF、DFF 以及 CUE 整轨分轨表。CUE 会按 `INDEX 01` 无缝展开为独立曲目并自动去重对应整轨，在「导入预览」中与其他歌曲一样逐首核对封面、信息和格式。
-4. 核对或修改歌名、歌手、专辑、封面及传输格式。在「传入位置」选择已有歌单，或点旁边的「新建播放列表」输入名称。点「确认传入 iPod」，本批歌曲和新歌单会一起写入。设备已有的相同音频也会加入歌单。
+4. 核对或修改歌名、歌手、专辑、封面及传输格式。在「传入位置」选择已有歌单，或点旁边的「新建播放列表」输入名称。点「确认传入 iPod」，本批歌曲和新歌单会一起写入。如果检测到机内已有相同文件或同名同歌手曲目（包括不同格式/音质版本），会弹窗展示机内已有与本次传入的格式对比，供你逐首、通过左侧复选框多选（支持全选 / 全不选 / 反选）或一键批量选择 **「跳过」**（若选了目标歌单仍会将机内原曲加入歌单）、**「替换原曲」**（用新文件覆盖并自动继承原曲在各歌单中的位置与星级/播放次数）或 **「保留两份」**（像 iTunes 一样强制保留副本）；也可在「工具与备份 → 重复歌曲处理」设置默认策略（每次询问 / 自动跳过 / 自动替换原曲 / 总是保留两份）。
 5. 等传输完成后，点左侧设备栏的「弹出设备」。看到「已安全弹出」后拔线，在 iPod 的原厂「音乐」菜单中查找刚传入的歌曲或播放列表。Windows 提示设备被占用时，关闭占用它的程序或文件窗口，再点一次。只读连接也可以弹出，打开电脑上的曲库副本时按钮会禁用。
 
 ## 传输格式

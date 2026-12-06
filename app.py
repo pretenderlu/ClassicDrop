@@ -25,6 +25,7 @@ from coverflow import CoverFlow
 from device_identity import describe
 import diagnostics
 import dialogs
+from duplicates import DEFAULT_DUPLICATE_MODE, DUPLICATE_MODES, DuplicateResolutionDialog, find_duplicates
 import encoders
 import mac_update
 from import_dialog import ALL_MEDIA_TYPES, AUDIO_TYPES, ImportDialog, MEDIA_KIND_NAMES, NewPlaylist, playlist_targets
@@ -40,7 +41,7 @@ from library import (CDB, DB, SD, UNSIGNABLE_REASONS, Device, MediaType, Playlis
                      playlist_edit, readonly_explanation, readonly_log_detail, readonly_message, rename_device,
                      rename_playlist)
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, device_covers, load_cover
-from transfer import STAGE, apply_device_covers, export_tracks, recover_interrupted, transfer
+from transfer import STAGE, apply_device_covers, export_tracks, recover_interrupted, transfer, transfer_with_duplicates
 from updates import PROJECT_URL, Release, check_for_updates, download_update, issue_url, plain_notes, release_history, version_key
 from version import __version__
 from video_convert import CLASSIC_VIDEO, DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, SUBTITLE_SIZES
@@ -104,6 +105,7 @@ class App(RatingMixin):
             browse = saved["browse"]
         cover_mode = saved.get("cover_mode") if saved.get("cover_mode") in COVER_MODES else DEFAULT_COVER_MODE
         lossless_mode = saved.get("lossless_mode") if saved.get("lossless_mode") in LOSSLESS_MODES else DEFAULT_LOSSLESS_MODE
+        duplicate_mode = saved.get("duplicate_mode") if saved.get("duplicate_mode") in DUPLICATE_MODES else DEFAULT_DUPLICATE_MODE
         subtitle_font = (saved.get("subtitle_font")
                          if isinstance(saved.get("subtitle_font"), str) and saved.get("subtitle_font")
                          else DEFAULT_SUBTITLE_FONT)
@@ -128,6 +130,7 @@ class App(RatingMixin):
         self.browse = browse
         self.cover_mode = cover_mode
         self.lossless_mode = lossless_mode
+        self.duplicate_mode = duplicate_mode
         self.subtitle_font = subtitle_font
         self.subtitle_size = subtitle_size
         self.audio_player = AudioPlayer()
@@ -754,6 +757,7 @@ class App(RatingMixin):
                 Path(self.settings).write_text(
                     json.dumps({"theme": theme.CURRENT, "browse": self.browse,
                                 "cover_mode": self.cover_mode, "lossless_mode": self.lossless_mode,
+                                "duplicate_mode": self.duplicate_mode,
                                 "subtitle_font": self.subtitle_font, "subtitle_size": self.subtitle_size}),
                     encoding="utf8")
             except OSError:
@@ -785,6 +789,14 @@ class App(RatingMixin):
         self._remember()
         if not from_dialog:
             self.status.set(f"无损默认规格已设为：{LOSSLESS_MODES[mode]}（对后续导入的无损歌曲生效）。")
+
+    def set_duplicate_mode(self, mode, *, from_dialog=False):
+        if mode == self.duplicate_mode or mode not in DUPLICATE_MODES or self.busy or (not from_dialog and _disabled(self.window)):
+            return
+        self.duplicate_mode = mode
+        self._remember()
+        if not from_dialog:
+            self.status.set(f"重复歌曲处理已设为：{DUPLICATE_MODES[mode]}。")
 
     def set_theme(self, name):
         if name == theme.CURRENT or name not in theme.THEMES or self.busy or _disabled(self.window):
@@ -1534,22 +1546,71 @@ class App(RatingMixin):
         dev, reviewed, target = self.device, self.pending.copy() if batch is None else batch, self.queue_target
         if not dev or not dev.writable or not reviewed or self.busy:
             return
+        if not dev.library.snapshot.tracks:
+            self._execute_send(dev, reviewed, target, previous_target=previous_target)
+            return
+
+        def on_checked(matches):
+            if not matches:
+                self._execute_send(dev, reviewed, target, previous_target=previous_target)
+                return
+            match_existing = {m.song_key: m.existing.track_id for m in matches}
+            if self.duplicate_mode != "ask":
+                decisions = {m.song_key: self.duplicate_mode for m in matches}
+                self._execute_send(dev, reviewed, target, previous_target=previous_target,
+                                   decisions=decisions, match_existing=match_existing)
+                return
+
+            def on_resolved(result):
+                if result is None:
+                    self.status.set("已取消本次传输。")
+                    return
+                decisions, remember = result
+                if remember in DUPLICATE_MODES:
+                    self.set_duplicate_mode(remember, from_dialog=True)
+                self._execute_send(dev, reviewed, target, previous_target=previous_target,
+                                   decisions=decisions, match_existing=match_existing)
+
+            DuplicateResolutionDialog(self.window, matches=matches, on_close=on_resolved)
+
+        self._work("正在检查重复曲目…", lambda report: find_duplicates(dev, reviewed, report), on_checked)
+
+    def _execute_send(self, dev, reviewed, target, *, previous_target=None, decisions=None, match_existing=None):
         new_name = target.name if isinstance(target, NewPlaylist) else None
         bkind = _media_batch_kind(reviewed.values())
+
         def done(result):
-            added, skipped, _ = result
+            added, skipped, replaced, backup = result
             for path in reviewed:
                 self.pending.pop(path, None)
             self.search.set("")
-            message = {
-                "video": f"已传入 {added} 部视频，跳过 {skipped} 部重复视频。",
-                "podcast": f"已传入 {added} 期播客，跳过 {skipped} 期重复播客。",
-                "mixed": f"已传入 {added} 项，跳过 {skipped} 项重复内容。",
-            }.get(bkind, f"已传入 {added} 首，跳过 {skipped} 首重复歌曲。")
+            if added == 0 and replaced == 0 and backup is None:
+                unit_dup = {"video": "部重复视频", "podcast": "期重复播客", "mixed": "项重复内容"}.get(bkind, "首重复歌曲")
+                self.queue_target = previous_target if self.pending and previous_target != target else None
+                self.render()
+                self.status.set(f"已跳过 {skipped} {unit_dup}，未改动设备。")
+                return
+            if replaced:
+                unit = {"video": "部", "podcast": "期", "mixed": "项"}.get(bkind, "首")
+                dup_name = {"video": "重复视频", "podcast": "重复播客", "mixed": "重复内容"}.get(bkind, "重复歌曲")
+                parts = []
+                if added:
+                    parts.append(f"已传入 {added} {unit}")
+                parts.append(f"已替换 {replaced} {unit}" if not parts else f"替换 {replaced} {unit}")
+                if skipped:
+                    parts.append(f"跳过 {skipped} {unit}{dup_name}")
+                message = "，".join(parts) + "。"
+            else:
+                message = {
+                    "video": f"已传入 {added} 部视频，跳过 {skipped} 部重复视频。",
+                    "podcast": f"已传入 {added} 期播客，跳过 {skipped} 期重复播客。",
+                    "mixed": f"已传入 {added} 项，跳过 {skipped} 项重复内容。",
+                }.get(bkind, f"已传入 {added} 首，跳过 {skipped} 首重复歌曲。")
             if new_name is not None:
                 message += f"已新建播放列表「{new_name}」。"
             elif target is not None:
                 message += "已更新目标播放列表。"
+
             def show_target():
                 saved = target
                 if new_name is not None:
@@ -1558,17 +1619,25 @@ class App(RatingMixin):
                 default_view = "videos" if bkind == "video" else "podcasts" if bkind == "podcast" else "library"
                 self.view = saved if saved is not None else default_view
                 self.render()
+
             self.load(dev.root, _guid_hex(dev), message + "可以安全弹出设备。", show_target)
-        formats = {p: s.mode for p, s in reviewed.items()}
+
         cover_mode = self.cover_mode
         start_msg = {
             "video": "正在准备导入视频…",
             "podcast": "正在准备导入播客…",
             "mixed": "正在准备导入媒体…",
         }.get(bkind, "准备传歌…")
-        self._work(start_msg, lambda report: transfer(dev, tuple(reviewed), BACKUPS, report, reviewed=reviewed,
-                                                      formats=formats, playlist_id=target if new_name is None else None,
-                                                      new_playlist_name=new_name, cover_mode=cover_mode), done)
+        self._work(
+            start_msg,
+            lambda report: transfer_with_duplicates(
+                dev, reviewed, BACKUPS, report,
+                decisions=decisions, match_existing=match_existing,
+                playlist_id=target if new_name is None else None,
+                new_playlist_name=new_name, cover_mode=cover_mode,
+            ),
+            done,
+        )
 
     def _save(self, desired, message, after_load=None):
         dev = self.device
@@ -2043,6 +2112,12 @@ class App(RatingMixin):
             lossless_menu.add_radiobutton(label=label, value=mode, variable=self.lossless_mode_choice,
                                           command=lambda mode=mode: self.set_lossless_mode(mode))
         menu.add_cascade(label="无损默认规格", menu=lossless_menu, state="disabled" if self.busy else "normal")
+        dup_menu = tk.Menu(menu, tearoff=False)
+        self.duplicate_mode_choice = tk.StringVar(self.window, self.duplicate_mode)
+        for mode, label in DUPLICATE_MODES.items():
+            dup_menu.add_radiobutton(label=label, value=mode, variable=self.duplicate_mode_choice,
+                                     command=lambda mode=mode: self.set_duplicate_mode(mode))
+        menu.add_cascade(label="重复歌曲处理", menu=dup_menu, state="disabled" if self.busy else "normal")
         menu.add_command(label="检查更新", command=lambda: self.check_updates(asked=True))
         menu.add_command(label="使用说明", command=lambda: messagebox.showinfo(
             "ClassicDrop " + __version__, dialogs.help_text(BACKUPS), parent=self.window))
