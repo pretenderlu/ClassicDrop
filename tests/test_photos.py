@@ -104,7 +104,7 @@ class PhotoUITests(unittest.TestCase):
         self.addCleanup(cleanup)
         return window
 
-    def wait_until(self, window, predicate, timeout=15.0):
+    def wait_until(self, window, predicate, timeout=15.0, diag=None):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             window.update()
@@ -112,7 +112,8 @@ class PhotoUITests(unittest.TestCase):
             if val:
                 return val
             time.sleep(0.015)
-        self.fail("Timed out waiting for UI condition")
+        detail = f" ({diag()})" if diag else ""
+        self.fail(f"Timed out waiting for UI condition{detail}")
 
     def test_app_photos_view_import_album_and_delete(self):
         with TemporaryDirectory() as tmp:
@@ -141,18 +142,31 @@ class PhotoUITests(unittest.TestCase):
             with patch.object(app, "BACKUPS", backups), \
                  patch.object(app.messagebox, "showerror") as show_err:
                 ui.import_photo_paths([img1, img2])
-                self.wait_until(window, lambda: not ui.busy and ui.photo_lib and len(ui.photo_lib.photos) == 2)
+                self.wait_until(
+                    window,
+                    lambda: (show_err.called or (not ui.busy and ui.photo_lib and len(ui.photo_lib.photos) == 2)),
+                    diag=lambda: f"busy={ui.busy} status={ui.status.get()!r} err={show_err.call_args_list!r} lib={ui.photo_lib!r}",
+                )
                 show_err.assert_not_called()
                 self.assertEqual(len(ui.photo_panel.cards), 2)
 
                 with patch.object(app.simpledialog, "askstring", return_value="精选相册"):
                     ui.new_photo_album((ui.photo_lib.photos[0].photo_id,))
-                self.wait_until(window, lambda: not ui.busy and len(ui.photo_lib.albums) == 2)
+                self.wait_until(
+                    window,
+                    lambda: (show_err.called or (not ui.busy and len(ui.photo_lib.albums) == 2)),
+                    diag=lambda: f"busy={ui.busy} status={ui.status.get()!r} err={show_err.call_args_list!r}",
+                )
+                show_err.assert_not_called()
 
                 ui.photo_panel.select_all()
                 with patch.object(app.messagebox, "askyesno", return_value=True):
                     ui.delete_selected_photos((ui.photo_lib.photos[0].photo_id,))
-                self.wait_until(window, lambda: not ui.busy and len(ui.photo_lib.photos) == 1)
+                self.wait_until(
+                    window,
+                    lambda: (show_err.called or (not ui.busy and len(ui.photo_lib.photos) == 1)),
+                    diag=lambda: f"busy={ui.busy} status={ui.status.get()!r} err={show_err.call_args_list!r}",
+                )
                 show_err.assert_not_called()
 
 

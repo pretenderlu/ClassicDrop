@@ -143,6 +143,8 @@ class ImportDialog(tk.Toplevel):
         self.entries = {}
         self._table_kind = _batch_kind(initial) if initial else _paths_hint_kind(paths, self.default_kind)
         self._inspector_video = (self._table_kind == "video")
+        self._target_width = min(self.px(980), self.winfo_screenwidth() - self.px(24))
+        self._target_height = min(self.px(764), self.winfo_screenheight() - self.px(68))
         self._layout(target, new_playlist)
         for key, value in self.values.items():
             value.trace_add("write", lambda *_, field=key: self.change_text(field))
@@ -156,9 +158,9 @@ class ImportDialog(tk.Toplevel):
             widget.drop_target_register(DND_FILES)
             widget.dnd_bind("<<Drop>>", self._drop)
         self.update_idletasks()
-        width = min(self.px(980), self.winfo_screenwidth() - self.px(24))
-        height = min(self.px(748), self.winfo_screenheight() - self.px(68))
-        self.minsize(min(width, self.px(820)), min(height, self.px(580)))
+        width = self._target_width
+        height = self._target_height
+        self.minsize(min(width, self.px(820)), min(height, self.px(560)))
         x = max(0, min(parent.winfo_rootx() + (parent.winfo_width() - width) // 2, self.winfo_screenwidth() - width))
         y = max(0, min(parent.winfo_rooty() + (parent.winfo_height() - height) // 2, self.winfo_screenheight() - height - 40))
         self.geometry(f"{width}x{height}+{x}+{y}")
@@ -258,9 +260,12 @@ class ImportDialog(tk.Toplevel):
         self.video_head.columnconfigure(0, weight=1)
         scr_w = self.video_profile.screen_width if self.video_profile else CLASSIC_VIDEO.screen_width
         scr_h = self.video_profile.screen_height if self.video_profile else CLASSIC_VIDEO.screen_height
-        # Native 1:1 320x240 for 4:3 iPods (or 360px wide for widescreen nanos) inside the expanded video right pane.
-        self.video_box_w = px(360 if scr_w / max(scr_h, 1) > 1.45 else 320)
-        self.video_box_h = max(px(160), round(self.video_box_w * scr_h / scr_w))
+        # Native 1:1 320x240 on 1080p+ screens; proportionally scales down on 720p/768p screens so nothing clips.
+        max_vw = px(360 if scr_w / max(scr_h, 1) > 1.45 else 320)
+        max_vh = max(px(120), min(px(240), self._target_height - px(524)))
+        vscale = min(max_vw / max(scr_w, 1), max_vh / max(scr_h, 1))
+        self.video_box_w = max(px(160), round(scr_w * vscale))
+        self.video_box_h = max(px(108), round(scr_h * vscale))
         self.video_canvas = tk.Canvas(self.video_head, width=self.video_box_w, height=self.video_box_h,
                                       bg="#000000", bd=0, highlightthickness=1, highlightbackground=theme.LINE)
         self.video_canvas.grid(row=0, pady=px(0, 4))

@@ -300,7 +300,9 @@ class PlaybackAndSubtitlePreviewUITests(unittest.TestCase):
                 self.assertEqual(dlg.field_labels["title"]["text"], "视频标题")
                 self.assertIn("部视频", dlg.status.get())
                 self.assertGreaterEqual(dlg.edit.winfo_width(), dlg.px(420))
-                self.assertEqual((dlg.video_box_w, dlg.video_box_h), (dlg.px(320), dlg.px(240)))
+                self.assertAlmostEqual(dlg.video_box_w / dlg.video_box_h, 320 / 240, delta=0.04)
+                if dlg.winfo_screenheight() >= dlg.px(832):
+                    self.assertEqual((dlg.video_box_w, dlg.video_box_h), (dlg.px(320), dlg.px(240)))
                 self.assertLessEqual(dlg.hint_box.winfo_y() + dlg.hint_box.winfo_height(),
                                      dlg.edit.winfo_height())
 

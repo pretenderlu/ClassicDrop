@@ -483,44 +483,47 @@ class App(RatingMixin):
 
     def _poll(self):
         try:
-            while True:
-                kind, data = self.events.get_nowait()
-                if kind == "status":
-                    self.status.set(data)
-                    self._track_progress(data)
-                elif kind == "update":
-                    self._update_checked(*data)
-                elif kind == "history":
-                    self._history_arrived(*data)
-                elif kind == "cover":
-                    stamp, art, image = data
-                    self.cover_pending.discard(art)
-                    if stamp == self.cover_stamp and image is not None:
-                        self.sharp_covers[art] = image
-                        if image:
-                            self.flow.refresh(art)
-                elif kind == "play_ready":
-                    self._finish_audio_load(*data)
-                elif kind == "play_error":
-                    gen, message = data
-                    if gen == self._play_gen:
-                        self.stop_playback()
-                        self.status.set(f"试听失败：{message}")
-                else:
-                    self.busy = False
-                    self._end_progress()
-                    self._buttons()
-                    if kind == "done":
-                        diagnostics.log.info("操作完成")
-                        callback, result = data
-                        callback(result)
+            try:
+                while True:
+                    kind, data = self.events.get_nowait()
+                    if kind == "status":
+                        self.status.set(data)
+                        self._track_progress(data)
+                    elif kind == "update":
+                        self._update_checked(*data)
+                    elif kind == "history":
+                        self._history_arrived(*data)
+                    elif kind == "cover":
+                        stamp, art, image = data
+                        self.cover_pending.discard(art)
+                        if stamp == self.cover_stamp and image is not None:
+                            self.sharp_covers[art] = image
+                            if image:
+                                self.flow.refresh(art)
+                    elif kind == "play_ready":
+                        self._finish_audio_load(*data)
+                    elif kind == "play_error":
+                        gen, message = data
+                        if gen == self._play_gen:
+                            self.stop_playback()
+                            self.status.set(f"试听失败：{message}")
                     else:
-                        self.status.set("操作未完成，请查看提示。")
-                        self._show_error("ClassicDrop", data)
-        except Empty:
-            pass
-        self._tick_player()
-        self.window.after(65, self._poll)
+                        self.busy = False
+                        self._end_progress()
+                        self._buttons()
+                        if kind == "done":
+                            diagnostics.log.info("操作完成")
+                            callback, result = data
+                            callback(result)
+                        else:
+                            self.status.set("操作未完成，请查看提示。")
+                            self._show_error("ClassicDrop", data)
+            except Empty:
+                pass
+            self._tick_player()
+        finally:
+            if self.window.winfo_exists():
+                self.window.after(65, self._poll)
 
     def _buttons(self):
         writable = self.device and self.device.writable and not self.busy
