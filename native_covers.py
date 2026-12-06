@@ -97,6 +97,8 @@ def load_cover(root, read):
     with inside(root, read.relative_path).open("rb") as stream:
         stream.seek(read.offset)
         pixels = read.decode(stream.read(read.length))
+    if not (0 < pixels.width <= 1024 and 0 < pixels.height <= 1024):
+        raise ValueError(f"封面缩略图尺寸异常：{pixels.width}×{pixels.height}")
     return Image.frombytes("RGB", (pixels.width, pixels.height), pixels.rgb888)
 
 
@@ -122,6 +124,8 @@ def device_covers(device):
                 stream = shards[read.relative_path]
                 stream.seek(read.offset)
                 pixels = read.decode(stream.read(read.length))
+                if not (0 < pixels.width <= 1024 and 0 < pixels.height <= 1024):
+                    continue
                 small[artwork_id] = Image.frombytes("RGB", (pixels.width, pixels.height), pixels.rgb888)
             except (OSError, ValueError):
                 continue

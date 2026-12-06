@@ -317,3 +317,58 @@ class BrowseTests(unittest.TestCase):
         ui.view = "library"
         ui.set_browse("all")
         self.assertEqual((ui.tree.heading("0", "text"), self.titles()), ("歌名", ["一", "二", "三"]))
+
+    def test_huge_library_group_covers_stay_bounded_under_windows_gdi_limit(self):
+        """6,000 unique albums must virtualize left-pane PhotoImages instead of exhausting Windows' 10k GDI quota."""
+        import ctypes
+        from PIL import Image
+        import system
+        import theme
+        ui = self.ui
+        count = 6000
+        base = ui.device.library.snapshot.tracks[0]
+        thumb = Image.new("RGBA", (40, 40), (80, 140, 220, 255))
+        fake_tracks = tuple(
+            replace(base, track_id=1000 + i, title=f"Track {i}", artist=f"Artist {i}",
+                    album=f"Album {i:04d}", artwork_id=10000 + i)
+            for i in range(count)
+        )
+        ui.covers = {10000 + i: thumb for i in range(count)}
+        ui.cover_thumbs = {10000 + i: thumb for i in range(count)}
+        ui.cover_reads = {}
+        ui.sharp_covers = {}
+        ui.cover_images = {}
+        ui.group_shown = None
+        ui.device = replace(
+            ui.device,
+            library=type("FakeLib", (), {"snapshot": replace(ui.device.library.snapshot, tracks=fake_tracks)})(),
+        )
+        ui.set_browse("album")
+        self.window.update()
+
+        self.assertEqual(len(ui.groups.get_children()), count)
+        self.assertGreater(len(ui.cover_images), 0)
+        self.assertLessEqual(len(ui.cover_images), 200)
+
+        # Scroll through middle and tail of the 6,000-album list; cache must stay strictly bounded.
+        for frac in (0.25, 0.5, 0.75, 0.98):
+            ui.groups.yview_moveto(frac)
+            ui._paint_visible_groups()
+            self.window.update()
+            self.assertLessEqual(len(ui.cover_images), 200)
+
+        if system.WINDOWS:
+            kernel32 = ctypes.WinDLL("kernel32")
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            user32 = ctypes.WinDLL("user32")
+            user32.GetGuiResources.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            user32.GetGuiResources.restype = ctypes.c_uint
+            gdi = user32.GetGuiResources(kernel32.GetCurrentProcess(), 0)
+            self.assertLess(gdi, 2500, f"GDI handle count grew too high: {gdi}")
+
+        # Oversized / zero-sized / broken images return fallback safely without crashing Tk.
+        self.assertIs(theme.safe_photo(None, self.window, fallback="fb"), "fb")
+        bad = type("BadImg", (), {"size": (0, 10), "mode": "RGB"})()
+        self.assertIs(theme.safe_photo(bad, self.window, fallback="fb"), "fb")
+        huge = type("HugeImg", (), {"size": (9999, 9999), "mode": "RGB"})()
+        self.assertIs(theme.safe_photo(huge, self.window, fallback="fb"), "fb")

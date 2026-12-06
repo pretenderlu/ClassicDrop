@@ -10,7 +10,7 @@ import sys
 import tkinter as tk
 from tkinter import ttk
 
-from PIL import Image, ImageColor, ImageDraw
+from PIL import Image, ImageColor, ImageDraw, ImageTk
 
 FONT = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
 THEMES = {"light": "浅色", "dark": "深色"}
@@ -305,6 +305,21 @@ class Placeholder:
             self.label.place_forget()
         else:
             self.label.place(x=self.inset, rely=0.5, anchor="w")
+
+
+def safe_photo(image, master, fallback=None):
+    """Build an ImageTk.PhotoImage safely after validating dimensions so corrupt covers cannot crash Tk."""
+    if image is None:
+        return fallback
+    try:
+        w, h = image.size
+        if not (1 <= w <= 4096 and 1 <= h <= 4096):
+            return fallback
+        if image.mode not in ("RGB", "RGBA", "L", "1"):
+            image = image.convert("RGBA")
+        return ImageTk.PhotoImage(image, master=master)
+    except Exception:
+        return fallback
 
 
 def release_tk_vars(owner):

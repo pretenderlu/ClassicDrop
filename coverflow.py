@@ -165,7 +165,7 @@ class CoverFlow(tk.Canvas):
             self.timer = self.clock.after(16, self._glide)
         self.redraw()
 
-    def _trim_cache(self, limit=700, keep=550):
+    def _trim_cache(self, limit=260, keep=180):
         """Evict oldest cached covers once over limit without dropping anything drawn in this frame."""
         if len(self.cache) <= limit:
             return
@@ -174,6 +174,9 @@ class CoverFlow(tk.Canvas):
                 break
             if key not in self._frame_keys:
                 self.cache.pop(key, None)
+
+    def _safe_photo(self, img):
+        return theme.safe_photo(img, self)
 
     def _image(self, art, kind, size):
         """The picture to draw now. A leaning cover that is not ready yet is ordered and a stand-in returned."""
@@ -187,8 +190,13 @@ class CoverFlow(tk.Canvas):
             return have[1]
         if kind == "front":
             self.cache.pop(name, None)
-            self.cache[name] = quality, ImageTk.PhotoImage(cover_with_reflection(source, size), master=self)
-            return self.cache[name][1]
+            try:
+                rendered = cover_with_reflection(source, size)
+            except Exception:
+                rendered = cover_with_reflection(self.blank, size)
+            photo = self._safe_photo(rendered) or self._safe_photo(cover_with_reflection(self.blank, size))
+            self.cache[name] = quality, photo
+            return photo
         job = (*name, quality, self.epoch)
         if job not in self.pending:
             self.pending.add(job)
@@ -203,7 +211,7 @@ class CoverFlow(tk.Canvas):
                 self.stand_ins.pop(next(iter(self.stand_ins)))
             # A plain panel, quieter than a row of placeholder pictures during the moment it is visible.
             plain = Image.new("RGB", (64, 64), theme.LINE)
-            self.stand_ins[kind, size] = ImageTk.PhotoImage(leaning_cover(plain, size, kind == "left"), master=self)
+            self.stand_ins[kind, size] = self._safe_photo(leaning_cover(plain, size, kind == "left"))
         return self.stand_ins[kind, size]
 
     def _draw(self, job, source):
@@ -227,9 +235,11 @@ class CoverFlow(tk.Canvas):
                 name = (art, kind, size)
                 have = self.cache.get(name)
                 if picture is not None and epoch == self.epoch and not (have and have[0] >= quality):
-                    self.cache.pop(name, None)
-                    self.cache[name] = quality, ImageTk.PhotoImage(picture, master=self)
-                    arrived += 1
+                    photo = self._safe_photo(picture)
+                    if photo is not None:
+                        self.cache.pop(name, None)
+                        self.cache[name] = quality, photo
+                        arrived += 1
         except Empty:
             pass
         self._trim_cache()

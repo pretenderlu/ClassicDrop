@@ -140,6 +140,10 @@ class App(RatingMixin):
         self.album_rows = {}
         self.group_keys = []
         self.group_shown = None
+        self.group_arts = {}
+        self.group_art_rows = {}
+        self.group_loaded_iids = set()
+        self.group_paint_after = None
         self.covers, self.cover_reads, self.sharp_covers, self.cover_thumbs = {}, {}, {}, {}
         self.nav_shown = self.columns_shown = self.usage = None
         self.listening = {}
@@ -295,11 +299,12 @@ class App(RatingMixin):
         self.group_pane.columnconfigure(0, weight=1)
         self.group_pane.rowconfigure(0, weight=1)
         self.groups = ttk.Treeview(self.group_pane, style="Group.Treeview", show="tree", selectmode="browse")
-        group_scroll = ttk.Scrollbar(self.group_pane, orient="vertical", command=self.groups.yview)
-        self.groups.configure(yscrollcommand=group_scroll.set)
+        self.group_scroll = group_scroll = ttk.Scrollbar(self.group_pane, orient="vertical", command=self.groups.yview)
+        self.groups.configure(yscrollcommand=self._on_groups_yscroll)
         self.groups.grid(row=0, column=0, sticky="nsew")
         group_scroll.grid(row=0, column=1, sticky="ns")
         self.groups.bind("<<TreeviewSelect>>", self.choose_group)
+        self.groups.bind("<Configure>", lambda _: self._schedule_group_covers())
         if system.MAC:
             self.groups.bind("<Button-2>", self.group_context_click)
             self.groups.bind("<Control-Button-1>", self.group_context_click)
@@ -649,14 +654,19 @@ class App(RatingMixin):
                 small, large = device_covers(device)
                 thumbs = {}
                 for art, image in small.items():
-                    if image.width == image.height:
-                        thumbs[art] = image.resize((side, side), Image.Resampling.LANCZOS)
-                    else:
-                        fitted = image.copy()
-                        fitted.thumbnail((side, side), Image.Resampling.LANCZOS)
-                        box = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-                        box.paste(fitted.convert("RGBA"), ((side - fitted.width) // 2, (side - fitted.height) // 2))
-                        thumbs[art] = box
+                    try:
+                        if image.width <= 0 or image.height <= 0:
+                            continue
+                        if image.width == image.height:
+                            thumbs[art] = image.resize((side, side), Image.Resampling.LANCZOS)
+                        else:
+                            fitted = image.copy()
+                            fitted.thumbnail((side, side), Image.Resampling.LANCZOS)
+                            box = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+                            box.paste(fitted.convert("RGBA"), ((side - fitted.width) // 2, (side - fitted.height) // 2))
+                            thumbs[art] = box
+                    except Exception:
+                        continue
                 covers_bundle = (small, large, thumbs)
             photo_lib = None
             if getattr(device, "supports_photos", False) or (device.root / native_photos.PHOTO_DB).is_file():
@@ -674,6 +684,7 @@ class App(RatingMixin):
             self.usage, self.listening = usage, heard
             self.group_shown = None
             if covers_bundle is not None:
+                self._clear_group_cover_images()
                 self.covers, self.cover_reads, self.cover_thumbs = covers_bundle
                 self.sharp_covers, self.cover_images = {}, {}
                 self.cover_pending.clear()
@@ -779,6 +790,11 @@ class App(RatingMixin):
         if name == theme.CURRENT or name not in theme.THEMES or self.busy or _disabled(self.window):
             return
         self.stop_playback()
+        self._cancel_group_paint()
+        self.cover_images.clear()
+        self.group_arts.clear()
+        self.group_art_rows.clear()
+        self.group_loaded_iids.clear()
         theme.use(name)
         self._remember()
         # Colours are fixed when a widget is made, so the window is laid out again from the same state.
@@ -847,11 +863,93 @@ class App(RatingMixin):
 
     def _cover(self, tracks):
         art = self._art(tracks)
-        if not art:
+        return self._group_photo(art)
+
+    def _group_photo(self, art):
+        if not art or art not in self.cover_thumbs:
             return self.no_cover
-        if art not in self.cover_images:
-            self.cover_images[art] = ImageTk.PhotoImage(self.cover_thumbs[art], master=self.window)
-        return self.cover_images[art]
+        if art in self.cover_images:
+            self.cover_images[art] = self.cover_images.pop(art)
+            return self.cover_images[art]
+        photo = theme.safe_photo(self.cover_thumbs[art], self.window)
+        if photo is None:
+            return self.no_cover
+        self.cover_images[art] = photo
+        return photo
+
+    def _cancel_group_paint(self):
+        if self.group_paint_after is not None:
+            try:
+                self.window.after_cancel(self.group_paint_after)
+            except tk.TclError:
+                pass
+            self.group_paint_after = None
+
+    def _clear_group_cover_images(self):
+        self._cancel_group_paint()
+        if hasattr(self, "groups") and self.groups.winfo_exists():
+            for iid in list(self.group_loaded_iids):
+                if self.groups.exists(iid):
+                    try:
+                        self.groups.item(iid, image=self.no_cover)
+                    except tk.TclError:
+                        pass
+        self.group_loaded_iids.clear()
+        self.cover_images.clear()
+
+    def _on_groups_yscroll(self, first, last):
+        self.group_scroll.set(first, last)
+        self._schedule_group_covers()
+
+    def _schedule_group_covers(self):
+        if self.group_paint_after is None and self.group_arts and self.window.winfo_exists():
+            self.group_paint_after = self.window.after_idle(self._paint_visible_groups)
+
+    def _paint_visible_groups(self, *, max_cache=200, keep_cache=140):
+        """Materialize PhotoImages ONLY for visible left-pane album/artist rows to stay far below Windows' 10k GDI limit."""
+        self.group_paint_after = None
+        if not self.group_arts or not self.groups.winfo_exists():
+            return
+        items = self.groups.get_children()
+        total = len(items)
+        if not total:
+            return
+        try:
+            first, last = self.groups.yview()
+        except tk.TclError:
+            first, last = 0.0, 1.0
+        # Before first layout on large libraries, yview() reports (0.0, 1.0); anchor around selection instead.
+        if last - first >= 0.99 and total > 40:
+            sel = self.groups.selection()
+            anchor = self.groups.index(sel[0]) if sel and self.groups.exists(sel[0]) else 0
+            start = max(0, anchor - 20)
+            end = min(total, anchor + 35)
+        else:
+            start = max(0, int(first * total) - 12)
+            end = min(total, int(last * total) + 14)
+            if end - start > 120:
+                end = min(total, start + 120)
+        visible_arts = set()
+        for iid in items[start:end]:
+            art = self.group_arts.get(iid, 0)
+            if not art or art not in self.cover_thumbs:
+                continue
+            photo = self._group_photo(art)
+            visible_arts.add(art)
+            if iid not in self.group_loaded_iids:
+                self.groups.item(iid, image=photo)
+                self.group_loaded_iids.add(iid)
+        if len(self.cover_images) > max_cache:
+            for art in list(self.cover_images):
+                if len(self.cover_images) <= keep_cache:
+                    break
+                if art in visible_arts:
+                    continue
+                for iid in self.group_art_rows.get(art, ()):
+                    if iid in self.group_loaded_iids and self.groups.exists(iid):
+                        self.groups.item(iid, image=self.no_cover)
+                        self.group_loaded_iids.discard(iid)
+                self.cover_images.pop(art, None)
 
     def _flow_picture(self, art):
         if self.sharp_covers.get(art):
@@ -899,15 +997,23 @@ class App(RatingMixin):
             albums = self._albums(listed[self.group] if self.group is not None else rows)
         if signature != self.group_shown:
             self.group_shown = signature
+            self._cancel_group_paint()
             self.groups.delete(*self.groups.get_children())
+            self.group_arts = {}
+            self.group_art_rows = {}
+            self.group_loaded_iids = set()
             if not by_album:
                 self.groups.insert("", "end", image=self.no_cover, text=f"  全部歌手\n  {len(listed)} 位，{len(rows)} 首")
             for name, members in listed.items():
                 tracks = [row[0] for row in members]
                 detail = (self._album_detail(tracks) if by_album
                           else f"{len({t.album.strip() for t in tracks})} 张专辑 · {len(tracks)} 首")
-                self.groups.insert("", "end", image=self._cover(tracks),
-                                   text=f"  {name or ('未知专辑' if by_album else '未知歌手')}\n  {detail}")
+                iid = self.groups.insert("", "end", image=self.no_cover,
+                                         text=f"  {name or ('未知专辑' if by_album else '未知歌手')}\n  {detail}")
+                art = self._art(tracks)
+                if art:
+                    self.group_arts[iid] = art
+                    self.group_art_rows.setdefault(art, []).append(iid)
         self._show_strip(albums)
         items = self.groups.get_children()
         current = self.album if by_album else self.group
@@ -916,6 +1022,7 @@ class App(RatingMixin):
             if self.groups.selection() != (chosen,):
                 self.groups.selection_set(chosen)
                 self.groups.see(chosen)
+        self._paint_visible_groups()
         return albums.get(self.album, [])
 
     def render(self, keep_view=False):

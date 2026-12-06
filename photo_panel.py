@@ -335,7 +335,9 @@ class PhotoPanel(tk.Frame):
                 processed += 1
                 if gen != self.load_gen:
                     continue
-                photo_img = ImageTk.PhotoImage(img, master=self)
+                photo_img = theme.safe_photo(img, self)
+                if photo_img is None:
+                    continue
                 self.thumb_cache[(root_key, pid)] = photo_img
                 card_info = self.cards.get(pid)
                 if card_info is not None and card_info[1].winfo_exists():
@@ -343,6 +345,18 @@ class PhotoPanel(tk.Frame):
                     cv.delete("all")
                     center = int(cv["width"]) // 2 + 1
                     cv.create_image(center, center, image=photo_img)
+                if len(self.thumb_cache) > 350:
+                    for old_key in list(self.thumb_cache):
+                        if len(self.thumb_cache) <= 280:
+                            break
+                        if old_key == (root_key, pid):
+                            continue
+                        old_card = self.cards.get(old_key[1])
+                        if old_card is not None and old_card[1].winfo_exists():
+                            old_card[1].delete("all")
+                            c = int(old_card[1]["width"]) // 2 + 1
+                            old_card[1].create_text(c, c, text="…", fill=theme.MUTED, font=(theme.FONT, 9))
+                        self.thumb_cache.pop(old_key, None)
         except Empty:
             pass
         if processed > 0 or not self.thumb_queue.empty():
