@@ -20,6 +20,7 @@ if not getattr(sys, "frozen", False):
 from PIL import Image, ImageTk
 from tkinterdnd2 import DND_FILES, TkinterDnD
 from audio_convert import LABELS
+from cover_dialog import BatchCoverDialog, CoverSearchDialog
 from coverflow import CoverFlow
 from device_identity import describe
 import diagnostics
@@ -27,13 +28,14 @@ import dialogs
 import encoders
 import mac_update
 from import_dialog import AUDIO_TYPES, ImportDialog, NewPlaylist, playlist_targets
+from online_covers import AlbumTarget
 from ratings import RatingMixin
 import theme
 from library import (CDB, DB, SD, UNSIGNABLE_REASONS, Device, editable_playlist, is_music, listening,
                      move_playlist_entries, playlist_edit, readonly_explanation, readonly_log_detail, readonly_message,
                      rename_device, rename_playlist)
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, device_covers, load_cover
-from transfer import STAGE, export_tracks, recover_interrupted, transfer
+from transfer import STAGE, apply_device_covers, export_tracks, recover_interrupted, transfer
 from updates import PROJECT_URL, Release, check_for_updates, download_update, issue_url, plain_notes, release_history, version_key
 from version import __version__
 import cpuarch
@@ -248,6 +250,11 @@ class App(RatingMixin):
         self.groups.grid(row=0, column=0, sticky="nsew")
         group_scroll.grid(row=0, column=1, sticky="ns")
         self.groups.bind("<<TreeviewSelect>>", self.choose_group)
+        if system.MAC:
+            self.groups.bind("<Button-2>", self.group_context_click)
+            self.groups.bind("<Control-Button-1>", self.group_context_click)
+        else:
+            self.groups.bind("<Button-3>", self.group_context_click)
         theme.hover_rows(self.groups, theme.STRIPE)
         self.no_cover = ImageTk.PhotoImage(theme.blank_cover(px(40)), master=w)
         right = tk.Frame(content, bg=theme.SURFACE)
@@ -1102,6 +1109,127 @@ class App(RatingMixin):
         self._work("正在检查原厂封面…", lambda report: transfer(dev, (), BACKUPS, report, repair_covers=True,
                                                               cover_mode=cover_mode), done)
 
+    def _commit_online_covers(self, custom_covers, desired=None, album_count=0):
+        dev = self.device
+        if self.busy or not dev or not dev.writable or not dev.supports_covers or not custom_covers:
+            return
+        cover_mode = self.cover_mode
+        def run():
+            def done(result):
+                count, missing, _ = result
+                if album_count > 1:
+                    message = f"已为 {album_count} 张专辑（{count} 首歌曲）写入在线封面。"
+                else:
+                    message = f"已为 {count} 首歌曲写入在线封面。" if count else "未写入新封面。"
+                if missing:
+                    message += f"另有 {missing} 首封面未能处理。"
+                self.load(dev.root, _guid_hex(dev), message + "可以安全弹出设备。")
+            self._work("正在写入在线封面…",
+                       lambda report: apply_device_covers(dev, custom_covers, BACKUPS, report,
+                                                          desired=desired, cover_mode=cover_mode),
+                       done)
+        self._flush_ratings(run)
+
+    def search_device_cover(self, tracks=None):
+        dev = self.device
+        if self.busy or not dev or not dev.writable or not dev.supports_covers or self.view == "queue":
+            return
+        if tracks is None:
+            selected = [t for t in self.selected() if is_music(t)]
+            if selected:
+                tracks = selected
+            elif self.browse != "all":
+                tracks = [row[0] for row in self.rows.values() if is_music(row[0])]
+            else:
+                tracks = []
+        else:
+            tracks = [t for t in tracks if is_music(t)]
+        if not tracks:
+            return
+        track_ids = tuple(dict.fromkeys(t.track_id for t in tracks))
+        artists = [t.artist.strip() for t in tracks if t.artist.strip()]
+        albums = [t.album.strip() for t in tracks if t.album.strip()]
+        artist = artists[0] if artists else ""
+        album = albums[0] if albums else ""
+        title = tracks[0].title.strip()
+        missing_meta = any(not t.artist.strip() or not t.album.strip() for t in tracks)
+
+        def apply_online(data, cand, apply_meta):
+            if self.busy or self.device is not dev:
+                return
+            custom = {tid: data for tid in track_ids}
+            desired = None
+            if apply_meta and (cand.artist or cand.album):
+                snap = dev.library.snapshot
+                id_set = set(track_ids)
+                edited = []
+                changed = False
+                for t in snap.tracks:
+                    if t.track_id in id_set:
+                        new_artist = (cand.artist if cand.artist and (not missing_meta or not t.artist.strip())
+                                      else t.artist)
+                        new_album = (cand.album if cand.album and (not missing_meta or not t.album.strip())
+                                     else t.album)
+                        if (new_artist, new_album) != (t.artist, t.album):
+                            t = replace(t, artist=new_artist, album=new_album)
+                            changed = True
+                    edited.append(t)
+                if changed:
+                    desired = replace(snap, tracks=tuple(edited))
+            self._commit_online_covers(custom, desired=desired, album_count=1)
+
+        CoverSearchDialog(self.window, artist=artist, album=album, title=title,
+                          on_apply=apply_online, missing_meta=missing_meta)
+
+    def fetch_missing_device_covers(self):
+        dev = self.device
+        if self.busy or not dev or not dev.writable or not dev.supports_covers:
+            return
+        snap = dev.library.snapshot
+        groups = {}
+        for track in snap.tracks:
+            if not is_music(track):
+                continue
+            if track.artwork_id and track.artwork_id in self.covers:
+                continue
+            album = track.album.strip()
+            artist = track.artist.strip()
+            gkey = ("album", artist.casefold(), album.casefold()) if album else ("track", track.track_id)
+            groups.setdefault(gkey, []).append(track)
+        if not groups:
+            messagebox.showinfo("在线补齐缺失封面", "当前 iPod 曲库中的所有音乐都已有封面，无需补齐。", parent=self.window)
+            return
+        targets = []
+        for gkey, members in groups.items():
+            first = members[0]
+            targets.append(AlbumTarget(gkey, first.artist.strip(), first.album.strip(),
+                                       first.title.strip(), len(members)))
+
+        def apply_batch(selections, fill_meta):
+            if self.busy or self.device is not dev or not selections:
+                return
+            custom = {}
+            meta_updates = {}
+            for gkey, (data, cand) in selections.items():
+                for track in groups.get(gkey, ()):
+                    custom[track.track_id] = data
+                    if fill_meta:
+                        new_artist = cand.artist if not track.artist.strip() and cand.artist else track.artist
+                        new_album = cand.album if not track.album.strip() and cand.album else track.album
+                        if (new_artist, new_album) != (track.artist, track.album):
+                            meta_updates[track.track_id] = (new_artist, new_album)
+            desired = None
+            if meta_updates:
+                desired = replace(snap, tracks=tuple(
+                    replace(t, artist=meta_updates[t.track_id][0], album=meta_updates[t.track_id][1])
+                    if t.track_id in meta_updates else t
+                    for t in snap.tracks
+                ))
+            self._commit_online_covers(custom, desired=desired, album_count=len(selections))
+
+        BatchCoverDialog(self.window, targets=targets, on_apply=apply_batch,
+                         heading="批量在线补齐 iPod 缺失封面")
+
     def delete_music(self, *, all_music=False):
         self._flush_ratings(lambda: self._delete_music(all_music=all_music))
 
@@ -1261,6 +1389,26 @@ class App(RatingMixin):
         done = f"已将 {len(ratings)} 首歌曲评为 {'★' * (rating // 20)}。" if rating else f"已清除 {len(ratings)} 首歌曲的评级。"
         self._write_ratings(ratings, done)
 
+    def group_context_click(self, event):
+        if self.busy or self.browse != "album" or self.view == "queue":
+            return
+        row = self.groups.identify_row(event.y)
+        if not row:
+            return
+        self.groups.selection_set(row)
+        self.choose_group(None)
+        dev = self.device
+        can_cover = bool(dev and dev.writable and dev.supports_covers)
+        tracks = [item[0] for item in self.rows.values() if is_music(item[0])]
+        menu = tk.Menu(self.window, tearoff=False)
+        menu.add_command(label="在线抓取该专辑封面与信息…",
+                         state="normal" if can_cover and tracks else "disabled",
+                         command=lambda: self.search_device_cover(tracks))
+        menu.add_command(label="批量在线补齐缺失封面…",
+                         state="normal" if can_cover else "disabled",
+                         command=self.fetch_missing_device_covers)
+        menu.tk_popup(event.x_root, event.y_root)
+
     def context_click(self, event):
         row = self.tree.identify_row(event.y)
         if row and row not in self.tree.selection():
@@ -1282,6 +1430,11 @@ class App(RatingMixin):
             menu.add_command(label="批量修改歌手" if len(selected) > 1 else "编辑歌曲信息",
                              state="normal" if writable and selected else "disabled",
                              command=self.edit_tags)
+            has_cover_target = any(is_music(t) for t in selected) or (
+                self.browse != "all" and any(is_music(r[0]) for r in self.rows.values()))
+            menu.add_command(label="在线抓取封面与信息…",
+                             state="normal" if writable and self.device.supports_covers and has_cover_target else "disabled",
+                             command=self.search_device_cover)
             stars = tk.Menu(menu, tearoff=False)
             for count in (5, 4, 3, 2, 1):
                 stars.add_command(label="★" * count, command=lambda count=count: self.rate(count * 20))
@@ -1315,6 +1468,7 @@ class App(RatingMixin):
                          state="normal" if writable else "disabled")
         menu.add_command(label="清空音乐库", command=lambda: self.delete_music(all_music=True), state=music_state)
         menu.add_command(label="补齐设备封面", command=self.repair_covers, state=cover_state)
+        menu.add_command(label="在线补齐缺失封面…", command=self.fetch_missing_device_covers, state=cover_state)
         menu.add_separator()
         menu.add_command(label="打开电脑上的曲库索引备份", state="normal" if BACKUPS.is_dir() else "disabled",
                          command=lambda: system.open_folder(BACKUPS))

@@ -215,11 +215,11 @@ class CoverWrite:
 
 
 def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_sources=(),
-                   cover_mode=DEFAULT_COVER_MODE):
-    if not paths or cover_layout(device) is None:
+                   cover_mode=DEFAULT_COVER_MODE, custom_covers=None):
+    if (not paths and not custom_covers) or cover_layout(device) is None:
         return None, 0
     prefetched = {}
-    if additions:
+    if additions and not custom_covers:
         # A coverless import can proceed even when an unrelated artwork index is unreadable.
         for key, path in paths.items():
             prefetched[key] = embedded_pixels(path, cover_mode)
@@ -240,10 +240,22 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
     updated = missing = 0
     for track in desired.tracks:
         artwork_id = existing.get(track.track_id, 0)
-        if track.track_id in paths and (original is None or not artwork_id):
+        pixels = None
+        should_set = False
+        if custom_covers and track.track_id in custom_covers:
+            should_set = True
+            report(f"处理在线封面 · {track.title}")
+            try:
+                rgb = square_cover(custom_covers[track.track_id], 320, cover_mode)
+                pixels = ArtworkPixels(rgb.width, rgb.height, rgb.tobytes())
+            except (OSError, ValueError, Image.DecompressionBombError):
+                pixels = None
+        elif track.track_id in paths and (original is None or not artwork_id):
+            should_set = True
             report(f"读取内嵌封面 · {track.title}")
             pixels = (prefetched[track.track_id] if track.track_id in prefetched
                       else embedded_pixels(paths[track.track_id], cover_mode))
+        if should_set:
             if pixels is None:
                 missing += 1
             else:

@@ -1,0 +1,409 @@
+"""Search public music catalogs for album metadata and cover artwork. No UI code lives here."""
+
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, replace
+from difflib import SequenceMatcher
+import json
+import re
+from threading import Lock
+import unicodedata
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode, urlparse
+from urllib.request import Request, urlopen
+
+import diagnostics
+from music_import import cover_size
+import updates
+from version import __version__
+
+REQUEST_TIMEOUT = 8
+IMAGE_TIMEOUT = 12
+MAX_JSON_BYTES = 2 * 1024 * 1024
+MAX_IMAGE_BYTES = 16 * 1024 * 1024
+MAX_CACHE_ITEMS = 128
+AUTO_SELECT_SCORE = 52.0
+
+ALLOWED_IMAGE_HOSTS = (
+    "mzstatic.com",
+    "dzcdn.net",
+    "deezer.com",
+    "coverartarchive.org",
+    "archive.org",
+)
+
+_BRACKET_NOISE = re.compile(
+    r"[\[(【（]\s*(?:[^\]\)】）]*?(?:flac|alac|ape|wav|mp3|dsd|dsf|dff|hi-?res|lossless|无损|無損|"
+    r"24\s*bit|16\s*bit|44\.1|48\s*k|88\.2|96\s*k|192\s*k|320\s*k|cd\s*\d+|disc\s*\d+|"
+    r"sacd|xrcd|shm-?cd|hqcd|lpcd|remaster(?:ed)?|deluxe|web)\b[^\]\)】）]*)\s*[\])】）]",
+    re.I,
+)
+_TRAILING_DISC = re.compile(r"[\s\-–—._]*(?:cd|disc|disk|碟|碟片)\s*0*\d+\s*$", re.I)
+_LEADING_YEAR = re.compile(r"^(?:\[(?:19|20)\d{2}\]|【(?:19|20)\d{2}】|(?:19|20)\d{2}(?=\s*[-–—._\s]))[\s\-–—._]*")
+_LEADING_TRACK = re.compile(r"^\d{1,3}[\s.\-–—]+")
+_NON_WORD = re.compile(r"[\W_]+", re.UNICODE)
+_KANA = re.compile(r"[\u3040-\u30ff]")
+_CJK = re.compile(r"[\u3400-\u9fff\uac00-\ud7af]")
+_SPAM_WORDS = ("karaoke", "tribute", "lullaby", "ringtone", "piano cover", "instrumental cover",
+               "karaoke version", "伴奏", "铃声", "翻唱")
+_LIVE_WORDS = ("(live", "[live", "live at", "live in", "演唱会", "演唱會", "in concert")
+
+_CACHE_LOCK = Lock()
+_IMAGE_CACHE: OrderedDict[str, bytes] = OrderedDict()
+
+
+class CoverSearchError(RuntimeError):
+    """Raised when every online music catalog failed to respond."""
+
+
+@dataclass(frozen=True)
+class AlbumCandidate:
+    source: str
+    album: str
+    artist: str
+    year: str = ""
+    track_count: int = 0
+    thumb_url: str = ""
+    cover_url: str = ""
+    score: float = 0.0
+
+    @property
+    def summary(self):
+        parts = [self.artist] if self.artist else []
+        if self.year:
+            parts.append(self.year)
+        if self.track_count:
+            parts.append(f"{self.track_count} 首")
+        if self.source:
+            parts.append(self.source)
+        return " · ".join(parts)
+
+
+@dataclass(frozen=True)
+class AlbumTarget:
+    key: object
+    artist: str
+    album: str
+    title: str = ""
+    count: int = 1
+
+    @property
+    def display_name(self):
+        if self.artist and self.album:
+            return f"{self.artist} — {self.album}"
+        if self.album:
+            return self.album
+        if self.artist and self.title:
+            return f"{self.artist} — {self.title}"
+        return self.title or self.artist or "未命名专辑"
+
+    @property
+    def query(self):
+        return default_query(self.artist, self.album, self.title)
+
+
+def clean_text(text, *, strip_track=False):
+    """Strip common rip/format/disc clutter from folder or tag text for cleaner online search."""
+    value = unicodedata.normalize("NFKC", (text or "").strip())
+    value = _BRACKET_NOISE.sub(" ", value)
+    value = _LEADING_YEAR.sub("", value)
+    if strip_track:
+        value = _LEADING_TRACK.sub("", value)
+    value = _TRAILING_DISC.sub("", value)
+    return re.sub(r"\s+", " ", value).strip(" -–—._")
+
+
+def default_query(artist="", album="", title=""):
+    """Build a concise search query from local artist, album and representative track title."""
+    a = clean_text(artist)
+    alb = clean_text(album)
+    t = clean_text(title, strip_track=True)
+    if a and alb:
+        if alb.casefold().startswith(a.casefold()):
+            return alb
+        return f"{a} {alb}"
+    if alb:
+        return alb
+    if a and t:
+        if t.casefold().startswith(a.casefold()):
+            return t
+        return f"{a} {t}"
+    return t or a
+
+
+def _norm(text):
+    return _NON_WORD.sub("", unicodedata.normalize("NFKC", (text or "")).casefold())
+
+
+def _allowed_image_url(url):
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    return any(host == suffix or host.endswith("." + suffix) for suffix in ALLOWED_IMAGE_HOSTS)
+
+
+def _user_agent():
+    return f"ClassicDrop/{__version__} ({updates.PROJECT_URL})"
+
+
+def _http_get(url, *, accept="application/json", timeout=REQUEST_TIMEOUT, max_bytes=MAX_JSON_BYTES):
+    request = Request(url, headers={"Accept": accept, "User-Agent": _user_agent()})
+    with urlopen(request, timeout=timeout, context=updates._ssl_context()) as response:
+        final_url = response.geturl() or url
+        data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("响应内容超过大小限制。")
+        return data, final_url
+
+
+def _itunes_artwork(url, size):
+    if not url or not url.startswith("https://"):
+        return ""
+    return re.sub(r"/\d+x\d+bb\.(jpg|jpeg|png)$", f"/{size}x{size}bb.jpg", url, flags=re.I)
+
+
+def _search_itunes(query, *, country, entity, limit=8):
+    params = {
+        "term": query,
+        "country": country,
+        "media": "music",
+        "entity": entity,
+        "limit": str(limit),
+    }
+    if country in ("hk", "tw"):
+        params["lang"] = "zh_cn"
+    url = "https://itunes.apple.com/search?" + urlencode(params)
+    raw, _ = _http_get(url, timeout=REQUEST_TIMEOUT)
+    payload = json.loads(raw.decode("utf-8", "replace"))
+    results = []
+    for rank, item in enumerate(payload.get("results", ())):
+        art100 = item.get("artworkUrl100") or item.get("artworkUrl60") or ""
+        cover_url = _itunes_artwork(art100, 600)
+        thumb_url = _itunes_artwork(art100, 200) or art100
+        if not cover_url or not _allowed_image_url(cover_url):
+            continue
+        album = (item.get("collectionName") or item.get("trackName") or "").strip()
+        artist = (item.get("artistName") or "").strip()
+        if not album:
+            continue
+        year = str(item.get("releaseDate") or "")[:4]
+        if not year.isdigit():
+            year = ""
+        count = int(item.get("trackCount") or 0)
+        # Keep the search engine's own relevance order as a small tie-breaker.
+        results.append((rank, AlbumCandidate(
+            source="Apple Music",
+            album=album,
+            artist=artist,
+            year=year,
+            track_count=count,
+            thumb_url=thumb_url,
+            cover_url=cover_url,
+        )))
+    return results
+
+
+def _search_deezer(query, *, limit=8):
+    url = "https://api.deezer.com/search/album?" + urlencode({"q": query, "limit": str(limit)})
+    raw, _ = _http_get(url, timeout=REQUEST_TIMEOUT)
+    payload = json.loads(raw.decode("utf-8", "replace"))
+    results = []
+    for rank, item in enumerate(payload.get("data", ())):
+        cover_url = item.get("cover_xl") or item.get("cover_big") or item.get("cover_medium") or ""
+        thumb_url = item.get("cover_medium") or item.get("cover_big") or cover_url
+        if not cover_url or not _allowed_image_url(cover_url):
+            continue
+        album = (item.get("title") or "").strip()
+        artist = ((item.get("artist") or {}).get("name") or "").strip()
+        if not album:
+            continue
+        count = int(item.get("nb_tracks") or 0)
+        results.append((rank, AlbumCandidate(
+            source="Deezer",
+            album=album,
+            artist=artist,
+            year="",
+            track_count=count,
+            thumb_url=thumb_url,
+            cover_url=cover_url,
+        )))
+    return results
+
+
+def _search_musicbrainz(query, *, artist="", album="", limit=6):
+    if artist and album:
+        mb_query = f'release:"{album}" AND artist:"{artist}"'
+    else:
+        mb_query = query
+    url = "https://musicbrainz.org/ws/2/release/?" + urlencode({"query": mb_query, "fmt": "json", "limit": str(limit)})
+    raw, _ = _http_get(url, timeout=REQUEST_TIMEOUT)
+    payload = json.loads(raw.decode("utf-8", "replace"))
+    results = []
+    for rank, rel in enumerate(payload.get("releases", ())):
+        mbid = (rel.get("id") or "").strip()
+        caa = rel.get("cover-art-archive") or {}
+        if not mbid or not caa.get("front"):
+            continue
+        album_name = (rel.get("title") or "").strip()
+        credits = rel.get("artist-credit") or ()
+        artist_name = "".join(
+            (c.get("name") or (c.get("artist") or {}).get("name") or "") + (c.get("joinphrase") or "")
+            for c in credits if isinstance(c, dict)
+        ).strip()
+        if not album_name:
+            continue
+        year = str(rel.get("date") or "")[:4]
+        if not year.isdigit():
+            year = ""
+        count = int(rel.get("track-count") or 0)
+        base = f"https://coverartarchive.org/release/{quote(mbid, safe='')}"
+        results.append((rank, AlbumCandidate(
+            source="MusicBrainz",
+            album=album_name,
+            artist=artist_name,
+            year=year,
+            track_count=count,
+            thumb_url=f"{base}/front-250",
+            cover_url=f"{base}/front-500",
+        )))
+    return results
+
+
+def _similarity(wanted, actual):
+    if not wanted or not actual:
+        return 0.0
+    if wanted == actual:
+        return 1.0
+    if wanted in actual or actual in wanted:
+        shorter = min(len(wanted), len(actual))
+        longer = max(len(wanted), len(actual))
+        return 0.72 + 0.28 * (shorter / longer)
+    return SequenceMatcher(None, wanted, actual).ratio()
+
+
+def _score_candidate(candidate, rank, *, query, artist="", album="", title=""):
+    q_norm = _norm(query)
+    a_norm = _norm(artist)
+    alb_norm = _norm(album)
+    t_norm = _norm(title)
+    cand_alb = _norm(candidate.album)
+    cand_art = _norm(candidate.artist)
+    combined = cand_art + cand_alb
+
+    if a_norm and alb_norm:
+        score = 52.0 * _similarity(alb_norm, cand_alb) + 36.0 * _similarity(a_norm, cand_art)
+    elif alb_norm:
+        score = 78.0 * _similarity(alb_norm, cand_alb) + 10.0 * _similarity(q_norm, combined)
+    elif a_norm and t_norm:
+        score = 48.0 * _similarity(a_norm, cand_art) + 34.0 * _similarity(t_norm, cand_alb)
+    else:
+        score = 78.0 * max(_similarity(q_norm, combined), _similarity(q_norm, cand_alb))
+
+    # Catalog search-engine relevance rank bonus (helps cross-script matches like 简/繁 or zh/en).
+    score += max(0.0, 14.0 - rank * 2.0)
+    if candidate.source == "Apple Music":
+        score += 5.0
+
+    # Penalize tribute/karaoke spam (and lightly de-prioritize live recordings) unless explicitly requested.
+    low_query = query.casefold()
+    low_cand = f"{candidate.artist} {candidate.album}".casefold()
+    if any(word in low_cand and word not in low_query for word in _SPAM_WORDS):
+        score -= 38.0
+    if any(word in low_cand and word not in low_query for word in _LIVE_WORDS):
+        score -= 8.0
+    return round(max(0.0, min(score, 100.0)), 1)
+
+
+def search_albums(query, *, artist="", album="", title="", limit=10):
+    """Query Apple Music (iTunes), Deezer and fallback MusicBrainz for matching album covers and metadata."""
+    cleaned = clean_text(query) or default_query(artist, album, title)
+    if not cleaned:
+        return []
+    has_kana = bool(_KANA.search(cleaned))
+    has_cjk = bool(_CJK.search(cleaned))
+    countries = ("jp", "hk") if has_kana else (("hk", "us") if has_cjk else ("us", "hk"))
+    search_songs = not clean_text(album)
+
+    tasks = [
+        ("iTunes-" + countries[0], lambda c=countries[0]: _search_itunes(cleaned, country=c, entity="album", limit=8)),
+        ("iTunes-" + countries[1], lambda c=countries[1]: _search_itunes(cleaned, country=c, entity="album", limit=6)),
+        ("Deezer", lambda: _search_deezer(cleaned, limit=8)),
+    ]
+    if search_songs:
+        tasks.append(("iTunes-song", lambda c=countries[0]: _search_itunes(cleaned, country=c, entity="song", limit=6)))
+
+    raw_hits = []
+    errors = []
+    succeeded = 0
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futures = {pool.submit(fn): name for name, fn in tasks}
+        for fut in as_completed(futures):
+            name = futures[fut]
+            try:
+                raw_hits.extend(fut.result())
+                succeeded += 1
+            except (OSError, ValueError, HTTPError, URLError) as exc:
+                diagnostics.log.info("在线封面检索 %s 失败：%s", name, exc)
+                errors.append(exc)
+
+    # Fallback to MusicBrainz + Cover Art Archive when primary catalogs found fewer than 2 hits.
+    if len(raw_hits) < 2:
+        try:
+            raw_hits.extend(_search_musicbrainz(cleaned, artist=clean_text(artist), album=clean_text(album), limit=6))
+            succeeded += 1
+        except (OSError, ValueError, HTTPError, URLError) as exc:
+            diagnostics.log.info("在线封面检索 MusicBrainz 失败：%s", exc)
+            errors.append(exc)
+
+    if not succeeded and errors:
+        raise CoverSearchError(diagnostics.friendly_error(errors[0])) from errors[0]
+
+    scored = [
+        replace(cand, score=_score_candidate(cand, rank, query=cleaned, artist=artist, album=album, title=title))
+        for rank, cand in raw_hits
+    ]
+    scored.sort(key=lambda c: (-c.score, c.source != "Apple Music", c.album.casefold()))
+
+    # Deduplicate by cover URL and by normalized (artist, album), keeping the highest-scored entry.
+    seen_urls = set()
+    seen_keys = set()
+    unique = []
+    for cand in scored:
+        key = (_norm(cand.artist), _norm(cand.album))
+        if cand.cover_url in seen_urls or (key[1] and key in seen_keys):
+            continue
+        seen_urls.add(cand.cover_url)
+        if key[1]:
+            seen_keys.add(key)
+        unique.append(cand)
+        if len(unique) >= limit:
+            break
+    return unique
+
+
+def download_image(url):
+    """Download and validate an album cover/thumbnail from an allowed HTTPS image host, with session cache."""
+    if not _allowed_image_url(url):
+        raise ValueError("不支持的封面图片来源地址。")
+    with _CACHE_LOCK:
+        cached = _IMAGE_CACHE.get(url)
+        if cached is not None:
+            _IMAGE_CACHE.move_to_end(url)
+            return cached
+    data, final_url = _http_get(url, accept="image/*", timeout=IMAGE_TIMEOUT, max_bytes=MAX_IMAGE_BYTES)
+    if not _allowed_image_url(final_url):
+        raise ValueError("封面图片跳转到了不受支持的地址。")
+    # Validate image dimensions and format before caching or returning.
+    cover_size(data)
+    with _CACHE_LOCK:
+        _IMAGE_CACHE[url] = data
+        _IMAGE_CACHE.move_to_end(url)
+        while len(_IMAGE_CACHE) > MAX_CACHE_ITEMS:
+            _IMAGE_CACHE.popitem(last=False)
+    return data
+
+
+def clear_cache():
+    with _CACHE_LOCK:
+        _IMAGE_CACHE.clear()

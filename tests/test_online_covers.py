@@ -1,0 +1,420 @@
+import io
+import json
+from dataclasses import replace
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import patch
+from urllib.error import URLError
+
+from PIL import Image
+
+from test_classicdrop import FIXTURES, ROOT, mock_device
+from test_formats_playlists import write_wave
+from test_native_covers import ART_DB, FORMATS, picture
+
+sys.path.insert(0, str(ROOT))
+import app
+from cover_dialog import BatchCoverDialog, CoverSearchDialog
+from library import Device
+from music_import import Cover
+from native_covers import device_covers, load_cover
+import online_covers as oc
+from transfer import apply_device_covers, transfer
+
+
+class _FakeResponse:
+    def __init__(self, payload, url):
+        self._payload = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+        self._url = url
+        self._pos = 0
+
+    def geturl(self):
+        return self._url
+
+    def read(self, n=-1):
+        if n < 0:
+            chunk = self._payload[self._pos:]
+            self._pos = len(self._payload)
+            return chunk
+        chunk = self._payload[self._pos:self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def _png_bytes(size=(300, 300), color=(40, 120, 210)):
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class OnlineCoverSearchTests(unittest.TestCase):
+    def setUp(self):
+        oc.clear_cache()
+
+    def test_clean_text_and_default_query_strip_rip_noise(self):
+        self.assertEqual(oc.clean_text("[2001] 范特西 [FLAC 24bit-96kHz] CD1"), "范特西")
+        self.assertEqual(oc.default_query("周杰伦", "[2001] 范特西 [FLAC]"), "周杰伦 范特西")
+        self.assertEqual(oc.default_query("陈奕迅", "陈奕迅 - U87 (Remastered)"), "陈奕迅 - U87")
+        self.assertEqual(oc.default_query("周杰伦", "", "03. 晴天"), "周杰伦 晴天")
+
+    def test_search_albums_routes_cjk_ranks_studio_over_spam_and_deduplicates(self):
+        calls = []
+
+        def fake_urlopen(req, timeout=None, context=None):
+            url = req.full_url
+            calls.append(url)
+            if "itunes.apple.com/search" in url and "country=hk" in url:
+                return _FakeResponse({
+                    "results": [
+                        {
+                            "artistName": "Tribute Band",
+                            "collectionName": "范特西 (Karaoke Version)",
+                            "releaseDate": "2010-01-01T00:00:00Z",
+                            "trackCount": 10,
+                            "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg",
+                        },
+                        {
+                            "artistName": "周杰倫",
+                            "collectionName": "范特西 (Live)",
+                            "releaseDate": "2002-01-01T00:00:00Z",
+                            "trackCount": 10,
+                            "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/live/100x100bb.jpg",
+                        },
+                        {
+                            "artistName": "周杰倫",
+                            "collectionName": "范特西",
+                            "releaseDate": "2001-09-14T00:00:00Z",
+                            "trackCount": 10,
+                            "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/studio/100x100bb.jpg",
+                        },
+                    ]
+                }, url)
+            if "api.deezer.com/search/album" in url:
+                return _FakeResponse({
+                    "data": [
+                        {
+                            "title": "范特西",
+                            "artist": {"name": "周杰倫"},
+                            "nb_tracks": 10,
+                            "cover_medium": "https://cdn-images.dzcdn.net/images/cover/dup/250x250.jpg",
+                            "cover_xl": "https://cdn-images.dzcdn.net/images/cover/dup/1000x1000.jpg",
+                        }
+                    ]
+                }, url)
+            return _FakeResponse({"results": []}, url)
+
+        with patch.object(oc, "urlopen", side_effect=fake_urlopen):
+            hits = oc.search_albums("周杰伦 范特西", artist="周杰伦", album="范特西", limit=5)
+
+        self.assertTrue(any("country=hk" in u and "lang=zh_cn" in u for u in calls))
+        self.assertFalse(any("musicbrainz.org" in u for u in calls))
+        self.assertEqual(hits[0].album, "范特西")
+        self.assertEqual(hits[0].source, "Apple Music")
+        self.assertTrue(hits[0].cover_url.endswith("/600x600bb.jpg"))
+        self.assertTrue(hits[0].thumb_url.endswith("/200x200bb.jpg"))
+        # Deduplicated identical (周杰倫, 范特西) from Deezer, and studio beat live & karaoke.
+        self.assertEqual(sum(1 for h in hits if h.album == "范特西"), 1)
+        self.assertGreater(hits[0].score, hits[-1].score)
+
+    def test_search_albums_falls_back_to_musicbrainz_and_song_entity(self):
+        calls = []
+
+        def fake_urlopen(req, timeout=None, context=None):
+            url = req.full_url
+            calls.append(url)
+            if "musicbrainz.org/ws/2/release/" in url:
+                return _FakeResponse({
+                    "releases": [
+                        {
+                            "id": "no-art-id",
+                            "title": "Hidden Release",
+                            "artist-credit": [{"name": "Indie Band"}],
+                            "cover-art-archive": {"front": False},
+                        },
+                        {
+                            "id": "11111111-2222-3333-4444-555555555555",
+                            "title": "Rare CD",
+                            "date": "1998-05-01",
+                            "track-count": 9,
+                            "artist-credit": [{"name": "Indie Band"}],
+                            "cover-art-archive": {"front": True},
+                        },
+                    ]
+                }, url)
+            return _FakeResponse({"results": [], "data": []}, url)
+
+        with patch.object(oc, "urlopen", side_effect=fake_urlopen):
+            hits = oc.search_albums("Indie Band Rare Track", artist="Indie Band", album="", title="Rare Track")
+
+        self.assertTrue(any("entity=song" in u for u in calls))
+        self.assertTrue(any("musicbrainz.org" in u for u in calls))
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].source, "MusicBrainz")
+        self.assertEqual(hits[0].album, "Rare CD")
+        self.assertEqual(hits[0].year, "1998")
+        self.assertEqual(hits[0].cover_url, "https://coverartarchive.org/release/11111111-2222-3333-4444-555555555555/front-500")
+
+    def test_search_raises_only_when_every_source_fails(self):
+        with patch.object(oc, "urlopen", side_effect=URLError("offline")):
+            with self.assertRaises(oc.CoverSearchError):
+                oc.search_albums("Radiohead OK Computer")
+
+    def test_download_image_validates_host_redirect_payload_and_caches(self):
+        png = _png_bytes((200, 200), (15, 200, 90))
+        with self.assertRaises(ValueError):
+            oc.download_image("http://is1-ssl.mzstatic.com/a.jpg")
+        with self.assertRaises(ValueError):
+            oc.download_image("https://evil.example.com/a.jpg")
+
+        # Redirect to disallowed host is rejected.
+        with patch.object(oc, "urlopen", return_value=_FakeResponse(png, "https://evil.example.com/x.png")):
+            with self.assertRaises(ValueError):
+                oc.download_image("https://coverartarchive.org/release/abc/front-500")
+
+        # Corrupt bytes are rejected.
+        with patch.object(oc, "urlopen", return_value=_FakeResponse(b"not an image", "https://is1-ssl.mzstatic.com/bad.jpg")):
+            with self.assertRaises(OSError):
+                oc.download_image("https://is1-ssl.mzstatic.com/bad.jpg")
+
+        # Valid image is cached on second call.
+        url = "https://is1-ssl.mzstatic.com/image/thumb/valid/600x600bb.jpg"
+        with patch.object(oc, "urlopen", return_value=_FakeResponse(png, url)) as opener:
+            first = oc.download_image(url)
+            second = oc.download_image(url)
+        self.assertEqual(first, png)
+        self.assertEqual(second, png)
+        self.assertEqual(opener.call_count, 1)
+
+
+class OnlineCoverStorageTests(unittest.TestCase):
+    def test_cover_from_bytes_and_apply_device_covers_atomic_commit(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "iPod"
+            backups = site / "backups"
+            device = mock_device(root)
+
+            # Import two coverless songs first.
+            a = site / "01.wav"
+            b = site / "02.wav"
+            write_wave(a)
+            write_wave(b, channels=1)
+            transfer(device, [a, b], backups)
+            device = Device.open(root)
+            tracks = list(device.library.snapshot.tracks)
+            self.assertEqual(len(tracks), 2)
+            self.assertTrue(all(t.artwork_id == 0 for t in tracks))
+
+            # Cover.from_bytes produces a hashable Cover usable by ImportSong.
+            img_bytes = _png_bytes((320, 200), (20, 140, 240))
+            online = Cover.from_bytes(img_bytes, "在线封面 · Apple Music")
+            self.assertEqual(online.label, "在线封面 · Apple Music")
+            self.assertEqual(online.read(), img_bytes)
+            tag_bytes, mime = online.for_tag()
+            self.assertEqual((tag_bytes, mime), (img_bytes, "image/png"))
+
+            # Apply cover + metadata atomically to both device tracks; identical bytes share one ArtworkAsset.
+            desired = replace(
+                device.library.snapshot,
+                tracks=tuple(replace(t, artist="在线歌手", album="在线专辑") for t in tracks),
+            )
+            custom = {t.track_id: img_bytes for t in tracks}
+            count, missing, backup = apply_device_covers(
+                device, custom, backups, desired=desired, cover_mode="aspect",
+            )
+            self.assertEqual((count, missing), (2, 0))
+            self.assertTrue(backup.is_file())
+            self.assertTrue((root / ART_DB).is_file())
+
+            reloaded = Device.open(root)
+            after = list(reloaded.library.snapshot.tracks)
+            self.assertEqual([(t.artist, t.album) for t in after], [("在线歌手", "在线专辑")] * 2)
+            self.assertGreater(after[0].artwork_id, 0)
+            self.assertEqual(after[0].artwork_id, after[1].artwork_id)
+            small, large = device_covers(reloaded)
+            self.assertIn(after[0].artwork_id, large)
+            decoded = load_cover(root, large[after[0].artwork_id])
+            self.assertGreater(decoded.width, decoded.height)
+
+            # Reject combining custom_covers with unrelated transfer mutations.
+            with self.assertRaises(ValueError):
+                transfer(reloaded, [], backups, remove_ids=(after[0].track_id,), custom_covers=custom)
+
+
+class OnlineCoverUITests(unittest.TestCase):
+    def make_window(self):
+        window = app.TkinterDnD.Tk()
+        def cleanup():
+            for timer in window.tk.call("after", "info"):
+                window.after_cancel(timer)
+            window.destroy()
+        self.addCleanup(cleanup)
+        return window
+
+    def wait_until(self, window, predicate, timeout=8.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            window.update()
+            value = predicate()
+            if value:
+                return value
+            time.sleep(0.015)
+        self.fail("Timed out waiting for UI condition")
+
+    def test_import_dialog_single_search_and_batch_missing_covers(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            music = site / "Music"
+            music.mkdir()
+            a = music / "01.wav"
+            b = music / "02.wav"
+            write_wave(a)
+            write_wave(b, channels=1)
+
+            cover_a = _png_bytes((240, 240), (200, 40, 40))
+            cover_b = _png_bytes((240, 240), (40, 180, 60))
+            cand_a = oc.AlbumCandidate("Apple Music", "专辑甲", "歌手甲", "2020", 10,
+                                       "https://is1-ssl.mzstatic.com/a/200x200bb.jpg",
+                                       "https://is1-ssl.mzstatic.com/a/600x600bb.jpg", 92.0)
+            cand_b = oc.AlbumCandidate("Deezer", "专辑乙", "歌手乙", "2021", 8,
+                                       "https://cdn-images.dzcdn.net/b/250x250.jpg",
+                                       "https://cdn-images.dzcdn.net/b/1000x1000.jpg", 88.0)
+
+            def fake_search(query, **kwargs):
+                return [cand_a] if "01" in query else [cand_b]
+
+            def fake_download(url):
+                return cover_a if "/a/" in url else cover_b
+
+            window = self.make_window()
+            ui = app.App(window)
+            window.geometry("900x560+28000+28000")
+            window.update()
+
+            dlg = None
+            try:
+                with patch.object(oc, "search_albums", side_effect=fake_search), \
+                     patch.object(oc, "download_image", side_effect=fake_download):
+                    ui.add_files([a, b])
+                    dlg = self.wait_until(window, lambda: next(
+                        (w for w in window.winfo_children()
+                         if isinstance(w, app.ImportDialog) and len(w.rows) == 2 and not w.scanning), None))
+                    self.assertEqual(str(dlg.fetch_missing_button["state"]), "normal")
+
+                    # Single online search on song 'a' fills cover + blank artist/album.
+                    dlg.tree.selection_set(str(a))
+                    window.update()
+                    dlg.search_cover_button.invoke()
+                    search_dlg = self.wait_until(window, lambda: next(
+                        (w for w in dlg.winfo_children() if isinstance(w, CoverSearchDialog) and w.candidates), None))
+                    self.assertTrue(search_dlg.apply_meta_var.get())
+                    search_dlg.apply_button.invoke()
+                    self.wait_until(window, lambda: not search_dlg.winfo_exists())
+                    self.assertIsNotNone(dlg.rows[a].cover)
+                    self.assertEqual((dlg.rows[a].artist, dlg.rows[a].album), ("歌手甲", "专辑甲"))
+                    self.assertEqual(dlg.rows[a].cover.read(), cover_a)
+
+                    # Re-opening search on 'a' now that artist & album are filled defaults apply_meta to False.
+                    dlg.search_cover_button.invoke()
+                    search_again = self.wait_until(window, lambda: next(
+                        (w for w in dlg.winfo_children() if isinstance(w, CoverSearchDialog) and w.candidates), None))
+                    self.assertFalse(search_again.apply_meta_var.get())
+                    search_again.cancel()
+
+                    # Batch missing-cover dialog fetches only remaining coverless song 'b'.
+                    dlg.fetch_missing_button.invoke()
+                    batch_dlg = self.wait_until(window, lambda: next(
+                        (w for w in dlg.winfo_children()
+                         if isinstance(w, BatchCoverDialog) and not w.fetching and w.rows[0]["chosen"] is not None), None))
+                    self.assertEqual(len(batch_dlg.rows), 1)
+                    self.assertTrue(batch_dlg.rows[0]["var"].get())
+                    batch_dlg.apply_button.invoke()
+                    self.wait_until(window, lambda: not batch_dlg.winfo_exists())
+                    self.assertIsNotNone(dlg.rows[b].cover)
+                    self.assertEqual((dlg.rows[b].artist, dlg.rows[b].album), ("歌手乙", "专辑乙"))
+                    self.assertEqual(str(dlg.fetch_missing_button["state"]), "disabled")
+            finally:
+                if dlg is not None and dlg.winfo_exists():
+                    dlg.cancel()
+
+    def test_app_device_single_search_and_batch_fetch_write_covers_to_ipod(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "iPod"
+            backups = site / "backups"
+            device = mock_device(root)
+            s1 = site / "track1.wav"
+            s2 = site / "track2.wav"
+            write_wave(s1)
+            write_wave(s2, channels=1)
+            transfer(device, [s1, s2], backups)
+            device = Device.open(root)
+            # Give track1 existing artist/album so we verify apply_meta=False keeps its tags intact.
+            snap = device.library.snapshot
+            desired = replace(snap, tracks=(
+                replace(snap.tracks[0], artist="原歌手", album="原专辑"),
+                snap.tracks[1],
+            ))
+            transfer(device, [], backups, desired=desired)
+            device = Device.open(root)
+
+            cover_1 = _png_bytes((240, 240), (220, 60, 60))
+            cover_2 = _png_bytes((240, 240), (180, 90, 220))
+            cand_1 = oc.AlbumCandidate("Apple Music", "繁體原專輯", "繁體原歌手", "2022", 10,
+                                       "https://is1-ssl.mzstatic.com/c1/200x200bb.jpg",
+                                       "https://is1-ssl.mzstatic.com/c1/600x600bb.jpg", 95.0)
+            cand_2 = oc.AlbumCandidate("Apple Music", "机内新专辑", "机内歌手", "2022", 12,
+                                       "https://is1-ssl.mzstatic.com/c2/200x200bb.jpg",
+                                       "https://is1-ssl.mzstatic.com/c2/600x600bb.jpg", 90.0)
+
+            window = self.make_window()
+            ui = app.App(window)
+            window.geometry("900x560+28000+28000")
+            ui.device = device
+            ui.render()
+            window.update()
+
+            with patch.object(app, "BACKUPS", backups), \
+                 patch.object(oc, "search_albums", side_effect=lambda q, **kw: [cand_1] if "原" in q else [cand_2]), \
+                 patch.object(oc, "download_image", side_effect=lambda u: cover_1 if "/c1/" in u else cover_2):
+                # 1. Single-album search on track1 preserves existing Simplified Chinese tags by default.
+                t1 = ui.device.library.snapshot.tracks[0]
+                ui.search_device_cover([t1])
+                search_dlg = self.wait_until(window, lambda: next(
+                    (w for w in window.winfo_children() if isinstance(w, CoverSearchDialog) and w.candidates), None))
+                self.assertFalse(search_dlg.apply_meta_var.get())
+                search_dlg.apply_button.invoke()
+                self.wait_until(window, lambda: not search_dlg.winfo_exists())
+                self.wait_until(window, lambda: not ui.busy and bool(ui.covers))
+
+                after1 = ui.device.library.snapshot.tracks[0]
+                self.assertGreater(after1.artwork_id, 0)
+                self.assertEqual((after1.artist, after1.album), ("原歌手", "原专辑"))
+
+                # 2. Batch missing-cover fetch finds only remaining coverless track2 and fills its blank metadata.
+                ui.fetch_missing_device_covers()
+                batch_dlg = self.wait_until(window, lambda: next(
+                    (w for w in window.winfo_children()
+                     if isinstance(w, BatchCoverDialog) and not w.fetching and w.rows[0]["chosen"] is not None), None))
+                self.assertEqual(len(batch_dlg.rows), 1)
+                batch_dlg.apply_button.invoke()
+                self.wait_until(window, lambda: not batch_dlg.winfo_exists())
+                self.wait_until(window, lambda: not ui.busy and all(t.artwork_id > 0 for t in ui.device.library.snapshot.tracks))
+
+            after2 = ui.device.library.snapshot.tracks[1]
+            self.assertGreater(after2.artwork_id, 0)
+            self.assertEqual((after2.artist, after2.album), ("机内歌手", "机内新专辑"))
+            self.assertIn(after2.artwork_id, ui.covers)
+
+
+if __name__ == "__main__":
+    unittest.main()

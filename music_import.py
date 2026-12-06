@@ -1,5 +1,6 @@
 """Read an import batch without writing to either the source library or the iPod."""
 
+import hashlib
 import io
 import re
 from dataclasses import dataclass
@@ -87,15 +88,21 @@ def cover_size(data):
 
 @dataclass(frozen=True)
 class Cover:
-    path: Path
-    index: int  # -1 for an external image, otherwise its position among the embedded covers
+    path: Path | None
+    index: int  # -2 for an online fetched image, -1 for an external file, >=0 for embedded
     stamp: tuple
+    data: bytes | None = None
+    source_label: str = ""
 
     @property
     def label(self):
+        if self.index == -2:
+            return self.source_label or "在线封面"
         return "内嵌封面" if self.index >= 0 else self.path.name
 
     def read(self):
+        if self.index == -2 and self.data is not None:
+            return self.data
         if _stamp(self.path) != self.stamp:
             raise ValueError(f"封面来源已变化，请重新选择：{self.path.name}")
         if self.index == -1:
@@ -113,6 +120,14 @@ class Cover:
         cover = cls(path, -1, _stamp(path))
         thumbnail(cover.read(), 100)
         return cover
+
+    @classmethod
+    def from_bytes(cls, data, label="在线封面"):
+        raw = bytes(data)
+        if len(raw) > 64 * 1024 * 1024:
+            raise ValueError("封面文件超过 64 MB。")
+        thumbnail(raw, 100)
+        return cls(None, -2, (len(raw), hashlib.sha256(raw).digest()), data=raw, source_label=label)
 
     def for_tag(self):
         data = self.read()

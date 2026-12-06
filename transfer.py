@@ -198,7 +198,8 @@ def recover_interrupted(device, backups=None):
 
 
 def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_playlist_id, playlist_id,
-                    new_playlist_name, repair_covers, reviewed, ratings, cover_mode=DEFAULT_COVER_MODE):
+                    new_playlist_name, repair_covers, reviewed, ratings, cover_mode=DEFAULT_COVER_MODE,
+                    custom_covers=None):
     """Build the target library snapshot, optional artwork/Genius/SQLite/iTunesSD updates and final DB."""
     counts = None
     if ratings:
@@ -211,7 +212,7 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
             raise ValueError("有曲目已不在当前曲库中。请刷新后再操作。")
         desired = replace(device.library.snapshot, tracks=tuple(
             replace(t, rating=ratings[t.track_id]) if t.track_id in ratings else t for t in device.library.snapshot.tracks))
-    elif ready or repair_covers:
+    elif ready or repair_covers or (custom_covers and desired is None):
         # New songs are appended to the library as the iPod itself shows it, so that stars and plays
         # recorded on the iPod survive the transfer. Records that cannot be read are left alone.
         try:
@@ -229,6 +230,8 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
             song.check_source()
     if ready or repair_covers:
         desired = replace(before, tracks=before.tracks + tuple(a.track for a in additions))
+    elif custom_covers and desired is None:
+        desired = before
     if playlist_id is not None or new_playlist_name is not None:
         desired = playlist_edit(desired, track_ids, playlist_id=playlist_id, name=new_playlist_name)
     paths = ({t.track_id: inside(device.root, t.metadata.location) for t in before.tracks
@@ -238,9 +241,11 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
     cover_kwargs = {"sqlite_sources": sqlite_sources} if sqlite_sources else {}
     if cover_mode != DEFAULT_COVER_MODE:
         cover_kwargs["cover_mode"] = cover_mode
+    if custom_covers:
+        cover_kwargs["custom_covers"] = custom_covers
     covers, missing = prepare_covers(device, additions, desired, paths, stack, report, **cover_kwargs)
     if not covers and not additions and (desired is None or desired == before):
-        return None, (0, missing if repair_covers else skipped, None)
+        return None, (0, missing if (repair_covers or custom_covers) else skipped, None)
     report("生成曲库并核对原有歌曲、播放列表及设备校验值…")
     genius = None
     sqlite_set = None
@@ -404,12 +409,13 @@ def _commit_stage(device, backups, database, new_hash, backup, plan, receipt, ad
 
 def transfer(device, files, backups, report=lambda _: None, *, desired=None, remove_ids=(),
              formats=None, playlist_id=None, new_playlist_name=None, delete_playlist_id=None, repair_covers=False, reviewed=None,
-             ratings=None, cover_mode=DEFAULT_COVER_MODE):
+             ratings=None, cover_mode=DEFAULT_COVER_MODE, custom_covers=None):
     """ratings maps track ids to a new rating from 0 to 100, in steps of 20 for whole stars."""
     if cover_mode not in COVER_MODES:
         raise ValueError("不支持的封面填充方式。")
     removed = frozenset(remove_ids)
-    if sum((bool(files), desired is not None, bool(removed), delete_playlist_id is not None, repair_covers, bool(ratings))) > 1:
+    library_edit = desired is not None or bool(custom_covers)
+    if sum((bool(files), library_edit, bool(removed), delete_playlist_id is not None, repair_covers, bool(ratings))) > 1:
         raise ValueError("传歌、删除和其他编辑需要分别提交。")
     if playlist_id is not None and new_playlist_name is not None:
         raise ValueError("一次传输只能选择一个目标播放列表。")
@@ -427,6 +433,7 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
             delete_playlist_id=delete_playlist_id, playlist_id=playlist_id,
             new_playlist_name=new_playlist_name, repair_covers=repair_covers,
             reviewed=reviewed, ratings=ratings, cover_mode=cover_mode,
+            custom_covers=custom_covers,
         )
         if noop is not None:
             return noop
@@ -439,8 +446,8 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
         )
         _commit_stage(device, backups, database, new_hash, backup, plan, receipt,
                       additions, covers, extra_records, extra_bytes, release_database, removed, report)
-        if repair_covers:
-            return covers.count, missing, backup
+        if repair_covers or custom_covers:
+            return (covers.count if covers else 0), missing, backup
         return len(additions), skipped, backup
 
 
@@ -464,6 +471,11 @@ def delete_playlist_on_device(device, playlist_id, backups, report=lambda _: Non
 
 def repair_device_covers(device, backups, report=lambda _: None, *, cover_mode=DEFAULT_COVER_MODE):
     return transfer(device, (), backups, report, repair_covers=True, cover_mode=cover_mode)
+
+
+def apply_device_covers(device, custom_covers, backups, report=lambda _: None, *, desired=None,
+                        cover_mode=DEFAULT_COVER_MODE):
+    return transfer(device, (), backups, report, desired=desired, custom_covers=custom_covers, cover_mode=cover_mode)
 
 
 def save_ratings(device, ratings, backups, report=lambda _: None):

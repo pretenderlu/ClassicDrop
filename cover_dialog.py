@@ -1,0 +1,727 @@
+"""Modal dialogs for single-album online cover search and batch missing-cover fetching."""
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from queue import Empty, Queue
+from threading import Event, Thread
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+from PIL import Image, ImageTk
+
+import diagnostics
+from music_import import cover_size, thumbnail
+import online_covers
+import system
+import theme
+
+
+def _bind_mousewheel(canvas, widget):
+    """Scroll a Tk canvas smoothly on both Windows and macOS when hovering over it or its children."""
+    def scroll(event):
+        if system.MAC:
+            delta = -int(event.delta)
+        else:
+            delta = -int(event.delta / 120) if abs(event.delta) >= 120 else (-1 if event.delta > 0 else 1)
+        if delta:
+            canvas.yview_scroll(delta, "units")
+
+    def enter(_):
+        canvas.bind_all("<MouseWheel>", scroll)
+
+    def leave(_):
+        canvas.unbind_all("<MouseWheel>")
+
+    widget.bind("<Enter>", enter, add="+")
+    widget.bind("<Leave>", leave, add="+")
+
+
+def _fit_toplevel(dialog, parent, width, height, min_w, min_h):
+    dialog.update_idletasks()
+    w = min(width, dialog.winfo_screenwidth() - 24)
+    h = min(height, dialog.winfo_screenheight() - 68)
+    dialog.minsize(min(w, min_w), min(h, min_h))
+    x = max(0, min(parent.winfo_rootx() + (parent.winfo_width() - w) // 2, dialog.winfo_screenwidth() - w))
+    y = max(0, min(parent.winfo_rooty() + (parent.winfo_height() - h) // 2, dialog.winfo_screenheight() - h - 40))
+    dialog.geometry(f"{w}x{h}+{x}+{y}")
+
+
+class CoverSearchDialog(tk.Toplevel):
+    """Search Apple Music / Deezer / MusicBrainz for one album's cover and metadata."""
+
+    def __init__(self, parent, *, artist="", album="", title="", on_apply,
+                 missing_meta=False, initial_candidates=None):
+        super().__init__(parent)
+        self.withdraw()
+        self.title("在线搜索专辑封面")
+        self.px = theme.scaler(parent)
+        self.parent = parent
+        self.previous_grab = parent.grab_current()
+        if parent.winfo_viewable():
+            self.transient(parent)
+        self.protocol("WM_DELETE_WINDOW", self.cancel)
+        self.artist = (artist or "").strip()
+        self.album = (album or "").strip()
+        self.title_hint = (title or "").strip()
+        self.on_apply = on_apply
+        self.missing_meta = bool(missing_meta)
+        self.candidates = []
+        self.selected_index = -1
+        self.cards = []
+        self.photos = {}
+        self.downloading = False
+        self.searching = False
+        self.search_gen = 0
+        self.cancelled = Event()
+        self.messages = Queue()
+        self.timer = None
+
+        self.query_var = tk.StringVar(self, online_covers.default_query(self.artist, self.album, self.title_hint))
+        self.status_var = tk.StringVar(self)
+        self.apply_meta_var = tk.BooleanVar(self, value=self.missing_meta)
+        self._layout()
+        self.bind("<Escape>", lambda _: self.cancel())
+        _fit_toplevel(self, parent, self.px(640), self.px(540), self.px(520), self.px(400))
+        self.deiconify()
+        self.grab_set()
+        theme.title_bar(self)
+        self.query_entry.focus_set()
+        self.query_entry.selection_range(0, "end")
+        self.timer = self.after(45, self._poll)
+
+        if initial_candidates is not None:
+            self._show_candidates(list(initial_candidates))
+        elif self.query_var.get().strip():
+            self.start_search()
+        else:
+            self.status_var.set("请输入歌手或专辑名后点「搜索」。")
+
+    def _layout(self):
+        px = self.px
+        self.configure(background=theme.SURFACE)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        top = tk.Frame(self, bg=theme.BAR, padx=px(14), pady=px(10))
+        top.grid(row=0, sticky="ew")
+        top.columnconfigure(0, weight=1)
+        search_row = tk.Frame(top, bg=theme.BAR)
+        search_row.grid(row=0, sticky="ew")
+        search_row.columnconfigure(0, weight=1)
+        self.query_entry = ttk.Entry(search_row, textvariable=self.query_var)
+        self.query_entry.grid(row=0, column=0, sticky="ew", padx=px(0, 8))
+        self.query_entry.bind("<Return>", lambda _: self.start_search())
+        self.search_button = ttk.Button(search_row, text="搜索", command=self.start_search)
+        self.search_button.grid(row=0, column=1)
+        tk.Label(top, textvariable=self.status_var, bg=theme.BAR, fg=theme.MUTED, anchor="w",
+                 font=(theme.FONT, 9)).grid(row=1, sticky="ew", pady=px(6, 0))
+
+        body = tk.Frame(self, bg=theme.SURFACE, padx=px(12), pady=px(10))
+        body.grid(row=1, sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+        self.list_canvas = tk.Canvas(body, bg=theme.SURFACE, bd=0, highlightthickness=0)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=self.list_canvas.yview)
+        self.list_canvas.configure(yscrollcommand=scroll.set)
+        self.list_canvas.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.cards_frame = tk.Frame(self.list_canvas, bg=theme.SURFACE)
+        self.cards_frame.columnconfigure(0, weight=1)
+        self._window_id = self.list_canvas.create_window((0, 0), window=self.cards_frame, anchor="nw")
+        self.cards_frame.bind("<Configure>", lambda _: self.list_canvas.configure(scrollregion=self.list_canvas.bbox("all")))
+        self.list_canvas.bind("<Configure>", lambda e: self.list_canvas.itemconfigure(self._window_id, width=e.width))
+        _bind_mousewheel(self.list_canvas, self.list_canvas)
+
+        ttk.Separator(self).grid(row=2, sticky="ew")
+        foot = tk.Frame(self, bg=theme.BAR, padx=px(14), pady=px(10))
+        foot.grid(row=3, sticky="ew")
+        foot.columnconfigure(0, weight=1)
+        meta_label = "同时补全空白的歌手与专辑" if self.missing_meta else "同时用所选结果更新歌手与专辑"
+        self.meta_check = ttk.Checkbutton(foot, text=meta_label, variable=self.apply_meta_var)
+        self.meta_check.grid(row=0, column=0, sticky="w")
+        btns = tk.Frame(foot, bg=theme.BAR)
+        btns.grid(row=0, column=1, sticky="e")
+        ttk.Button(btns, text="取消", command=self.cancel).pack(side="left", padx=px(0, 6))
+        self.apply_button = ttk.Button(btns, text="使用所选封面", style="Accent.TButton",
+                                       command=self.confirm, state="disabled")
+        self.apply_button.pack(side="left")
+
+    def start_search(self):
+        if self.downloading:
+            return
+        query = self.query_var.get().strip()
+        if not query:
+            self.status_var.set("请输入歌手或专辑名再搜索。")
+            self.query_entry.focus_set()
+            return
+        self.search_gen += 1
+        gen = self.search_gen
+        self.searching = True
+        self.search_button.configure(state="disabled")
+        self.apply_button.configure(state="disabled")
+        self.status_var.set("正在从在线曲库检索封面与专辑信息…")
+        self._clear_cards("正在搜索…")
+        artist, album, title = self.artist, self.album, self.title_hint
+        messages, cancelled = self.messages, self.cancelled
+
+        def worker():
+            try:
+                hits = online_covers.search_albums(query, artist=artist, album=album, title=title, limit=12)
+                if not cancelled.is_set():
+                    messages.put(("results", gen, hits))
+            except Exception as exc:
+                if not cancelled.is_set():
+                    messages.put(("search_error", gen, diagnostics.friendly_error(exc)))
+
+        Thread(target=worker, daemon=True).start()
+
+    def _clear_cards(self, placeholder=""):
+        for child in self.cards_frame.winfo_children():
+            child.destroy()
+        self.cards = []
+        self.photos = {}
+        self.selected_index = -1
+        if placeholder:
+            tk.Label(self.cards_frame, text=placeholder, bg=theme.SURFACE, fg=theme.MUTED,
+                     pady=self.px(36), font=(theme.FONT, 10)).grid(row=0, sticky="ew")
+
+    def _show_candidates(self, hits):
+        self.candidates = hits
+        self._clear_cards()
+        if not hits:
+            self.status_var.set("未找到匹配的专辑封面，可尝试简化或调整关键词重新搜索。")
+            self._clear_cards("没有找到匹配的专辑。")
+            self.apply_button.configure(state="disabled")
+            return
+
+        px = self.px
+        thumb_side = px(68)
+        self.status_var.set(f"找到 {len(hits)} 个候选结果，点击选择封面（双击直接应用）。")
+        for idx, cand in enumerate(hits):
+            card = tk.Frame(self.cards_frame, bg=theme.SURFACE, padx=px(10), pady=px(8),
+                            highlightthickness=2, highlightbackground=theme.LINE, cursor="hand2")
+            card.grid(row=idx, sticky="ew", pady=px(0, 8))
+            card.columnconfigure(1, weight=1)
+            canvas = tk.Canvas(card, width=thumb_side, height=thumb_side, bg=theme.SIDE, bd=0,
+                               highlightthickness=1, highlightbackground=theme.LINE, cursor="hand2")
+            canvas.grid(row=0, column=0, rowspan=3, sticky="nw", padx=px(0, 12))
+            center = thumb_side // 2 + 1
+            canvas.create_text(center, center, text="…", fill=theme.MUTED, font=(theme.FONT, 9))
+
+            title_lbl = tk.Label(card, text=cand.album, bg=theme.SURFACE, fg=theme.NAVY, anchor="w",
+                                 justify="left", font=(theme.FONT, 10, "bold"))
+            title_lbl.grid(row=0, column=1, sticky="ew")
+            info_lbl = tk.Label(card, text=cand.summary, bg=theme.SURFACE, fg=theme.MUTED, anchor="w",
+                                justify="left", font=(theme.FONT, 9))
+            info_lbl.grid(row=1, column=1, sticky="ew", pady=px(2, 0))
+            badge_text = "推荐匹配" if cand.score >= online_covers.AUTO_SELECT_SCORE else ""
+            badge_lbl = tk.Label(card, text=badge_text, bg=theme.SURFACE,
+                                 fg=theme.BLUE if badge_text else theme.MUTED,
+                                 anchor="w", font=(theme.FONT, 8))
+            badge_lbl.grid(row=2, column=1, sticky="ew", pady=px(2, 0))
+
+            widgets = (card, canvas, title_lbl, info_lbl, badge_lbl)
+            for w in widgets:
+                w.bind("<Button-1>", lambda _, i=idx: self.select_index(i))
+                w.bind("<Double-Button-1>", lambda _, i=idx: (self.select_index(i), self.confirm()))
+                _bind_mousewheel(self.list_canvas, w)
+            self.cards.append((card, canvas, title_lbl, info_lbl, badge_lbl))
+
+        self.list_canvas.yview_moveto(0)
+        self.select_index(0)
+        self._load_thumbnails(self.search_gen, hits)
+
+    def _load_thumbnails(self, gen, hits):
+        messages, cancelled = self.messages, self.cancelled
+        side = self.px(64)
+
+        def worker():
+            def fetch_one(idx, url):
+                if cancelled.is_set() or not url:
+                    return
+                try:
+                    data = online_covers.download_image(url)
+                    img = thumbnail(data, side)
+                    if not cancelled.is_set():
+                        messages.put(("thumb", gen, idx, img))
+                except Exception:
+                    if not cancelled.is_set():
+                        messages.put(("thumb_fail", gen, idx))
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for idx, cand in enumerate(hits):
+                    pool.submit(fetch_one, idx, cand.thumb_url or cand.cover_url)
+
+        Thread(target=worker, daemon=True).start()
+
+    def select_index(self, idx):
+        if not (0 <= idx < len(self.cards)):
+            return
+        self.selected_index = idx
+        for i, (card, _, title_lbl, info_lbl, badge_lbl) in enumerate(self.cards):
+            active = i == idx
+            bg = theme.SIDE if active else theme.SURFACE
+            border = theme.BLUE if active else theme.LINE
+            card.configure(bg=bg, highlightbackground=border)
+            for lbl in (title_lbl, info_lbl, badge_lbl):
+                lbl.configure(bg=bg)
+        if not self.downloading:
+            self.apply_button.configure(state="normal")
+
+    def confirm(self):
+        if self.downloading or not (0 <= self.selected_index < len(self.candidates)):
+            return
+        cand = self.candidates[self.selected_index]
+        self.downloading = True
+        self.apply_button.configure(state="disabled")
+        self.search_button.configure(state="disabled")
+        self.status_var.set(f"正在下载高清封面 · {cand.album}…")
+        gen = self.search_gen
+        messages, cancelled = self.messages, self.cancelled
+
+        def worker():
+            try:
+                data = online_covers.download_image(cand.cover_url)
+                if not cancelled.is_set():
+                    messages.put(("downloaded", gen, cand, data))
+            except Exception as exc:
+                if not cancelled.is_set():
+                    messages.put(("download_error", gen, diagnostics.friendly_error(exc)))
+
+        Thread(target=worker, daemon=True).start()
+
+    def _poll(self):
+        self.timer = None
+        if self.cancelled.is_set():
+            return
+        try:
+            while True:
+                msg = self.messages.get_nowait()
+                kind, gen = msg[0], msg[1]
+                if gen != self.search_gen:
+                    continue
+                if kind == "results":
+                    self.searching = False
+                    self.search_button.configure(state="normal")
+                    self._show_candidates(msg[2])
+                elif kind == "search_error":
+                    self.searching = False
+                    self.search_button.configure(state="normal")
+                    self.status_var.set(f"在线搜索失败：{msg[2]}")
+                    self._clear_cards("无法连接在线曲库，请检查网络后重试。")
+                elif kind == "thumb":
+                    idx, img = msg[2], msg[3]
+                    if 0 <= idx < len(self.cards):
+                        canvas = self.cards[idx][1]
+                        photo = ImageTk.PhotoImage(img, master=self)
+                        self.photos[idx] = photo
+                        canvas.delete("all")
+                        center = int(canvas["width"]) // 2 + 1
+                        canvas.create_image(center, center, image=photo)
+                elif kind == "thumb_fail":
+                    idx = msg[2]
+                    if 0 <= idx < len(self.cards):
+                        canvas = self.cards[idx][1]
+                        canvas.delete("all")
+                        center = int(canvas["width"]) // 2 + 1
+                        canvas.create_text(center, center, text="无图", fill=theme.MUTED, font=(theme.FONT, 8))
+                elif kind == "downloaded":
+                    cand, data = msg[2], msg[3]
+                    apply_meta = bool(self.apply_meta_var.get())
+                    self._close()
+                    self.on_apply(data, cand, apply_meta)
+                    return
+                elif kind == "download_error":
+                    self.downloading = False
+                    self.search_button.configure(state="normal")
+                    self.apply_button.configure(state="normal" if self.selected_index >= 0 else "disabled")
+                    self.status_var.set(f"下载封面失败：{msg[2]}")
+                    messagebox.showerror("下载封面失败", msg[2], parent=self)
+        except Empty:
+            pass
+        if not self.cancelled.is_set() and self.winfo_exists():
+            self.timer = self.after(50, self._poll)
+
+    def _close(self):
+        self.cancelled.set()
+        if self.timer is not None:
+            try:
+                self.after_cancel(self.timer)
+            except tk.TclError:
+                pass
+            self.timer = None
+        try:
+            self.list_canvas.unbind_all("<MouseWheel>")
+        except tk.TclError:
+            pass
+        if self.winfo_exists():
+            self.destroy()
+        if self.previous_grab and self.previous_grab.winfo_exists():
+            self.previous_grab.grab_set()
+
+    def cancel(self):
+        self._close()
+
+
+class BatchCoverDialog(tk.Toplevel):
+    """Fetch covers for multiple missing-cover albums in parallel, preview and confirm before applying."""
+
+    def __init__(self, parent, *, targets, on_apply, heading="批量在线抓取缺失封面", allow_meta_fill=True):
+        super().__init__(parent)
+        self.withdraw()
+        self.title(heading)
+        self.px = theme.scaler(parent)
+        self.parent = parent
+        self.previous_grab = parent.grab_current()
+        if parent.winfo_viewable():
+            self.transient(parent)
+        self.protocol("WM_DELETE_WINDOW", self.cancel)
+        self.targets = list(targets)
+        self.on_apply = on_apply
+        self.allow_meta_fill = allow_meta_fill
+        self.rows = []  # per-target dicts: target, var, check, canvas, info_lbl, pick_btn, candidates, chosen, bytes
+        self.photos = {}
+        self.fetching = False
+        self.applying = False
+        self.stop_fetch = Event()
+        self.cancelled = Event()
+        self.messages = Queue()
+        self.timer = None
+        self.done_count = 0
+
+        self.status_var = tk.StringVar(self, f"准备抓取 {len(self.targets)} 张无封面专辑…")
+        self.count_var = tk.StringVar(self)
+        self.fill_meta_var = tk.BooleanVar(self, value=True)
+        self._layout()
+        self.bind("<Escape>", lambda _: self.cancel())
+        _fit_toplevel(self, parent, self.px(740), self.px(560), self.px(600), self.px(420))
+        self.deiconify()
+        self.grab_set()
+        theme.title_bar(self)
+        self.timer = self.after(50, self._poll)
+        self._start_batch()
+
+    def _layout(self):
+        px = self.px
+        self.configure(background=theme.SURFACE)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        top = tk.Frame(self, bg=theme.BAR, padx=px(14), pady=px(10))
+        top.grid(row=0, sticky="ew")
+        top.columnconfigure(0, weight=1)
+        tk.Label(top, textvariable=self.status_var, bg=theme.BAR, fg=theme.NAVY, anchor="w",
+                 font=(theme.FONT, 10)).grid(row=0, column=0, sticky="ew")
+        top_btns = tk.Frame(top, bg=theme.BAR)
+        top_btns.grid(row=0, column=1, sticky="e")
+        self.stop_button = ttk.Button(top_btns, text="停止抓取", command=self._stop)
+        self.stop_button.pack(side="left", padx=px(0, 6))
+        self.select_all_button = ttk.Button(top_btns, text="全选已匹配", command=lambda: self._toggle_all(True))
+        self.select_all_button.pack(side="left", padx=px(0, 6))
+        self.clear_all_button = ttk.Button(top_btns, text="全不选", command=lambda: self._toggle_all(False))
+        self.clear_all_button.pack(side="left")
+
+        body = tk.Frame(self, bg=theme.SURFACE, padx=px(12), pady=px(10))
+        body.grid(row=1, sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+        self.list_canvas = tk.Canvas(body, bg=theme.SURFACE, bd=0, highlightthickness=0)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=self.list_canvas.yview)
+        self.list_canvas.configure(yscrollcommand=scroll.set)
+        self.list_canvas.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.rows_frame = tk.Frame(self.list_canvas, bg=theme.SURFACE)
+        self.rows_frame.columnconfigure(0, weight=1)
+        self._window_id = self.list_canvas.create_window((0, 0), window=self.rows_frame, anchor="nw")
+        self.rows_frame.bind("<Configure>", lambda _: self.list_canvas.configure(scrollregion=self.list_canvas.bbox("all")))
+        self.list_canvas.bind("<Configure>", lambda e: self.list_canvas.itemconfigure(self._window_id, width=e.width))
+        _bind_mousewheel(self.list_canvas, self.list_canvas)
+
+        thumb_side = px(52)
+        for idx, target in enumerate(self.targets):
+            card = tk.Frame(self.rows_frame, bg=theme.SURFACE, padx=px(10), pady=px(7),
+                            highlightthickness=1, highlightbackground=theme.LINE)
+            card.grid(row=idx, sticky="ew", pady=px(0, 6))
+            card.columnconfigure(2, weight=1)
+            var = tk.BooleanVar(self, value=False)
+            check = ttk.Checkbutton(card, variable=var, state="disabled", command=self._update_counts)
+            check.grid(row=0, column=0, rowspan=2, padx=px(0, 8))
+            canvas = tk.Canvas(card, width=thumb_side, height=thumb_side, bg=theme.SIDE, bd=0,
+                               highlightthickness=1, highlightbackground=theme.LINE)
+            canvas.grid(row=0, column=1, rowspan=2, padx=px(0, 10))
+            center = thumb_side // 2 + 1
+            canvas.create_text(center, center, text="等待", fill=theme.MUTED, font=(theme.FONT, 8))
+
+            head = f"{target.display_name}（{target.count} 首）"
+            title_lbl = tk.Label(card, text=head, bg=theme.SURFACE, fg=theme.NAVY, anchor="w",
+                                 font=(theme.FONT, 10, "bold"))
+            title_lbl.grid(row=0, column=2, sticky="ew")
+            info_lbl = tk.Label(card, text="等待检索…", bg=theme.SURFACE, fg=theme.MUTED, anchor="w",
+                                font=(theme.FONT, 9))
+            info_lbl.grid(row=1, column=2, sticky="ew", pady=px(2, 0))
+            pick_btn = ttk.Button(card, text="手动搜索", command=lambda i=idx: self._pick_for_row(i))
+            pick_btn.grid(row=0, column=3, rowspan=2, padx=px(10, 0))
+
+            for w in (card, canvas, title_lbl, info_lbl):
+                _bind_mousewheel(self.list_canvas, w)
+            self.rows.append({
+                "target": target, "var": var, "check": check, "canvas": canvas,
+                "info_lbl": info_lbl, "pick_btn": pick_btn,
+                "candidates": None, "chosen": None, "bytes": None,
+            })
+
+        ttk.Separator(self).grid(row=2, sticky="ew")
+        foot = tk.Frame(self, bg=theme.BAR, padx=px(14), pady=px(10))
+        foot.grid(row=3, sticky="ew")
+        foot.columnconfigure(0, weight=1)
+        left = tk.Frame(foot, bg=theme.BAR)
+        left.grid(row=0, column=0, sticky="w")
+        if self.allow_meta_fill:
+            ttk.Checkbutton(left, text="同时补全空白的歌手与专辑信息", variable=self.fill_meta_var).pack(anchor="w")
+        tk.Label(left, textvariable=self.count_var, bg=theme.BAR, fg=theme.MUTED, font=(theme.FONT, 9)).pack(anchor="w")
+        btns = tk.Frame(foot, bg=theme.BAR)
+        btns.grid(row=0, column=1, sticky="e")
+        ttk.Button(btns, text="取消", command=self.cancel).pack(side="left", padx=px(0, 6))
+        self.apply_button = ttk.Button(btns, text="应用所选封面", style="Accent.TButton",
+                                       command=self.confirm, state="disabled")
+        self.apply_button.pack(side="left")
+        self._update_counts()
+
+    def _start_batch(self):
+        self.fetching = True
+        self.done_count = 0
+        messages, stop_fetch, cancelled = self.messages, self.stop_fetch, self.cancelled
+        targets = list(self.targets)
+        side = self.px(48)
+
+        def fetch_one(idx, target):
+            if stop_fetch.is_set() or cancelled.is_set():
+                return
+            messages.put(("row_start", idx))
+            query = target.query
+            if not query:
+                messages.put(("row_done", idx, [], None, "缺少可搜索的专辑或歌曲名"))
+                return
+            try:
+                hits = online_covers.search_albums(query, artist=target.artist, album=target.album,
+                                                   title=target.title, limit=8)
+                thumb_img = None
+                if hits and not stop_fetch.is_set() and not cancelled.is_set():
+                    try:
+                        raw = online_covers.download_image(hits[0].thumb_url or hits[0].cover_url)
+                        thumb_img = thumbnail(raw, side)
+                    except Exception:
+                        thumb_img = None
+                if not cancelled.is_set():
+                    messages.put(("row_done", idx, hits, thumb_img, ""))
+            except Exception as exc:
+                if not cancelled.is_set():
+                    messages.put(("row_done", idx, [], None, diagnostics.friendly_error(exc)))
+
+        def worker():
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futures = [pool.submit(fetch_one, idx, t) for idx, t in enumerate(targets)]
+                for fut in as_completed(futures):
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
+            if not cancelled.is_set():
+                messages.put(("batch_done",))
+
+        Thread(target=worker, daemon=True).start()
+
+    def _stop(self):
+        self.stop_fetch.set()
+        self.stop_button.configure(state="disabled")
+        self.status_var.set("正在停止剩余抓取…")
+
+    def _toggle_all(self, value):
+        for row in self.rows:
+            if row["chosen"] is not None:
+                row["var"].set(value)
+        self._update_counts()
+
+    def _pick_for_row(self, idx):
+        if self.applying:
+            return
+        row = self.rows[idx]
+        target = row["target"]
+        missing = not target.artist.strip() or not target.album.strip()
+
+        def picked(data, cand, _apply_meta):
+            row["chosen"] = cand
+            row["bytes"] = data
+            row["check"].configure(state="normal")
+            row["var"].set(True)
+            row["pick_btn"].configure(text="换一张")
+            self._render_row_match(idx, cand, thumbnail(data, self.px(48)))
+            self._update_counts()
+
+        CoverSearchDialog(
+            self, artist=target.artist, album=target.album, title=target.title,
+            on_apply=picked, missing_meta=missing,
+            initial_candidates=row["candidates"],
+        )
+
+    def _render_row_match(self, idx, cand, img):
+        row = self.rows[idx]
+        canvas = row["canvas"]
+        canvas.delete("all")
+        center = int(canvas["width"]) // 2 + 1
+        if img is not None:
+            photo = ImageTk.PhotoImage(img, master=self)
+            self.photos[idx] = photo
+            canvas.create_image(center, center, image=photo)
+        else:
+            canvas.create_text(center, center, text="有图" if cand else "未命中", fill=theme.MUTED, font=(theme.FONT, 8))
+        if cand is not None:
+            hint = "" if cand.score >= online_covers.AUTO_SELECT_SCORE else "（低置信度，请确认）"
+            row["info_lbl"].configure(text=f"匹配：{cand.album} · {cand.summary}{hint}", fg=theme.MUTED)
+
+    def _update_counts(self):
+        matched = sum(1 for r in self.rows if r["chosen"] is not None)
+        checked = sum(1 for r in self.rows if r["chosen"] is not None and r["var"].get())
+        self.count_var.set(f"已匹配 {matched} / {len(self.rows)} 张专辑，已勾选 {checked} 张")
+        self.apply_button.configure(state="normal" if checked and not self.applying else "disabled")
+
+    def confirm(self):
+        if self.applying:
+            return
+        selected = [(idx, row) for idx, row in enumerate(self.rows)
+                    if row["chosen"] is not None and row["var"].get()]
+        if not selected:
+            return
+        self.stop_fetch.set()
+        self.applying = True
+        self.apply_button.configure(state="disabled")
+        self.stop_button.configure(state="disabled")
+        for row in self.rows:
+            row["pick_btn"].configure(state="disabled")
+        self.status_var.set(f"正在下载 {len(selected)} 张高清封面…")
+        messages, cancelled = self.messages, self.cancelled
+
+        def worker():
+            results = {}
+            failed = []
+            def fetch_full(row):
+                cand = row["chosen"]
+                data = row["bytes"] if row["bytes"] is not None else online_covers.download_image(cand.cover_url)
+                cover_size(data)
+                return row["target"].key, (data, cand)
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = {pool.submit(fetch_full, row): row["target"].display_name for _, row in selected}
+                done = 0
+                for fut in as_completed(futures):
+                    name = futures[fut]
+                    done += 1
+                    try:
+                        key, pair = fut.result()
+                        results[key] = pair
+                    except Exception as exc:
+                        failed.append(f"{name}：{diagnostics.friendly_error(exc)}")
+                    if not cancelled.is_set():
+                        messages.put(("apply_progress", done, len(selected)))
+            if not cancelled.is_set():
+                messages.put(("apply_done", results, failed))
+
+        Thread(target=worker, daemon=True).start()
+
+    def _poll(self):
+        self.timer = None
+        if self.cancelled.is_set():
+            return
+        try:
+            while True:
+                msg = self.messages.get_nowait()
+                kind = msg[0]
+                if kind == "row_start":
+                    idx = msg[1]
+                    row = self.rows[idx]
+                    if row["chosen"] is None:
+                        row["info_lbl"].configure(text="正在检索…")
+                        canvas = row["canvas"]
+                        canvas.delete("all")
+                        center = int(canvas["width"]) // 2 + 1
+                        canvas.create_text(center, center, text="…", fill=theme.MUTED, font=(theme.FONT, 9))
+                elif kind == "row_done":
+                    idx, hits, img, err = msg[1], msg[2], msg[3], msg[4]
+                    self.done_count += 1
+                    row = self.rows[idx]
+                    row["candidates"] = hits
+                    # Don't overwrite if the user already manually picked a cover for this row.
+                    if row["chosen"] is None:
+                        if hits:
+                            top = hits[0]
+                            row["chosen"] = top
+                            row["check"].configure(state="normal")
+                            row["var"].set(top.score >= online_covers.AUTO_SELECT_SCORE)
+                            row["pick_btn"].configure(text="换一张")
+                            self._render_row_match(idx, top, img)
+                        else:
+                            canvas = row["canvas"]
+                            canvas.delete("all")
+                            center = int(canvas["width"]) // 2 + 1
+                            canvas.create_text(center, center, text="未命中", fill=theme.MUTED, font=(theme.FONT, 8))
+                            row["info_lbl"].configure(text=err or "未找到匹配封面，可点右侧「手动搜索」。")
+                    if self.fetching and not self.applying:
+                        self.status_var.set(f"正在抓取 {self.done_count}/{len(self.rows)} 张专辑…")
+                    self._update_counts()
+                elif kind == "batch_done":
+                    self.fetching = False
+                    self.stop_button.configure(state="disabled")
+                    if not self.applying:
+                        matched = sum(1 for r in self.rows if r["chosen"] is not None)
+                        self.status_var.set(
+                            f"抓取已停止：当前匹配 {matched} / {len(self.rows)} 张专辑。"
+                            if self.stop_fetch.is_set()
+                            else f"抓取完成：匹配 {matched} / {len(self.rows)} 张专辑，确认后点「应用所选封面」。"
+                        )
+                    self._update_counts()
+                elif kind == "apply_progress":
+                    self.status_var.set(f"正在下载高清封面 {msg[1]}/{msg[2]}…")
+                elif kind == "apply_done":
+                    results, failed = msg[1], msg[2]
+                    if failed and not results:
+                        self.applying = False
+                        for row in self.rows:
+                            row["pick_btn"].configure(state="normal")
+                        self._update_counts()
+                        messagebox.showerror("下载封面失败", "\n".join(failed[:6]), parent=self)
+                        continue
+                    if failed:
+                        messagebox.showwarning(
+                            "部分封面下载失败",
+                            f"有 {len(failed)} 张专辑未能下载高清封面，其余 {len(results)} 张将继续应用：\n\n"
+                            + "\n".join(failed[:6]),
+                            parent=self,
+                        )
+                    fill_meta = bool(self.fill_meta_var.get()) if self.allow_meta_fill else False
+                    self._close()
+                    self.on_apply(results, fill_meta)
+                    return
+        except Empty:
+            pass
+        if not self.cancelled.is_set() and self.winfo_exists():
+            self.timer = self.after(50, self._poll)
+
+    def _close(self):
+        self.cancelled.set()
+        self.stop_fetch.set()
+        if self.timer is not None:
+            try:
+                self.after_cancel(self.timer)
+            except tk.TclError:
+                pass
+            self.timer = None
+        try:
+            self.list_canvas.unbind_all("<MouseWheel>")
+        except tk.TclError:
+            pass
+        if self.winfo_exists():
+            self.destroy()
+        if self.previous_grab and self.previous_grab.winfo_exists():
+            self.previous_grab.grab_set()
+
+    def cancel(self):
+        self._close()

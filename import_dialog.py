@@ -10,10 +10,12 @@ from mutagen import MutagenError
 from PIL import Image, ImageTk
 from tkinterdnd2 import DND_FILES
 from audio_convert import DSD_FILES, LABELS, READERS
+from cover_dialog import BatchCoverDialog, CoverSearchDialog
 import diagnostics
 from library import editable_playlist, validate_playlist_name
 from music_import import Cover, FIELDS, cover_size, scan_inputs
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, square_cover
+from online_covers import AlbumTarget
 import system
 import theme
 
@@ -117,6 +119,8 @@ class ImportDialog(tk.Toplevel):
         self.add_folder.pack(side="left", padx=px(5, 12))
         ttk.Button(top, text="全选", command=self.select_all).pack(side="left")
         ttk.Button(top, text="移出本次", command=self.remove_selected).pack(side="left", padx=px(5))
+        self.fetch_missing_button = ttk.Button(top, text="抓取缺失封面", command=self.fetch_missing_covers)
+        self.fetch_missing_button.pack(side="left", padx=px(0, 5))
         self.skipped = ttk.Button(top, command=self.show_errors)
         ttk.Label(top, textvariable=self.status, style="ImportBar.TLabel").pack(side="left", padx=px(10, 0))
         content = ttk.Frame(self, padding=px(12, 10), style="Import.TFrame")
@@ -149,6 +153,8 @@ class ImportDialog(tk.Toplevel):
         self.canvas = tk.Canvas(cover_head, width=self.cover_side, height=self.cover_side, bd=0, highlightthickness=1,
                                 highlightbackground=theme.LINE, bg=theme.SIDE)
         self.canvas.grid(row=0, column=0, rowspan=4, sticky="nw", padx=px(0, 12))
+        self.search_cover_button = ttk.Button(cover_head, text="在线搜索封面", command=self.search_cover)
+        self.search_cover_button.grid(row=4, column=0, sticky="ew", padx=px(0, 12), pady=px(6, 0))
         self.cover_name = ttk.Label(cover_head, anchor="w", wraplength=px(170), style="Import.TLabel",
                                     foreground=theme.MUTED, font=(theme.FONT, 9))
         self.cover_name.grid(row=0, column=1, sticky="ew", pady=px(0, 5))
@@ -322,6 +328,8 @@ class ImportDialog(tk.Toplevel):
             widget.configure(state="disabled" if self.scanning else "normal")
         self.queue_button.configure(state="normal" if not self.scanning and (self.rows or self.editing) else "disabled")
         self.send_button.configure(state="normal" if self.device_name and self.rows and not self.scanning else "disabled")
+        has_missing = self.supports_covers and any(s.cover is None for s in self.rows.values())
+        self.fetch_missing_button.configure(state="normal" if has_missing and not self.scanning else "disabled")
         if self.errors:
             self.skipped.configure(text=f"已跳过 {len(self.errors)} 项")
             self.skipped.pack(side="right")
@@ -410,6 +418,7 @@ class ImportDialog(tk.Toplevel):
         self.cover_name.configure(text=note)
         self.replace_button.configure(state="normal" if songs else "disabled")
         self.clear_button.configure(state="normal" if any(s.cover for s in songs) else "disabled")
+        self.search_cover_button.configure(state="normal" if songs and self.supports_covers else "disabled")
 
     def change_text(self, field):
         if self.loading or (field == "title" and len(self.selected_paths) != 1):
@@ -456,6 +465,97 @@ class ImportDialog(tk.Toplevel):
         songs = [self.rows[p] for p in self.selected_paths]
         self._show_cover(songs)
         self._hint(songs)
+        self._ready()
+
+    def search_cover(self):
+        if not self.selected_paths or not self.supports_covers:
+            return
+        keys = tuple(self.selected_paths)
+        songs = [self.rows[p] for p in keys if p in self.rows]
+        if not songs:
+            return
+        artists = [s.artist.strip() for s in songs if s.artist.strip()]
+        albums = [s.album.strip() for s in songs if s.album.strip()]
+        artist = artists[0] if artists else ""
+        album = albums[0] if albums else ""
+        title = songs[0].title.strip()
+        missing_meta = any(not s.artist.strip() or not s.album.strip() for s in songs)
+
+        def apply_online(data, cand, apply_meta):
+            try:
+                cover = Cover.from_bytes(data, f"在线封面 · {cand.source}")
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                messagebox.showerror("应用在线封面", diagnostics.friendly_error(exc), parent=self)
+                return
+            for p in keys:
+                if p not in self.rows:
+                    continue
+                song = self.rows[p]
+                updates = {"cover": cover}
+                if apply_meta:
+                    if cand.artist and (not missing_meta or not song.artist.strip()):
+                        updates["artist"] = cand.artist
+                    if cand.album and (not missing_meta or not song.album.strip()):
+                        updates["album"] = cand.album
+                self.rows[p] = replace(song, **updates)
+                self._row(self.rows[p])
+            self._selection()
+            self._ready()
+
+        CoverSearchDialog(self, artist=artist, album=album, title=title,
+                          on_apply=apply_online, missing_meta=missing_meta)
+
+    def fetch_missing_covers(self):
+        if self.scanning or not self.supports_covers:
+            return
+        groups = {}
+        for key, song in self.rows.items():
+            if song.cover is not None:
+                continue
+            album = song.album.strip()
+            artist = song.artist.strip()
+            group_key = ("album", artist.casefold(), album.casefold()) if album else ("track", key)
+            groups.setdefault(group_key, []).append(key)
+        if not groups:
+            messagebox.showinfo("抓取缺失封面", "本次待导入歌曲都已经拥有封面。", parent=self)
+            return
+        targets = []
+        for gkey, song_keys in groups.items():
+            first = self.rows[song_keys[0]]
+            targets.append(AlbumTarget(gkey, first.artist.strip(), first.album.strip(),
+                                       first.title.strip(), len(song_keys)))
+
+        def apply_batch(selections, fill_meta):
+            applied_songs = 0
+            applied_albums = 0
+            for gkey, (data, cand) in selections.items():
+                song_keys = groups.get(gkey, ())
+                if not song_keys:
+                    continue
+                try:
+                    cover = Cover.from_bytes(data, f"在线封面 · {cand.source}")
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    continue
+                applied_albums += 1
+                for p in song_keys:
+                    if p not in self.rows:
+                        continue
+                    song = self.rows[p]
+                    updates = {"cover": cover}
+                    if fill_meta:
+                        if not song.artist.strip() and cand.artist:
+                            updates["artist"] = cand.artist
+                        if not song.album.strip() and cand.album:
+                            updates["album"] = cand.album
+                    self.rows[p] = replace(song, **updates)
+                    self._row(self.rows[p])
+                    applied_songs += 1
+            self._selection()
+            self._ready()
+            if applied_songs:
+                self.status.set(f"已为 {applied_albums} 张专辑（{applied_songs} 首歌曲）应用在线封面。")
+
+        BatchCoverDialog(self, targets=targets, on_apply=apply_batch, heading="批量抓取缺失封面")
 
     def select_all(self, _=None):
         self.tree.selection_set(self.tree.get_children())
