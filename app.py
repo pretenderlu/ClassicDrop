@@ -158,7 +158,8 @@ class App(RatingMixin):
         self.keys = []
         self.rows = {}
         self._layout()
-        self.search.trace_add("write", self._search_changed)
+        self._search_trace = self.search.trace_add("write", self._search_changed)
+        window.bind("<Destroy>", self._on_window_destroy, add="+")
         self.render()
         window.after(65, self._poll)
         window.after(120, theme.title_bar, window)
@@ -2389,6 +2390,18 @@ class App(RatingMixin):
             self._video_dialog = None
         if hasattr(self, "player_bar") and self.player_bar.winfo_exists():
             self.player_bar.grid_remove()
+
+    def _on_window_destroy(self, event):
+        if event.widget is self.window:
+            if getattr(self, "_search_trace", None):
+                try:
+                    self.search.trace_remove("write", self._search_trace)
+                except tk.TclError:
+                    pass
+                self._search_trace = None
+            self.window.__dict__.pop("report_callback_exception", None)
+            self.stop_playback()
+            theme.release_tk_vars(self)
 
     def close(self):
         if self.busy:

@@ -286,10 +286,23 @@ def _dependencies(
     )
 
 
+def _retained_source_order(
+    payload: MhodLibraryIndexPayload, tracks: tuple[Track, ...]
+) -> tuple[tuple[Track, ...], tuple[AlbumIdentity, ...]] | None:
+    """Validate an existing Sort 36 payload; return None if a legacy/3rd-party DB corrupted it."""
+    try:
+        ordered = _source_order(payload, tracks)
+        order = _group_order(ordered)
+        return ordered, order
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class PreparedAlbumIndex:
     payload: MhodLibraryIndexPayload
     used_default_order: bool = False
+    repaired_source: bool = False
 
 
 def _unchanged_music_members(prior: AlbumGroup | None, current: AlbumGroup) -> bool:
@@ -312,24 +325,34 @@ def prepare_album_index(
     *,
     normalize_podcasts: bool = False,
 ) -> PreparedAlbumIndex:
+    retained = _retained_source_order(payload, previous)
     unchanged = _dependencies(source, previous) == _dependencies(candidate, desired)
-    if unchanged and not normalize_podcasts:
+    if unchanged and not normalize_podcasts and retained is not None:
         return PreparedAlbumIndex(payload)
-    ordered_source = _source_order(payload, previous)
-    old_groups = groups(source, ordered_source)
-    prior_groups = {g.identity: g for g in old_groups}
-    old_order = _group_order(ordered_source)
-    old_identities = set(old_order)
     new_groups = groups(candidate, desired)
-    new = {g.identity: g for g in new_groups}
-    order = [new[i] for i in old_order if i in new]
-    order.extend(g for g in new_groups if g.identity not in old_identities)
-    used_default_order = False
-    if _group_keys_changed(old_groups, new_groups):
-        profile = _profile(old_groups)
-        used_default_order = profile is None
-        selected = profile or DEFAULT_PROFILE
-        order.sort(key=lambda g: _key(g, selected))
+    if retained is None:
+        # Existing Sort 36 on the iPod was already damaged (commonly left stale/truncated by
+        # older third-party managers). Rebuild a clean canonical index from desired tracks.
+        ordered_source: tuple[Track, ...] = ()
+        prior_groups: dict[AlbumIdentity, AlbumGroup] = {}
+        order = sorted(new_groups, key=lambda g: _key(g, DEFAULT_PROFILE))
+        used_default_order = True
+        repaired_source = True
+    else:
+        ordered_source, old_order = retained
+        old_groups = groups(source, ordered_source)
+        prior_groups = {g.identity: g for g in old_groups}
+        old_identities = set(old_order)
+        new = {g.identity: g for g in new_groups}
+        order = [new[i] for i in old_order if i in new]
+        order.extend(g for g in new_groups if g.identity not in old_identities)
+        used_default_order = False
+        repaired_source = False
+        if _group_keys_changed(old_groups, new_groups):
+            profile = _profile(old_groups)
+            used_default_order = profile is None
+            selected = profile or DEFAULT_PROFILE
+            order.sort(key=lambda g: _key(g, selected))
     ranks = {t.track_id: i for i, t in enumerate(ordered_source)}
     positions = {t.track_id: i for i, t in enumerate(desired)}
     indices: list[int] = []
@@ -358,7 +381,9 @@ def prepare_album_index(
         )
         indices.extend(positions[t.track_id] for t in members)
     return PreparedAlbumIndex(
-        replace(payload, indices=tuple(indices)), used_default_order
+        replace(payload, indices=tuple(indices)),
+        used_default_order,
+        repaired_source,
     )
 
 
@@ -452,7 +477,18 @@ def reconcile_album_indexes(
                 normalize_podcasts=normalize_podcasts,
             )
             edits[id(targets[0])] = replace(targets[0], payload=updated.payload)
-            if updated.used_default_order:
+            if updated.repaired_source:
+                issues.append(
+                    WriteIssue(
+                        "library.album_index",
+                        "The retained sort-36 album index was invalid and has been rebuilt using the default album order.",
+                        severity=IssueSeverity.WARNING,
+                        phase="reconciliation",
+                        subject="playlist",
+                        record_id=master.header.playlist_id,
+                    )
+                )
+            elif updated.used_default_order:
                 issues.append(
                     WriteIssue(
                         "library.album_index",
@@ -490,42 +526,57 @@ def verify_album_index(
     """Check permutation, group traversal and member/tie order without the writer."""
     if original.trailing_data != output.trailing_data:
         return "Sort 36's retained trailing data was modified."
+    source_retained = _retained_source_order(original, previous)
     unchanged = _dependencies(source, previous) == _dependencies(candidate, desired)
-    if unchanged and not normalize_podcasts:
+    if unchanged and not normalize_podcasts and source_retained is not None:
         return (
             None if original == output else "An unchanged sort-36 index was modified."
         )
     try:
-        old_tracks, new_tracks = (
-            _source_order(original, previous),
-            _source_order(output, desired),
-        )
-        old_groups, new_groups = (
-            groups(source, old_tracks),
-            groups(candidate, new_tracks),
-        )
-        prior_groups = {g.identity: g for g in old_groups}
-        old_order, new_order = _group_order(old_tracks), _group_order(new_tracks)
-        new_identities = set(new_order)
-        if _group_keys_changed(old_groups, new_groups):
-            profile = _profile(old_groups) or DEFAULT_PROFILE
-            keys = tuple(_key(g, profile) for g in new_groups)
+        new_tracks = _source_order(output, desired)
+        new_groups = groups(candidate, new_tracks)
+        new_order = _group_order(new_tracks)
+        if source_retained is None:
+            prior_groups: dict[AlbumIdentity, AlbumGroup] = {}
+            old_ranks: dict[int, int] = {}
+            keys = tuple(_key(g, DEFAULT_PROFILE) for g in new_groups)
             if any(a > b for a, b in pairwise(keys)):
                 return "Sort 36's album groups have the wrong browse order."
-            ranks = {identity: i for i, identity in enumerate(old_order)}
+            ranks: dict[AlbumIdentity, int] = {}
             for track in desired:
                 identity = _identity(track)
                 if identity not in ranks:
                     ranks[identity] = len(ranks)
             for left_group, right_group in pairwise(new_groups):
                 if (
-                    _key(left_group, profile) == _key(right_group, profile)
+                    _key(left_group, DEFAULT_PROFILE) == _key(right_group, DEFAULT_PROFILE)
                     and ranks[left_group.identity] > ranks[right_group.identity]
                 ):
                     return "Sort 36 changed the retained order of tied album groups."
-        elif new_order != tuple(i for i in old_order if i in new_identities):
-            return "Sort 36 changed the retained order of unchanged album groups."
-        old_ranks = {t.track_id: i for i, t in enumerate(old_tracks)}
+        else:
+            old_tracks, old_order = source_retained
+            old_groups = groups(source, old_tracks)
+            prior_groups = {g.identity: g for g in old_groups}
+            new_identities = set(new_order)
+            if _group_keys_changed(old_groups, new_groups):
+                profile = _profile(old_groups) or DEFAULT_PROFILE
+                keys = tuple(_key(g, profile) for g in new_groups)
+                if any(a > b for a, b in pairwise(keys)):
+                    return "Sort 36's album groups have the wrong browse order."
+                ranks = {identity: i for i, identity in enumerate(old_order)}
+                for track in desired:
+                    identity = _identity(track)
+                    if identity not in ranks:
+                        ranks[identity] = len(ranks)
+                for left_group, right_group in pairwise(new_groups):
+                    if (
+                        _key(left_group, profile) == _key(right_group, profile)
+                        and ranks[left_group.identity] > ranks[right_group.identity]
+                    ):
+                        return "Sort 36 changed the retained order of tied album groups."
+            elif new_order != tuple(i for i in old_order if i in new_identities):
+                return "Sort 36 changed the retained order of unchanged album groups."
+            old_ranks = {t.track_id: i for i, t in enumerate(old_tracks)}
         new_positions = {t.track_id: i for i, t in enumerate(desired)}
         for group in new_groups:
             podcast = group.is_podcast

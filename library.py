@@ -991,6 +991,33 @@ def rename_device(snapshot, name):
     return replace(snapshot, device_name=name)
 
 
+def _friendly_write_issues(issues):
+    """Deduplicate and translate low-level iPodDB write validation messages into clear Chinese."""
+    lines = []
+    seen = set()
+    for issue in issues:
+        raw = (issue.message or "").strip()
+        if not raw or raw in seen:
+            continue
+        seen.add(raw)
+        low = raw.lower()
+        if "sort 36" in low or "library index" in low:
+            msg = "设备原有曲库排序索引结构异常，已中止写入以保护原有数据。"
+        elif "references the deleted playlist" in low:
+            msg = "设备上有智能播放列表引用了这个歌单，请先在 iTunes 中解除引用后再删除。"
+        elif "not understood" in low or "unsupported" in low:
+            msg = "设备曲库包含暂不支持改写的扩展索引，已中止写入以保护原有数据。"
+        elif "conflicting source identities" in low:
+            msg = "播客节目与同作者的音乐专辑名称冲突，请区分名称后再试。"
+        else:
+            msg = raw
+        if msg not in lines:
+            lines.append(msg)
+        if len(lines) >= 4:
+            break
+    return "曲库未通过写入检查。\n" + ("\n".join(lines) if lines else "请点右下角「反馈」查看详细日志。")
+
+
 def prepared_database(device, additions, desired=None, *, removed=frozenset(), delete_playlist_id=None,
                       target=None, resources=None):
     before = device.library.snapshot
@@ -1030,7 +1057,8 @@ def prepared_database(device, additions, desired=None, *, removed=frozenset(), d
     # Appending preserves positional sidecars. Deletion remaps them in the transaction.
     result = device.library.prepare(plan, replace(resources or WriteResources(), **res_updates))
     if result.prepared is None:
-        raise ValueError("曲库未通过写入检查。\n" + "\n".join(i.message for i in result.issues[:4]))
+        diagnostics.log.warning("iPodDB 写入检查未通过：%s", "; ".join(i.message for i in result.issues))
+        raise ValueError(_friendly_write_issues(result.issues))
     prepared = result.prepared
     after = prepared.snapshot
     retained = [t for t in before.tracks if t.track_id not in removed]

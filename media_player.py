@@ -626,6 +626,7 @@ class VideoPreviewDialog(tk.Toplevel):
             self.timer = None
         self._stop_stream()
         self.audio.stop()
+        theme.release_tk_vars(self)
         if self.winfo_exists():
             self.destroy()
         if self.previous_grab and self.previous_grab.winfo_exists():

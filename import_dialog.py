@@ -146,8 +146,10 @@ class ImportDialog(tk.Toplevel):
         self._target_width = min(self.px(980), self.winfo_screenwidth() - self.px(24))
         self._target_height = min(self.px(764), self.winfo_screenheight() - self.px(68))
         self._layout(target, new_playlist)
-        for key, value in self.values.items():
-            value.trace_add("write", lambda *_, field=key: self.change_text(field))
+        self._value_traces = [
+            (value, value.trace_add("write", lambda *_, field=key: self.change_text(field)))
+            for key, value in self.values.items()
+        ]
         for song in self.rows.values():
             self._row(song)
         self._first()
@@ -1379,6 +1381,12 @@ class ImportDialog(tk.Toplevel):
     def cancel(self):
         self.cancelled.set()
         self._stop_playback()
+        for value, trace_id in getattr(self, "_value_traces", ()):
+            try:
+                value.trace_remove("write", trace_id)
+            except tk.TclError:
+                pass
+        self._value_traces = []
         if self._play_timer is not None:
             try:
                 self.after_cancel(self._play_timer)
@@ -1387,5 +1395,6 @@ class ImportDialog(tk.Toplevel):
             self._play_timer = None
         if self.timer is not None:
             self.after_cancel(self.timer)
+        theme.release_tk_vars(self)
         self.destroy()
         self.on_close(self.result)

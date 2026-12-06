@@ -1,3 +1,4 @@
+import gc
 import json
 import subprocess
 import sys
@@ -134,6 +135,7 @@ class PlaybackAndSubtitlePreviewUITests(unittest.TestCase):
                 pass
             if window.winfo_exists():
                 window.destroy()
+            gc.collect()
         self.addCleanup(cleanup)
         return window
 
@@ -283,7 +285,9 @@ class PlaybackAndSubtitlePreviewUITests(unittest.TestCase):
             window.update()
 
             seen_status = []
-            ui.status.trace_add("write", lambda *_: seen_status.append(ui.status.get()))
+            status_var = ui.status
+            status_trace = status_var.trace_add("write", lambda *_: seen_status.append(status_var.get()))
+            self.addCleanup(lambda: status_var.trace_remove("write", status_trace))
 
             dlg = None
             try:

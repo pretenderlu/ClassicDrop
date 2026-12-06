@@ -278,6 +278,101 @@ class TransferTests(unittest.TestCase):
         self.assertTrue(verify_hash58(final, GUID))
         self.assertEqual(len(IPodLibrary(final).snapshot.tracks), 1)
 
+    def test_repairs_corrupt_legacy_sort36_album_index_and_formats_write_issues(self):
+        """Legacy iTunesDB files with stale/truncated/noncontiguous Sort 36 (from 3rd-party tools) self-heal on write."""
+        from iPodDB.iTunesDB.builder.build_iTunesDB import new_itunes_chunk
+        from iPodDB.iTunesDB.parser.parse_iTunesDB import parse_iTunesDB
+        from iPodDB.iTunesDB.writer.write_iTunesDB import write_iTunesDB
+        from iPodDB.iTunesDB.shared.chunk_defs.mhip import MhipHeader
+        from iPodDB.iTunesDB.shared.chunk_defs.mhod import DEFINITION as MHOD, MhodHeader
+        from iPodDB.iTunesDB.shared.chunk_defs.mhod_payloads.library_index_mhod import (
+            MhodLibraryIndexPayload, MhodLibraryIndexPrefix,
+        )
+        from iPodDB.library._album_index import is_album_index
+        from iPodDB.library._playlist_datasets import is_master, playlist_rows
+        from iPodDB.library.writing import WriteIssue
+
+        # 1. Seed 3 tracks across 2 albums + a user playlist.
+        t1, t2, t3 = self.audio, FIXTURES / "aac.m4a", FIXTURES / "lossless.m4a"
+        self.send([t1, t2, t3], new_playlist_name="TOEFL2")
+        snap = self.refresh()
+        self.assertEqual(len(snap.tracks), 3)
+        # Put track 0 and track 2 into the same album "Album A" and track 1 into "Album B".
+        edited = (
+            replace(snap.tracks[0], title="01 第一天", artist="老师", album="Album A"),
+            replace(snap.tracks[1], title="02 第二天", artist="老师", album="Album B"),
+            replace(snap.tracks[2], title="03 第三天", artist="老师", album="Album A"),
+        )
+        transfer(self.device, [], self.backups, desired=replace(snap, tracks=edited))
+        self.refresh()
+
+        def inject_sort36(indices):
+            doc = parse_iTunesDB((self.root / DB).read_bytes())
+            for kind, sel in playlist_rows(doc):
+                master = sel.chunk
+                if not is_master(kind, master.header):
+                    continue
+                children = [c for c in master.children if not is_album_index(c)]
+                chunk = new_itunes_chunk(
+                    MHOD, MhodHeader(mhod_type=52),
+                    prefix=MhodLibraryIndexPrefix(sort_type=36),
+                    payload=MhodLibraryIndexPayload(tuple(indices), b""),
+                )
+                pos = next((i for i, c in enumerate(children) if isinstance(c.header, MhipHeader)), len(children))
+                children.insert(pos, chunk)
+                doc = doc.replace_chunk(sel, replace(master, children=tuple(children)))
+            (self.root / DB).write_bytes(sign_hash58(write_iTunesDB(doc), GUID))
+            return self.refresh()
+
+        def read_sort36_payloads():
+            doc = parse_iTunesDB((self.root / DB).read_bytes())
+            out = []
+            for kind, sel in playlist_rows(doc):
+                if is_master(kind, sel.chunk.header):
+                    out.extend(c.payload.indices for c in sel.chunk.children if is_album_index(c))
+            return out
+
+        # Case A: Truncated Sort 36 (2 entries for 3 tracks -> previously raised
+        # "Sort 36 must cover each Master Playlist position exactly once." twice).
+        snap = inject_sort36((0, 1))
+        transfer(self.device, [], self.backups, desired=replace(
+            snap, tracks=(replace(snap.tracks[0], title="01 第一天（已改）"), *snap.tracks[1:])
+        ))
+        self.refresh()
+        repaired = read_sort36_payloads()
+        self.assertTrue(repaired)
+        for idxs in repaired:
+            self.assertEqual(sorted(idxs), [0, 1, 2])
+            self.assertEqual(idxs, (0, 2, 1))  # Album A (0, 2) contiguous before Album B (1)
+
+        # Case B: Duplicate / out-of-range Sort 36 + non-contiguous albums, then delete one track.
+        snap = inject_sort36((0, 0, 99))
+        transfer(self.device, [], self.backups, remove_ids=[snap.tracks[1].track_id])
+        after_del = self.refresh()
+        self.assertEqual(len(after_del.tracks), 2)
+        for idxs in read_sort36_payloads():
+            self.assertEqual(sorted(idxs), [0, 1])
+
+        # Case C: Non-contiguous album order in Sort 36, then edit tags.
+        self.send([t2])
+        snap = self.refresh()
+        snap = inject_sort36((0, 2, 1))  # splits Album A (0, 1) around track 2
+        transfer(self.device, [], self.backups, desired=replace(
+            snap, tracks=(*snap.tracks[:-1], replace(snap.tracks[-1], title="新曲目"))
+        ))
+        self.refresh()
+        for idxs in read_sort36_payloads():
+            self.assertEqual(sorted(idxs), [0, 1, 2])
+
+        # Friendly Chinese formatting deduplicates repeated messages and translates Sort 36 errors.
+        import library
+        formatted = library._friendly_write_issues([
+            WriteIssue("library.album_index", "Sort 36 must cover each Master Playlist position exactly once."),
+            WriteIssue("library.album_index", "Sort 36 must cover each Master Playlist position exactly once."),
+        ])
+        self.assertIn("设备原有曲库排序索引结构异常", formatted)
+        self.assertEqual(formatted.count("设备原有曲库排序索引结构异常"), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

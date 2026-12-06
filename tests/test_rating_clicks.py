@@ -1,3 +1,4 @@
+import gc
 from pathlib import Path
 import sys
 import time
@@ -30,10 +31,17 @@ class RatingClickTests(unittest.TestCase):
         self.site = Path(temp.name).resolve()
         window = self.window = app.TkinterDnD.Tk()
         def cleanup():
-            for timer in window.tk.call("after", "info"):
-                window.after_cancel(timer)
+            try:
+                for timer in window.tk.call("after", "info"):
+                    try:
+                        window.after_cancel(timer)
+                    except (TypeError, app.tk.TclError):
+                        window.tk.call("after", "cancel", timer)
+            except Exception:
+                pass
             if window.winfo_exists():
                 window.destroy()
+            gc.collect()
         self.addCleanup(cleanup)
         window.geometry("1100x700+28000+28000")
         self.ui = app.App(window)

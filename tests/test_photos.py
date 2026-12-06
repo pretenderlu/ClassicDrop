@@ -1,3 +1,4 @@
+import gc
 import sys
 import time
 from pathlib import Path
@@ -100,7 +101,9 @@ class PhotoUITests(unittest.TestCase):
                     window.after_cancel(timer)
                 except (TypeError, app.tk.TclError):
                     window.tk.call("after", "cancel", timer)
-            window.destroy()
+            if window.winfo_exists():
+                window.destroy()
+            gc.collect()
         self.addCleanup(cleanup)
         return window
 

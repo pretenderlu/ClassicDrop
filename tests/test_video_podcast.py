@@ -1,3 +1,4 @@
+import gc
 import io
 import json
 import subprocess
@@ -236,9 +237,17 @@ class VideoPodcastUITests(unittest.TestCase):
     def make_window(self):
         window = app.TkinterDnD.Tk()
         def cleanup():
-            for timer in window.tk.call("after", "info"):
-                window.after_cancel(timer)
-            window.destroy()
+            try:
+                for timer in window.tk.call("after", "info"):
+                    try:
+                        window.after_cancel(timer)
+                    except (TypeError, app.tk.TclError):
+                        window.tk.call("after", "cancel", timer)
+            except Exception:
+                pass
+            if window.winfo_exists():
+                window.destroy()
+            gc.collect()
         self.addCleanup(cleanup)
         return window
 

@@ -691,6 +691,7 @@ class PodcastFeedDialog(tk.Toplevel):
             self.sub_canvas.unbind_all("<MouseWheel>")
         except tk.TclError:
             pass
+        theme.release_tk_vars(self)
         if self.winfo_exists():
             self.destroy()
         if self.previous_grab and self.previous_grab.winfo_exists():

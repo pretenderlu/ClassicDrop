@@ -408,6 +408,7 @@ class CoverSearchDialog(tk.Toplevel):
             self.list_canvas.unbind_all("<MouseWheel>")
         except tk.TclError:
             pass
+        theme.release_tk_vars(self)
         if self.winfo_exists():
             self.destroy()
         if self.previous_grab and self.previous_grab.winfo_exists():
@@ -773,6 +774,7 @@ class BatchCoverDialog(tk.Toplevel):
             self.list_canvas.unbind_all("<MouseWheel>")
         except tk.TclError:
             pass
+        theme.release_tk_vars(self)
         if self.winfo_exists():
             self.destroy()
         if self.previous_grab and self.previous_grab.winfo_exists():

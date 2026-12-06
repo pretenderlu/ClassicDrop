@@ -1,6 +1,7 @@
 import struct
 import time
 import unittest
+import gc
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -67,9 +68,17 @@ class ListeningTests(unittest.TestCase):
         write_play_counts(self.root, [(3, 100), (0, None), (12, 50)])
         window = app.TkinterDnD.Tk()
         def cleanup():
-            for timer in window.tk.call("after", "info"):
-                window.after_cancel(timer)
-            window.destroy()
+            try:
+                for timer in window.tk.call("after", "info"):
+                    try:
+                        window.after_cancel(timer)
+                    except (TypeError, app.tk.TclError):
+                        window.tk.call("after", "cancel", timer)
+            except Exception:
+                pass
+            if window.winfo_exists():
+                window.destroy()
+            gc.collect()
         self.addCleanup(cleanup)
         window.geometry("1100x700+28000+28000")
         ui = app.App(window)

@@ -305,3 +305,38 @@ class Placeholder:
             self.label.place_forget()
         else:
             self.label.place(x=self.inset, rely=0.5, anchor="w")
+
+
+def release_tk_vars(owner):
+    """Unset Tk Variables synchronously on the UI thread so background-thread GC never hits _tkinter stalls."""
+    seen = set()
+
+    def _walk(obj):
+        oid = id(obj)
+        if oid in seen:
+            return
+        seen.add(oid)
+        if isinstance(obj, tk.Variable):
+            tk_app = getattr(obj, "_tk", None)
+            if tk_app is not None:
+                try:
+                    if tk_app.getboolean(tk_app.call("info", "exists", obj._name)):
+                        tk_app.globalunsetvar(obj._name)
+                    if obj._tclCommands is not None:
+                        for name in obj._tclCommands:
+                            tk_app.deletecommand(name)
+                        obj._tclCommands = None
+                except tk.TclError:
+                    pass
+                obj._tk = None
+        elif isinstance(obj, dict):
+            for v in list(obj.values()):
+                if isinstance(v, (tk.Variable, dict, list, tuple)):
+                    _walk(v)
+        elif isinstance(obj, (list, tuple)):
+            for v in obj:
+                if isinstance(v, (tk.Variable, dict, list, tuple)):
+                    _walk(v)
+
+    for v in list(getattr(owner, "__dict__", {}).values()):
+        _walk(v)

@@ -116,6 +116,9 @@ class PhotoPanel(tk.Frame):
                 except tk.TclError:
                     pass
                 self.poll_timer = None
+            self.on_add_files = self.on_add_folder = self.on_drop_paths = None
+            self.on_new_album = self.on_rename_album = self.on_delete_album = None
+            self.on_export = self.on_delete = None
 
     def _layout(self):
         px = self.px
