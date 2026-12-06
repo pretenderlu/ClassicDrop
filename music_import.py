@@ -339,9 +339,14 @@ def _song_choices(path, audio, *, for_cue=False):
     return ("aac",)
 
 
+DRM_AUDIO_MESSAGE = "不支持受 Apple DRM 保护的 .m4p 文件，请使用无 DRM 的音频文件"
+
+
 def _read_song(path, folder_covers, *, default_kind="music"):
     stamp = _stamp(path)
     audio = source_audio(path)
+    if (getattr(audio.info, "codec", "") or "").lower().startswith("drm"):
+        raise ValueError(DRM_AUDIO_MESSAGE)
     tags = source_tags(audio)
     original = tuple(tag_text(tags, k) for k in FIELDS)
     folder, artist, album = _folder_tags(path)
@@ -500,10 +505,14 @@ def scan_inputs(inputs, known, report, cancelled, *, default_kind="music", video
                     file = directory / name
                     if (file.suffix.lower() in READERS or file.suffix.lower() in VIDEO_EXTENSIONS) and file.is_file():
                         read(file)
+                    elif file.suffix.lower() == ".m4p" and file.is_file():
+                        errors.append(f"{file}　{DRM_AUDIO_MESSAGE}")
         elif path.suffix.lower() == ".cue":
             continue
         elif path.suffix.lower() in READERS or path.suffix.lower() in VIDEO_EXTENSIONS:
             read(path)
+        elif path.suffix.lower() == ".m4p":
+            errors.append(f"{path}　{DRM_AUDIO_MESSAGE}")
         else:
             errors.append(f"{path}　不支持的文件格式")
     return songs, errors

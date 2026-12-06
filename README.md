@@ -1,10 +1,10 @@
-# ClassicDrop 1.9.3
+# ClassicDrop 1.9.4
 
 Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classic（已在 2009 年末 160 GB 薄款上真机验证）、iPod video（5/5.5 代）、iPod 1–4 代、iPod mini（1/2 代）、iPod nano（1–7 代）与 iPod shuffle（1–4 代），所有日常操作都在本地完成，见「支持的机型」。支持 Windows 10/11 x64 与 macOS 12+（Apple 芯片和 Intel）；在 Windows 11 ARM64 电脑上以模拟方式运行 x64 版（Windows 10 ARM64 不能运行 x64 程序，不支持）。
 
 ## 安装与更新
 
-从 [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) 或中国大陆镜像 [CNB 发行版](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)（免登录直下）下载 `ClassicDropSetup-v1.9.3.exe` 并运行。程序装在 `%LOCALAPPDATA%\Programs\ClassicDrop`，安装和卸载都不需要管理员权限。同一页面的 `ClassicDrop-Windows-x64.zip` 是免安装版，解压后运行其中的 ClassicDrop.exe。
+从 [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) 或中国大陆镜像 [CNB 发行版](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)（免登录直下）下载 `ClassicDropSetup-v1.9.4.exe` 并运行。程序装在 `%LOCALAPPDATA%\Programs\ClassicDrop`，安装和卸载都不需要管理员权限。同一页面的 `ClassicDrop-Windows-x64.zip` 是免安装版，解压后运行其中的 ClassicDrop.exe。
 
 启动后程序会查询最新的正式版本（优先 GitHub，无法访问时自动切换至 CNB 国内镜像）。窗口右下角有 GitHub 链接、「反馈」和当前版本号。点「反馈」会打开一个小窗口，列出诊断信息（软件版本、Windows 版本、iPod 机型、最近一次报错和最近的运行日志）供先过目，再复制到剪贴板并打开 GitHub 的新建 Issue 页面。运行日志存在 `%LOCALAPPDATA%\ClassicDrop\Logs`，最多 3 个文件、每个 1 MB，会自动轮替。日志里会记录歌曲文件名；设备序列号、FireWire GUID 和设备名称一律不写入，写日志和诊断信息前会被替换成「[已隐藏]」，你的用户文件夹显示为 `~`。点版本号可以查看各个版本的更新记录。有新版本时，版本号旁边会出现一个红点，更新记录里会多出「下载并安装」按钮。点它之后程序下载安装包（GitHub 连接失败或中断时会自动切换至 CNB 镜像下载），核对 SHA-256 校验值，再自动安装并重新打开。正在传歌，或待传列表里还有歌曲时，需要先处理完再更新。也可以随时点「工具与备份 → 检查更新」。下载失败时可以重试，或打开发布页手动下载。查询只访问发布接口，不上传任何曲库或设备信息。
 
@@ -30,7 +30,7 @@ Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classi
 
 程序会按机型写入各自的封面缩略图（黑白屏与 shuffle 自动跳过封面）、按硬件规格决定是否支持 ALAC（不支持 ALAC 的 iPod 1–3 代、mini 第 1 代与 shuffle 第 1–2 代会自动切换为 AAC-LC）。除 iPod classic 外，其余机型依据 iOpenPod 目录与开源协议规范实现，开发时没有真机；连接后，设备卡片会标出「尚未真机验证」。
 
-使用尚未真机验证的机型时，第一次请先传几首歌，弹出后在 iPod 上确认歌曲能看到、能播放、封面（如有）正常，再大量传入。每次改动前的曲库索引（含 SQLite 与 `iTunesSD`）都会自动备份在电脑上，退回方法见「工具与备份」。最坏的情况下需要用 iTunes 恢复 iPod，这会清空机内的音乐。
+使用尚未真机验证的机型时，首次执行写入操作前会弹出一次风险确认提示（记住后同一代机型不再重复打扰），建议先传 1～2 首测试歌曲，弹出后在 iPod 上确认歌曲能看到、能播放、封面（如有）正常，再大量传入。每次改动前的曲库索引（含 SQLite 与 `iTunesSD`）都会自动备份在电脑上，退回方法见「工具与备份」。最坏的情况下需要用 iTunes 恢复 iPod，这会清空机内的音乐。
 
 测试结果欢迎到 [Issues](https://github.com/pretenderlu/ClassicDrop/issues) 反馈。请写明机型和颜色、容量、固件版本，以及歌曲、歌单和封面在 iPod 上是否正常。
 
@@ -106,9 +106,9 @@ Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classi
 
 ## 工具与备份
 
-「打开电脑上的曲库索引备份」会打开每次改动前保存的 `iTunesDB`。备份位于 `%LOCALAPPDATA%\ClassicDrop\Backups\设备GUID\旧库摘要\iTunesDB`。它可用于找回曲目记录、歌单或旧设备名称。已经删除的音频需要另存的音频副本才能还原。需要手动退回索引时，先退出软件并另存设备当前的索引，再把匹配此设备的备份复制回 `iPod_Control\iTunes\iTunesDB`。回到旧索引后，此后传入的文件仍在磁盘上，但会从旧索引中消失。
+「打开电脑上的曲库索引备份」会打开每次改动前保存的 `iTunesDB`。备份位于 `%LOCALAPPDATA%\ClassicDrop\Backups\设备GUID\旧库摘要\iTunesDB`（每台设备自动保留最近 30 份，避免长期写入占用过多磁盘空间；也可以点「工具与备份 → 清理旧曲库备份…」查看占用并手动瘦身至每台设备最近 5 份，存在未完成中断记录的设备会自动跳过保护）。它可用于找回曲目记录、歌单或旧设备名称。已经删除的音频需要另存的音频副本才能还原。需要手动退回索引时，先退出软件并另存设备当前的索引，再把匹配此设备的备份复制回 `iPod_Control\iTunes\iTunesDB`。回到旧索引后，此后传入的文件仍在磁盘上，但会从旧索引中消失。
 
-「恢复中断操作」用于写入过程中掉线或断电。把 iPod 重新接回操作时的电脑，点此项。传歌时会先写入并校验音频和本批封面，再提交曲库。更新封面前，程序会把已有的 `ArtworkDB` 备份到电脑上的同一目录。意外中断时，会按设备实际使用的曲库恢复本批封面。删除时会临时移走待删音频，保留其余歌曲的顺序，并更新播放次数和 On-The-Go 歌单的曲目位置。中断时，若旧索引仍在，恢复会把暂存音频放回原位。若新索引已经提交，恢复会继续完成本批清理。此项用于处理尚未结束的批次。
+「恢复中断操作」用于传歌、替换原曲、删除或照片写入过程中掉线或断电。把 iPod 重新接回操作时的电脑，点此项。传歌时会先写入并校验音频和本批封面，再提交曲库；照片写入使用独立的 `Photos/ClassicDrop.photo-stage` 暂存与版本化日志，不会干扰音乐恢复；替换原曲会写入分阶段续作日志，中断后可自动继续完成歌单迁移与旧曲清理。更新封面前，程序会把已有的 `ArtworkDB` 备份到电脑上的同一目录。意外中断时，会按设备实际使用的曲库恢复本批封面。删除时会临时移走待删音频，保留其余歌曲的顺序，并更新播放次数和 On-The-Go 歌单的曲目位置。中断时，若旧索引仍在，恢复会把暂存音频放回原位。若新索引已经提交，恢复会继续完成本批清理。此项用于处理尚未结束的批次。
 
 连接时，程序先读取设备上的 SysInfo。若未找到匹配的 GUID，会从当前盘符定位到物理磁盘，并沿 Windows 设备树读取 Apple USB 父设备的标识。只有通过这台 iPod 现有曲库的 Hash58 校验，界面才会显示「可写入」。仍显示只读时，可以在「填写设备 GUID」手动输入已知的 16 位十六进制 FireWire GUID。
 

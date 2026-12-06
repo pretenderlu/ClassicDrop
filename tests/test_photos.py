@@ -91,6 +91,87 @@ class PhotoLibraryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "不支持照片"):
                 np.add_photos(shuf, [p1], site / "bak_s")
 
+    def test_photo_stage_isolation_crash_rollback_post_commit_and_unknown_file(self):
+        """F-01: Photo writes use isolated Photos/ClassicDrop.photo-stage with versioned journal recovery."""
+        from transfer import recover_interrupted, transfer
+        from test_classicdrop import FIXTURES
+
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "classic"
+            backups = site / "backups"
+            dev = mock_device(root, model="MC293")
+
+            p1 = site / "p1.jpg"
+            p2 = site / "p2.jpg"
+            Image.new("RGB", (600, 400), (200, 60, 50)).save(p1, format="JPEG")
+            Image.new("RGB", (500, 500), (40, 180, 120)).save(p2, format="JPEG")
+
+            # 1. Seed 1 photo cleanly; record initial shard sizes & Photo Database bytes.
+            np.add_photos(dev, [p1], backups)
+            db_before = (root / np.PHOTO_DB).read_bytes()
+            shards_before = {p.name: p.read_bytes() for p in (root / np.PHOTO_THUMBS).glob("*.ithmb")}
+            origs_before = set((root / np.PHOTO_ORIGINALS).glob("*.jpg"))
+            self.assertFalse((root / np.PHOTO_STAGE).exists())
+
+            # 2. Simulate crash right BEFORE replacing Photo Database (after writing new original & appending shards!).
+            real_replace = np.os.replace
+            def crash_before_db(src, dst):
+                if Path(dst).resolve() == (root / np.PHOTO_DB).resolve():
+                    raise SystemExit("simulated power loss before Photo Database commit")
+                return real_replace(src, dst)
+
+            with patch.object(np.os, "replace", side_effect=crash_before_db):
+                with self.assertRaises(SystemExit):
+                    np.add_photos(dev, [p2], backups)
+
+            # Photo stage exists (NOT music STAGE!), shards grew, new original exists, DB untouched.
+            self.assertTrue((root / np.PHOTO_STAGE).is_dir())
+            self.assertFalse((root / "iPod_Control/iTunes/ClassicDrop.transfer").exists())
+            self.assertEqual((root / np.PHOTO_DB).read_bytes(), db_before)
+            self.assertGreater(len(set((root / np.PHOTO_ORIGINALS).glob("*.jpg"))), len(origs_before))
+
+            # Music transfer is NOT blocked by interrupted photo stage!
+            added, skipped, _ = transfer(dev, [FIXTURES / "tone.mp3"], backups)
+            self.assertEqual((added, skipped), (1, 0))
+            dev = app.Device.open(root)
+
+            # Universal recover_interrupted() cleanly rolls back new original + truncates appended shards!
+            recover_interrupted(dev, backups)
+            self.assertFalse((root / np.PHOTO_STAGE).exists())
+            self.assertEqual(set((root / np.PHOTO_ORIGINALS).glob("*.jpg")), origs_before)
+            for name, old_bytes in shards_before.items():
+                self.assertEqual((root / np.PHOTO_THUMBS / name).read_bytes(), old_bytes)
+            # Idempotent repeated recovery succeeds cleanly.
+            recover_interrupted(dev, backups)
+
+            # Subsequent photo add works cleanly after recovery!
+            np.add_photos(dev, [p2], backups)
+            _, lib_after = np.load_photo_library(dev)
+            self.assertEqual(len(lib_after.photos), 2)
+
+            # 3. Simulate crash right AFTER replacing Photo Database during delete (orphan original still on disk).
+            victim = lib_after.photos[1]
+            victim_rel = next(r.relative_path for r in victim.representations
+                              if r.relative_path.startswith("Photos/Full Resolution/"))
+            with patch.object(np, "recover_photos", side_effect=[None, SystemExit("crash after DB commit")]):
+                with self.assertRaises(SystemExit):
+                    np.delete_photos(dev, [victim.photo_id], backups)
+            self.assertTrue((root / np.PHOTO_STAGE).is_dir())
+            self.assertTrue((root / victim_rel).is_file())
+            recover_interrupted(dev, backups)
+            self.assertFalse((root / np.PHOTO_STAGE).exists())
+            self.assertFalse((root / victim_rel).exists())
+
+            # 4. Unknown foreign file in photo stage is refused safely without deleting it.
+            stage = root / np.PHOTO_STAGE
+            stage.mkdir(parents=True)
+            stray = stage / "mystery.bin"
+            stray.write_bytes(b"keep")
+            with self.assertRaisesRegex(ValueError, "无法识别"):
+                recover_interrupted(dev, backups)
+            self.assertTrue(stray.is_file())
+
 
 class PhotoUITests(unittest.TestCase):
     def make_window(self):

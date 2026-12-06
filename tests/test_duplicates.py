@@ -160,6 +160,119 @@ class DuplicateDetectionAndTransferTests(unittest.TestCase):
             # keep_both resulted in 2 distinct "曲目A" tracks.
             self.assertEqual(sum(1 for t in after.tracks if t.title == "曲目A"), 2)
 
+    def test_replace_preserves_duplicate_playlist_occurrences_and_resumes_interrupted_phases(self):
+        """F-02 & F-03: Replace preserves [A, old, B, old] -> [A, new, B, new] and resumes across all 3 phase boundaries."""
+        from library import playlist_entries
+        import transfer as tf
+
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "ipod"
+            backups = site / "backups"
+            dev = mock_device(root, model="MC293")
+
+            fa = site / "a.m4a"
+            fold = site / "old.mp3"
+            fb = site / "b.m4a"
+            shutil.copyfile(FIXTURES / "aac.m4a", fa)
+            shutil.copyfile(FIXTURES / "tone.mp3", fold)
+            shutil.copyfile(FIXTURES / "lossless.m4a", fb)
+            transfer(dev, [fa, fold, fb], backups, new_playlist_name="重复序")
+            dev = Device.open(root)
+            snap = dev.library.snapshot
+            ta, told, tb = snap.tracks
+            # Build legal playlist [A, old, B, old] where old appears TWICE!
+            pl0 = snap.playlists[0]
+            dup_pl = replace(pl0, entries=playlist_entries((ta.track_id, told.track_id, tb.track_id, told.track_id)))
+            desired = replace(snap, tracks=(
+                replace(ta, title="甲", artist="歌手A", album="专A"),
+                replace(told, title="重播曲", artist="周杰伦", album="叶惠美", rating=80, play_count=12),
+                replace(tb, title="乙", artist="歌手B", album="专B"),
+            ), playlists=(dup_pl,))
+            transfer(dev, [], backups, desired=desired)
+            dev = Device.open(root)
+            self.assertEqual(dev.library.snapshot.playlists[0].track_ids,
+                             (ta.track_id, told.track_id, tb.track_id, told.track_id))
+
+            # F-02: Replace "重播曲" while ALSO targeting playlist "重复序" -> must yield [A, new, B, new]!
+            fnew = site / "new_alac.wav"
+            write_wave(fnew)
+            songs, errs = scan_inputs([fnew], {}, lambda _: None, lambda: False)
+            self.assertEqual(errs, [])
+            snew = replace(songs[0], title="重播曲", artist="周杰伦", album="叶惠美", mode="alac")
+            reviewed = {snew.key: snew}
+            matches = dup.find_duplicates(dev, reviewed)
+            self.assertEqual(len(matches), 1)
+            transfer_with_duplicates(
+                dev, reviewed, backups,
+                decisions={snew.key: "replace"},
+                match_existing={snew.key: matches[0].existing.track_id},
+                playlist_id=pl0.playlist_id,
+            )
+            after1 = Device.open(root).library.snapshot
+            tnew = next(t for t in after1.tracks if t.title == "重播曲")
+            self.assertEqual(len(after1.tracks), 3)
+            self.assertEqual((tnew.rating, tnew.play_count), (80, 12))
+            self.assertEqual(after1.playlists[0].track_ids,
+                             (ta.track_id, tnew.track_id, tb.track_id, tnew.track_id))
+            self.assertFalse(tf.has_pending_recovery(root))
+
+            # F-03 Boundary 1: Interrupt right after Phase 1 (before Phase 2 migration runs), then recover_interrupted().
+            dev = Device.open(root)
+            fnew2 = site / "new_alac_2.wav"
+            write_wave(fnew2, channels=1)
+            songs2, _ = scan_inputs([fnew2], {}, lambda _: None, lambda: False)
+            snew2 = replace(songs2[0], title="重播曲", artist="周杰伦", album="叶惠美", mode="alac")
+            matches2 = dup.find_duplicates(dev, {snew2.key: snew2})
+            with patch.object(tf, "_settle_replace_journal", side_effect=OSError("simulated USB drop after Phase 1")):
+                with self.assertRaisesRegex(OSError, "恢复中断操作"):
+                    transfer_with_duplicates(
+                        dev, {snew2.key: snew2}, backups,
+                        decisions={snew2.key: "replace"},
+                        match_existing={snew2.key: matches2[0].existing.track_id},
+                    )
+            self.assertTrue(tf.has_pending_recovery(root))
+            self.assertEqual(len(Device.open(root).library.snapshot.tracks), 4)  # both old & new present before recovery
+            tf.recover_interrupted(Device.open(root), backups)
+            self.assertFalse(tf.has_pending_recovery(root))
+            after2 = Device.open(root).library.snapshot
+            self.assertEqual(len(after2.tracks), 3)
+            tnew2 = next(t for t in after2.tracks if t.title == "重播曲")
+            self.assertNotEqual(tnew2.track_id, tnew.track_id)
+            self.assertEqual((tnew2.rating, tnew2.play_count), (80, 12))
+            self.assertEqual(after2.playlists[0].track_ids,
+                             (ta.track_id, tnew2.track_id, tb.track_id, tnew2.track_id))
+
+            # F-03 Boundary 2: Interrupt right after Phase 2 migration (before Phase 3 deletes old track), then recover.
+            dev = Device.open(root)
+            fnew3 = site / "new_alac_3.wav"
+            write_wave(fnew3)
+            songs3, _ = scan_inputs([fnew3], {}, lambda _: None, lambda: False)
+            snew3 = replace(songs3[0], title="重播曲", artist="周杰伦", album="叶惠美", mode="alac")
+            matches3 = dup.find_duplicates(dev, {snew3.key: snew3})
+            real_transfer = tf.transfer
+            def crash_on_delete(*args, **kwargs):
+                if kwargs.get("remove_ids"):
+                    raise OSError("simulated USB drop before Phase 3 delete")
+                return real_transfer(*args, **kwargs)
+            with patch.object(tf, "transfer", side_effect=crash_on_delete):
+                with self.assertRaisesRegex(OSError, "恢复中断操作"):
+                    transfer_with_duplicates(
+                        dev, {snew3.key: snew3}, backups,
+                        decisions={snew3.key: "replace"},
+                        match_existing={snew3.key: matches3[0].existing.track_id},
+                    )
+            self.assertTrue((root / tf.REPLACE_JOURNAL).is_file())
+            self.assertTrue(json.loads((root / tf.REPLACE_JOURNAL).read_text(encoding="utf8"))["migrated"])
+            tf.recover_interrupted(Device.open(root), backups)
+            self.assertFalse(tf.has_pending_recovery(root))
+            after3 = Device.open(root).library.snapshot
+            self.assertEqual(len(after3.tracks), 3)
+            tnew3 = next(t for t in after3.tracks if t.title == "重播曲")
+            self.assertEqual((tnew3.rating, tnew3.play_count), (80, 12))
+            self.assertEqual(after3.playlists[0].track_ids,
+                             (ta.track_id, tnew3.track_id, tb.track_id, tnew3.track_id))
+
 
 class DuplicateResolutionUITests(unittest.TestCase):
     def make_window(self):

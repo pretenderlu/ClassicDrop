@@ -8,7 +8,7 @@ import shutil
 import stat
 import tempfile
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from audio_convert import prepared_files
@@ -29,6 +29,248 @@ from removal import (GENIUS, checked_receipt, genius_source, merge_receipt, quar
 
 NEW_FILE = re.compile(r"iPod_Control/Music/F\d{2}/CD[0-9A-F]{12}\.(?:mp3|m4a|wav|m4v)", re.I)
 ALLOWED_EXTRAS = {SD, *(f"{SQLITE_DIR}/{name}" for name in SQLITE_NAMES)}
+REPLACE_JOURNAL = "iPod_Control/iTunes/ClassicDrop.replace.json"
+DEFAULT_BACKUP_KEEP = 30
+MANUAL_BACKUP_KEEP = 5
+
+
+@dataclass(frozen=True)
+class BackupSummary:
+    total_bytes: int
+    total_snapshots: int
+    removable_snapshots: int
+    removable_bytes: int
+    skipped_pending_device: bool = False
+
+
+def format_bytes(size):
+    """Human-readable byte size for backup summaries and cleanup prompts."""
+    if not size or size <= 0:
+        return "0 KB"
+    if size < 1024 * 1024:
+        return f"{max(1, round(size / 1024))} KB"
+    if size < 1024 ** 3:
+        return f"{size / (1024 * 1024):.1f} MB"
+    return f"{size / (1024 ** 3):.2f} GB"
+
+
+def _path_bytes(path):
+    """Sum regular file sizes beneath path without following symlinks."""
+    if path.is_symlink():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    if path.is_dir():
+        for dirpath, _, filenames in os.walk(path, followlinks=False):
+            base = Path(dirpath)
+            for name in filenames:
+                fp = base / name
+                try:
+                    if not fp.is_symlink():
+                        total += fp.stat().st_size
+                except OSError:
+                    pass
+    return total
+
+
+def _snapshot_mtime(path):
+    """Recency timestamp of a backup directory or photo backup file."""
+    try:
+        latest = path.stat().st_mtime
+    except OSError:
+        return 0.0
+    if path.is_dir() and not path.is_symlink():
+        try:
+            for child in path.iterdir():
+                if not child.is_symlink():
+                    try:
+                        latest = max(latest, child.stat().st_mtime)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return latest
+
+
+def _device_pending_refs(device):
+    """Return (has_pending, music_backup_keys, photo_backup_shas) for an active device."""
+    if device is None:
+        return False, frozenset(), frozenset()
+    root = Path(device.root)
+    pending = has_pending_recovery(root)
+    music_keys = set()
+    photo_shas = set()
+    stage_plan = root / STAGE / "plan.json"
+    if stage_plan.is_file():
+        try:
+            data = json.loads(stage_plan.read_text(encoding="utf8"))
+            before = data.get("before")
+            if isinstance(before, str) and before:
+                music_keys.add(before[:20])
+        except (OSError, ValueError):
+            pass
+    from native_photos import PHOTO_STAGE
+    photo_plan = root / PHOTO_STAGE / "plan.json"
+    if photo_plan.is_file():
+        try:
+            data = json.loads(photo_plan.read_text(encoding="utf8"))
+            before = data.get("before")
+            if isinstance(before, str) and before:
+                photo_shas.add(before)
+        except (OSError, ValueError):
+            pass
+    return pending, frozenset(music_keys), frozenset(photo_shas)
+
+
+def _plan_device_prune(dev_dir, keep, *, protected_keys=frozenset(), protected_photo_shas=frozenset()):
+    """Inspect one device's backup directory and return (total_bytes, total_snaps, rem_dirs, rem_photos)."""
+    music_dirs = []
+    photo_files = []
+    try:
+        for entry in dev_dir.iterdir():
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                if entry.name == "Photos":
+                    try:
+                        for p in entry.iterdir():
+                            if not p.is_symlink() and p.is_file() and p.name.startswith("Photo Database-"):
+                                photo_files.append(p)
+                    except OSError:
+                        pass
+                else:
+                    music_dirs.append(entry)
+    except OSError:
+        return 0, 0, [], []
+
+    music_dirs.sort(key=lambda p: (_snapshot_mtime(p), p.name), reverse=True)
+    photo_files.sort(key=lambda p: (_snapshot_mtime(p), p.name), reverse=True)
+
+    rem_dirs = [d for d in music_dirs[keep:] if d.name not in protected_keys]
+    rem_photos = [
+        p for p in photo_files[keep:]
+        if p.name[len("Photo Database-"):] not in protected_photo_shas
+    ]
+    total_snaps = len(music_dirs) + len(photo_files)
+    total_bytes = _path_bytes(dev_dir)
+    return total_bytes, total_snaps, rem_dirs, rem_photos
+
+
+def _backup_device_dirs(backups_root, *, device=None, all_devices=False):
+    root = Path(backups_root)
+    if not root.is_dir() or root.is_symlink():
+        return []
+    if all_devices:
+        try:
+            return sorted(p for p in root.iterdir() if p.is_dir() and not p.is_symlink())
+        except OSError:
+            return []
+    if device is not None:
+        target = root / device.backup_key
+        if target.is_dir() and not target.is_symlink():
+            return [target]
+    return []
+
+
+def backup_summary(backups_root, *, device=None, keep=MANUAL_BACKUP_KEEP, all_devices=True):
+    """Measure backup disk usage and how many old snapshots can be safely pruned."""
+    keep = max(1, int(keep))
+    dev_dirs = _backup_device_dirs(backups_root, device=device, all_devices=all_devices)
+    pending, p_music, p_photo = _device_pending_refs(device)
+    active_key = device.backup_key if device is not None else None
+
+    total_bytes = total_snaps = rem_snaps = rem_bytes = 0
+    skipped_pending = False
+    for dev_dir in dev_dirs:
+        is_active = active_key is not None and dev_dir.name == active_key
+        d_bytes, d_snaps, rem_dirs, rem_photos = _plan_device_prune(
+            dev_dir, keep,
+            protected_keys=p_music if is_active else frozenset(),
+            protected_photo_shas=p_photo if is_active else frozenset(),
+        )
+        total_bytes += d_bytes
+        total_snaps += d_snaps
+        if is_active and pending:
+            skipped_pending = True
+            continue
+        rem_snaps += len(rem_dirs) + len(rem_photos)
+        rem_bytes += sum(_path_bytes(d) for d in rem_dirs) + sum(_path_bytes(p) for p in rem_photos)
+
+    return BackupSummary(
+        total_bytes=total_bytes,
+        total_snapshots=total_snaps,
+        removable_snapshots=rem_snaps,
+        removable_bytes=rem_bytes,
+        skipped_pending_device=skipped_pending,
+    )
+
+
+def _rmtree_backup(path):
+    def _onexc(func, target, _exc):
+        os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        func(target)
+    shutil.rmtree(path, onexc=_onexc)
+
+
+def prune_backups(backups_root, *, device=None, keep=DEFAULT_BACKUP_KEEP, all_devices=False,
+                  protected_keys=frozenset(), protected_photo_shas=frozenset()):
+    """Delete oldest backup snapshots beyond `keep` per device, returning (removed_count, freed_bytes).
+
+    Strictly refuses to prune any backup of a connected device that has pending recovery journals.
+    """
+    keep = max(1, int(keep))
+    dev_dirs = _backup_device_dirs(backups_root, device=device, all_devices=all_devices)
+    pending, p_music, p_photo = _device_pending_refs(device)
+    active_key = device.backup_key if device is not None else None
+
+    removed = 0
+    freed = 0
+    for dev_dir in dev_dirs:
+        is_active = active_key is not None and dev_dir.name == active_key
+        if is_active and pending:
+            continue
+        prot_m = (frozenset(protected_keys) | p_music) if is_active else frozenset(protected_keys)
+        prot_p = (frozenset(protected_photo_shas) | p_photo) if is_active else frozenset(protected_photo_shas)
+        _, _, rem_dirs, rem_photos = _plan_device_prune(
+            dev_dir, keep, protected_keys=prot_m, protected_photo_shas=prot_p,
+        )
+        for d in rem_dirs:
+            if d.is_symlink():
+                continue
+            size = _path_bytes(d)
+            try:
+                _rmtree_backup(d)
+                removed += 1
+                freed += size
+            except OSError as exc:
+                diagnostics.log.warning("删除旧曲库备份目录失败 %s：%s", d.name, exc)
+        for p in rem_photos:
+            if p.is_symlink():
+                continue
+            size = _path_bytes(p)
+            try:
+                p.chmod(stat.S_IWRITE | stat.S_IREAD)
+                p.unlink()
+                removed += 1
+                freed += size
+            except OSError as exc:
+                diagnostics.log.warning("删除旧照片库备份失败 %s：%s", p.name, exc)
+    return removed, freed
+
+
+def has_pending_recovery(root):
+    """Return True if the device has any unfinished music, photo, or replacement journal."""
+    from native_photos import PHOTO_STAGE
+    root = Path(root)
+    return (
+        (root / STAGE).exists()
+        or (root / PHOTO_STAGE).exists()
+        or (root / REPLACE_JOURNAL).exists()
+    )
 
 
 @contextmanager
@@ -60,6 +302,11 @@ def backup_bytes(destination, data, digest):
             temp.unlink(missing_ok=True)
     if fingerprint(destination) != digest:
         raise OSError(f"电脑上的备份文件未通过校验：{destination}")
+    try:
+        os.utime(destination, None)
+        os.utime(destination.parent, None)
+    except OSError:
+        pass
     return destination
 
 
@@ -194,9 +441,17 @@ def recover(device, backups=None):
     folder.rmdir()
 
 
-def recover_interrupted(device, backups=None):
+def recover_interrupted(device, backups=None, report=lambda _: None):
+    from native_photos import recover_photos
     with device_lock(device):
         recover(device, backups)
+        recover_photos(device, backups)
+    # Resume any interrupted multi-phase duplicate replacement batch after low-level stages are settled.
+    journal = inside(device.root, REPLACE_JOURNAL)
+    if journal.is_file():
+        guid_hex = device.guid.hex() if device.guid else None
+        fresh = Device.open(device.root, guid_hex)
+        _settle_replace_journal(fresh, backups, report)
 
 
 def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_playlist_id, playlist_id,
@@ -477,9 +732,100 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
         )
         _commit_stage(device, backups, database, new_hash, backup, plan, receipt,
                       additions, covers, extra_records, extra_bytes, release_database, removed, report)
+        try:
+            prune_backups(backups, device=device, keep=DEFAULT_BACKUP_KEEP,
+                          protected_keys=frozenset({backup.parent.name}))
+        except OSError as exc:
+            diagnostics.log.warning("自动清理旧曲库备份失败（不影响本次写入）：%s", exc)
         if repair_covers or custom_covers:
             return (covers.count if covers else 0), missing, backup
         return len(additions), skipped, backup
+
+
+def _write_replace_journal(device, payload):
+    dest = inside(device.root, REPLACE_JOURNAL)
+    tmp = inside(device.root, REPLACE_JOURNAL + ".tmp")
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf8")
+    write_file(tmp, raw)
+    os.replace(tmp, dest)
+
+
+def _apply_replace_migration(snap, old_to_new, new_to_stats, *, target_playlist_id=None):
+    """Map old_id -> new_id in-place across all editable playlists preserving duplicate occurrences and order."""
+    new_playlists = []
+    for pl in snap.playlists:
+        if editable_playlist(pl) and any(tid in old_to_new for tid in pl.track_ids):
+            entries = list(pl.entries)
+            if target_playlist_id is not None and pl.playlist_id == target_playlist_id:
+                # Phase 1 appended each new_id once to the target playlist; drop only that single trailing
+                # occurrence when its corresponding old_id already lives in this playlist so existing
+                # duplicate occurrences like [A, old, B, old] map cleanly to [A, new, B, new].
+                for old_id, new_id in old_to_new.items():
+                    if any(e.track_id == old_id for e in entries):
+                        for pos in range(len(entries) - 1, -1, -1):
+                            if entries[pos].track_id == new_id:
+                                entries.pop(pos)
+                                break
+            mapped_ids = tuple(old_to_new.get(e.track_id, e.track_id) for e in entries)
+            new_playlists.append(replace(pl, entries=playlist_entries(mapped_ids, tuple(entries))))
+        else:
+            new_playlists.append(pl)
+
+    new_tracks = tuple(
+        replace(t, rating=new_to_stats[t.track_id][0], play_count=new_to_stats[t.track_id][1])
+        if t.track_id in new_to_stats else t
+        for t in snap.tracks
+    )
+    return replace(snap, tracks=new_tracks, playlists=tuple(new_playlists))
+
+
+def _settle_replace_journal(device, backups, report=lambda _: None):
+    """Resume and finish an interrupted duplicate-replacement batch from ClassicDrop.replace.json."""
+    journal_path = inside(device.root, REPLACE_JOURNAL)
+    if not journal_path.is_file():
+        return 0
+    if journal_path.stat().st_size > 16 * 1024 * 1024:
+        raise ValueError("替换中断记录超出可读取范围。")
+    data = json.loads(journal_path.read_text(encoding="utf8"))
+    if data.get("version") != 1 or not isinstance(data.get("pairs"), list):
+        raise ValueError("替换中断记录格式无效，已保留现场。")
+    pairs = [(int(o), int(n)) for o, n in data["pairs"]]
+    stats_raw = data.get("stats") or {}
+    new_to_stats = {int(k): (int(v[0]), int(v[1])) for k, v in stats_raw.items()}
+    target_pl_id = data.get("target_playlist_id")
+    guid_hex = device.guid.hex() if device.guid else None
+
+    cur_dev = device
+    snap = cur_dev.library.snapshot
+    live_ids = {t.track_id for t in snap.tracks}
+    active_pairs = [(o, n) for o, n in pairs if n in live_ids]
+
+    if not data.get("migrated") and active_pairs:
+        report(f"正在将原曲歌单与评级迁移至新曲目（{len(active_pairs)} 项）…")
+        old_to_new = {o: n for o, n in active_pairs if o in live_ids}
+        migrated = _apply_replace_migration(
+            snap, old_to_new, new_to_stats, target_playlist_id=target_pl_id,
+        )
+        if migrated != snap:
+            transfer(cur_dev, (), backups, report, desired=migrated)
+            cur_dev = Device.open(cur_dev.root, guid_hex)
+            snap = cur_dev.library.snapshot
+            live_ids = {t.track_id for t in snap.tracks}
+        data["migrated"] = True
+        _write_replace_journal(cur_dev, data)
+
+    remaining_old = [o for o, n in pairs if o in live_ids and n in live_ids]
+    if remaining_old:
+        report(f"正在清理被替换的原曲目（{len(remaining_old)} 项）…")
+        transfer(cur_dev, (), backups, report, remove_ids=remaining_old, remove_music_only=False)
+
+    journal_path.unlink(missing_ok=True)
+    inside(cur_dev.root, REPLACE_JOURNAL + ".tmp").unlink(missing_ok=True)
+    try:
+        prune_backups(backups, device=cur_dev, keep=DEFAULT_BACKUP_KEEP)
+    except OSError as exc:
+        diagnostics.log.warning("自动清理旧曲库备份失败（不影响本次替换）：%s", exc)
+    return len(active_pairs)
 
 
 def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *,
@@ -487,9 +833,9 @@ def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *
                              cover_mode=DEFAULT_COVER_MODE):
     """Execute a reviewed import batch honoring per-item skip / replace / keep_both duplicate resolutions.
 
-    Replacing is crash-safe: the new track is verified and committed first, then playlists/ratings/play counts
-    are migrated in-place onto the new track, and only then is the replaced old track removed and freed.
-    Returns (added_new, skipped_total, replaced_count, backup).
+    Replacing writes a resumable batch journal (ClassicDrop.replace.json) after Phase 1 commits the new track,
+    so any interruption between add, playlist/rating migration, and old-track removal is cleanly resumed by
+    recover_interrupted(). Returns (added_new, skipped_total, replaced_count, backup).
     """
     decisions = decisions or {}
     match_existing = match_existing or {}
@@ -570,35 +916,21 @@ def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *
                 replace_pairs.append((old_id, new_id))
 
         if replace_pairs:
-            report(f"正在将原曲歌单与评级迁移至新曲目（{len(replace_pairs)} 项）…")
-            old_to_new = dict(replace_pairs)
-            new_to_stats = {new_id: old_stats[old_id] for old_id, new_id in replace_pairs if old_id in old_stats}
-
-            # Migrate playlists: replace old_id in-place with new_id, preserving exact playlist positions.
-            new_playlists = []
-            for pl in snap2.playlists:
-                if editable_playlist(pl) and any(tid in old_to_new for tid in pl.track_ids):
-                    mapped = [old_to_new.get(tid, tid) for tid in pl.track_ids]
-                    deduped = tuple(dict.fromkeys(mapped))
-                    new_playlists.append(replace(pl, entries=playlist_entries(deduped, pl.entries)))
-                else:
-                    new_playlists.append(pl)
-
-            # Migrate ratings and play counts onto the newly added replacement tracks.
-            new_tracks = tuple(
-                replace(t, rating=new_to_stats[t.track_id][0], play_count=new_to_stats[t.track_id][1])
-                if t.track_id in new_to_stats else t
-                for t in snap2.tracks
-            )
-            migrated = replace(snap2, tracks=new_tracks, playlists=tuple(new_playlists))
-            if migrated != snap2:
-                transfer(dev2, (), backups, report, desired=migrated)
-                dev2 = Device.open(device.root, guid_hex)
-
-            report(f"正在清理被替换的原曲目（{len(replace_pairs)} 项）…")
-            old_ids = [old_id for old_id, _ in replace_pairs]
-            transfer(dev2, (), backups, report, remove_ids=old_ids, remove_music_only=False)
-            replaced_count = len(replace_pairs)
+            journal_payload = {
+                "version": 1,
+                "pairs": [[o, n] for o, n in replace_pairs],
+                "stats": {str(n): list(old_stats[o]) for o, n in replace_pairs if o in old_stats},
+                "target_playlist_id": playlist_id,
+                "migrated": False,
+            }
+            _write_replace_journal(dev2, journal_payload)
+            try:
+                replaced_count = _settle_replace_journal(dev2, backups, report)
+            except Exception as exc:
+                raise OSError(
+                    f"新曲目已安全写入 iPod，但替换收尾（迁移歌单或清理原曲）中断。"
+                    f"重新连接后点「工具与备份 → 恢复中断操作」即可自动完成剩余替换。\n{exc}"
+                ) from exc
 
     return max(0, added - replaced_count), pre_skipped + post_skipped, replaced_count, backup
 

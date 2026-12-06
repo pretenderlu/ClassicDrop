@@ -3,6 +3,7 @@
 from dataclasses import replace
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -42,9 +43,11 @@ from transfer import backup_bytes, device_lock
 PHOTO_DB = "Photos/Photo Database"
 PHOTO_THUMBS = "Photos/Thumbs"
 PHOTO_ORIGINALS = "Photos/Full Resolution"
+PHOTO_STAGE = "Photos/ClassicDrop.photo-stage"
 PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 PHOTO_FILETYPES = [("图片文件", "*.jpg *.jpeg *.png *.webp *.bmp")]
 _OWNED_ORIGINAL = re.compile(r"Photos/Full Resolution/CD[0-9A-F]{12}\.jpg", re.I)
+_OWNED_SHARD = re.compile(r"Photos/Thumbs/F\d+_[1-9][0-9]*\.ithmb", re.I)
 _MAX_PHOTO_SHARD = 250 * 1024 * 1024
 
 
@@ -184,18 +187,131 @@ def _existing_shard(root, format_id):
     return rel, best_num, best_path.read_bytes()
 
 
-def _publish_photo_files(device, backups, old_db_bytes, new_db_bytes, file_writes, *, orphan_originals=()):
-    """Back up existing Photo Database to PC, then atomically write media/thumbs followed by Photo Database."""
+def _photo_stage_file(device, name):
+    return inside(device.root, f"{PHOTO_STAGE}/{name}")
+
+
+def _sha256_prefix(path, length):
+    digest = hashlib.sha256()
+    remaining = length
+    with path.open("rb") as stream:
+        while remaining > 0:
+            chunk = stream.read(min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            digest.update(chunk)
+            remaining -= len(chunk)
+    return digest.hexdigest() if remaining == 0 else None
+
+
+def recover_photos(device, backups=None):
+    """Under the device lock, settle an interrupted photo write against the actual Photo Database."""
+    folder = inside(device.root, PHOTO_STAGE)
+    if not folder.exists():
+        return
+    allowed = {"plan.json", "plan.tmp", "photo.part"}
+    if {p.name for p in folder.iterdir() if not system.junk_file(p.name)} - allowed:
+        raise ValueError(f"照片暂存目录内含有无法识别的文件，请检查：{folder}")
+    journal = _photo_stage_file(device, "plan.json")
+    plan = None
+    if journal.exists():
+        if journal.stat().st_size > 16 * 1024 * 1024:
+            raise ValueError("照片中断记录超出可读取范围。")
+        plan = json.loads(journal.read_text(encoding="utf8"))
+    if plan is not None:
+        if plan.get("version") != 1:
+            raise ValueError(f"无法识别的照片中断记录版本。已保留暂存文件：{folder}")
+        db_dest = inside(device.root, PHOTO_DB)
+        current = fingerprint(db_dest) if db_dest.is_file() else None
+        before = plan.get("before")
+        after = plan.get("after")
+        committed = (current == after)
+        rolled_back = (current == before)
+        if not (committed or rolled_back):
+            raise ValueError(f"照片库与中断记录不一致。已保留暂存文件：{folder}")
+        if rolled_back:
+            for rel, size, sha in plan.get("originals", ()):
+                if not _OWNED_ORIGINAL.fullmatch(rel):
+                    raise ValueError("照片中断记录中有非本次可清理的原图路径。")
+                cand = inside(device.root, rel)
+                if cand.is_file():
+                    if cand.stat().st_size != size or fingerprint(cand) != sha:
+                        raise ValueError(f"暂存的照片原图已被改动，已保留：{rel}")
+                    cand.unlink()
+            for rel, old_size, old_sha, new_size, new_sha in plan.get("shards", ()):
+                if not _OWNED_SHARD.fullmatch(rel):
+                    raise ValueError("照片中断记录中有无效缩略图分片路径。")
+                cand = inside(device.root, rel)
+                if not cand.is_file():
+                    continue
+                actual_size = cand.stat().st_size
+                if old_size == 0:
+                    if actual_size != new_size or fingerprint(cand) != new_sha:
+                        raise ValueError(f"新建的照片缩略图分片已被改动，已保留：{rel}")
+                    cand.unlink()
+                elif actual_size == old_size and fingerprint(cand) == old_sha:
+                    continue
+                elif actual_size == new_size and fingerprint(cand) == new_sha and _sha256_prefix(cand, old_size) == old_sha:
+                    with cand.open("r+b") as stream:
+                        stream.truncate(old_size)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    if fingerprint(cand) != old_sha:
+                        raise OSError(f"回滚照片缩略图分片后校验失败：{rel}")
+                else:
+                    raise ValueError(f"照片缩略图分片状态与中断记录不符，已保留：{rel}")
+        else:
+            for rel in plan.get("orphans", ()):
+                if _OWNED_ORIGINAL.fullmatch(rel):
+                    try:
+                        inside(device.root, rel).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+    elif _photo_stage_file(device, "photo.part").exists():
+        raise ValueError(f"缺少照片传输记录，已保留暂存文件：{folder}")
+    for name in ("photo.part", "plan.tmp", "plan.json"):
+        _photo_stage_file(device, name).unlink(missing_ok=True)
+    folder.rmdir()
+
+
+def _publish_photo_files(device, backups, old_db_bytes, new_db_bytes, file_writes, *,
+                         shard_prefixes=None, orphan_originals=()):
+    """Back up existing Photo Database to PC, write versioned photo journal, then atomically commit."""
     if Path(backups).resolve().is_relative_to(device.root):
         raise ValueError("照片库备份必须存放在电脑上。")
+    shard_prefixes = shard_prefixes or {}
+    old_sha = content_sha256(old_db_bytes) if old_db_bytes is not None else None
+    new_sha = content_sha256(new_db_bytes)
     if old_db_bytes is not None:
-        old_sha = content_sha256(old_db_bytes)
         backup_dir = Path(backups) / device.backup_key / "Photos"
         backup_bytes(backup_dir / f"Photo Database-{old_sha}", old_db_bytes, old_sha)
-    stage_dir = inside(device.root, STAGE)
+
+    originals_plan = []
+    shards_plan = []
+    for rel, data in file_writes.items():
+        data_sha = content_sha256(data)
+        if _OWNED_ORIGINAL.fullmatch(rel):
+            originals_plan.append([rel, len(data), data_sha])
+        elif _OWNED_SHARD.fullmatch(rel):
+            pref = shard_prefixes.get(rel)
+            old_sz, old_sh = (pref.size, pref.sha256) if pref is not None else (0, None)
+            shards_plan.append([rel, old_sz, old_sh, len(data), data_sha])
+
+    plan = {
+        "version": 1,
+        "before": old_sha,
+        "after": new_sha,
+        "originals": originals_plan,
+        "shards": shards_plan,
+        "orphans": [rel for rel in orphan_originals if _OWNED_ORIGINAL.fullmatch(rel)],
+    }
+
+    stage_dir = inside(device.root, PHOTO_STAGE)
     stage_dir.mkdir(parents=True, exist_ok=True)
-    part = stage_dir / "photo.part"
+    part = _photo_stage_file(device, "photo.part")
     try:
+        write_file(_photo_stage_file(device, "plan.tmp"), json.dumps(plan, separators=(",", ":")).encode("utf8"))
+        os.replace(_photo_stage_file(device, "plan.tmp"), _photo_stage_file(device, "plan.json"))
         for rel, data in file_writes.items():
             dest = inside(device.root, rel)
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -208,21 +324,21 @@ def _publish_photo_files(device, backups, old_db_bytes, new_db_bytes, file_write
         db_dest.parent.mkdir(parents=True, exist_ok=True)
         part.unlink(missing_ok=True)
         write_file(part, new_db_bytes)
-        if fingerprint(part) != content_sha256(new_db_bytes):
+        if fingerprint(part) != new_sha:
             raise OSError("Photo Database 写入前未通过校验。")
         os.replace(part, db_dest)
-    finally:
+    except Exception:
         part.unlink(missing_ok=True)
-        try:
-            stage_dir.rmdir()
-        except OSError:
-            pass
-    for rel in orphan_originals:
-        if _OWNED_ORIGINAL.fullmatch(rel):
-            try:
-                inside(device.root, rel).unlink(missing_ok=True)
-            except OSError:
-                pass
+        raise
+    recover_photos(device, backups)
+    try:
+        from transfer import DEFAULT_BACKUP_KEEP, prune_backups
+        prune_backups(
+            backups, device=device, keep=DEFAULT_BACKUP_KEEP,
+            protected_photo_shas=frozenset({old_sha}) if old_sha else frozenset(),
+        )
+    except OSError as exc:
+        diagnostics.log.warning("自动清理旧照片库备份失败（不影响本次写入）：%s", exc)
 
 
 def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, new_album_name=None):
@@ -240,6 +356,7 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
         raise ValueError("请只选择一个目标相册或新建一个相册。")
 
     with device_lock(device):
+        recover_photos(device, backups)
         db_path = inside(device.root, PHOTO_DB)
         old_db = db_path.read_bytes() if db_path.is_file() else None
         lib, existing = load_photo_library(device)
@@ -389,7 +506,9 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
         if result.prepared is None or result.prepared.photos is None:
             raise ValueError("照片库未通过写入检查。\n" + "\n".join(i.message for i in result.issues[:4]))
 
-        _publish_photo_files(device, backups, old_db, result.prepared.photos, file_writes)
+        shard_prefixes = {rel: pref for rel, (_, pref) in shard_sources.items() if pref is not None}
+        _publish_photo_files(device, backups, old_db, result.prepared.photos, file_writes,
+                             shard_prefixes=shard_prefixes)
         return len(new_photos)
 
 
@@ -398,6 +517,7 @@ def _commit_photo_edit(device, backups, mutator, *, delete_omissions=False, orph
     if artwork is None:
         raise ValueError("当前连接的 iPod 机型不支持照片功能。")
     with device_lock(device):
+        recover_photos(device, backups)
         db_path = inside(device.root, PHOTO_DB)
         old_db = db_path.read_bytes() if db_path.is_file() else None
         lib, existing = load_photo_library(device)

@@ -93,6 +93,9 @@ class RatingMixin:
         iid, slot = self._rating_slot(event)
         if slot is None:
             return
+        confirm = getattr(self, "_confirm_unverified_write", None)
+        if confirm is not None and not confirm(self.device):
+            return "break"
         track = self.rows[iid][0]
         rating = slot * 20
         self.pending_ratings[track.track_id] = 0 if rating == self._rating(track) else rating
@@ -152,6 +155,10 @@ class RatingMixin:
     def _write_ratings(self, ratings, message, after=None):
         """One write for all pending stars, then a light reload: a ratings write never touches artwork."""
         dev = self.device
+        confirm = getattr(self, "_confirm_unverified_write", None)
+        if confirm is not None and not confirm(dev):
+            self.render(keep_view=True)
+            return
         selection, scroll = self.tree.selection(), self.tree.yview()[0]
 
         def work(report):

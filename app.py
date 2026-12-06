@@ -41,7 +41,9 @@ from library import (CDB, DB, SD, UNSIGNABLE_REASONS, Device, MediaType, Playlis
                      playlist_edit, readonly_explanation, readonly_log_detail, readonly_message, rename_device,
                      rename_playlist)
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, device_covers, load_cover
-from transfer import STAGE, apply_device_covers, export_tracks, recover_interrupted, transfer, transfer_with_duplicates
+from transfer import (MANUAL_BACKUP_KEEP, STAGE, apply_device_covers, backup_summary, export_tracks,
+                      format_bytes, has_pending_recovery, prune_backups, recover_interrupted, transfer,
+                      transfer_with_duplicates)
 from updates import PROJECT_URL, Release, check_for_updates, download_update, issue_url, plain_notes, release_history, version_key
 from version import __version__
 from video_convert import CLASSIC_VIDEO, DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, SUBTITLE_SIZES
@@ -110,6 +112,8 @@ class App(RatingMixin):
                          if isinstance(saved.get("subtitle_font"), str) and saved.get("subtitle_font")
                          else DEFAULT_SUBTITLE_FONT)
         subtitle_size = saved.get("subtitle_size") if saved.get("subtitle_size") in SUBTITLE_SIZES else DEFAULT_SUBTITLE_SIZE
+        confirmed = saved.get("confirmed_unverified")
+        confirmed_unverified = set(x for x in confirmed if isinstance(x, str)) if isinstance(confirmed, list) else set()
         px = self.px = theme.scaler(window)
         window.title("ClassicDrop · iPod 音乐管理")
         width = min(px(1100), window.winfo_screenwidth() - px(28))
@@ -133,6 +137,7 @@ class App(RatingMixin):
         self.duplicate_mode = duplicate_mode
         self.subtitle_font = subtitle_font
         self.subtitle_size = subtitle_size
+        self.confirmed_unverified = confirmed_unverified
         self.audio_player = AudioPlayer()
         self._play_cancel = Event()
         self._play_gen = 0
@@ -700,13 +705,39 @@ class App(RatingMixin):
                            "每次改动前的曲库都会备份在电脑上，传歌后请在 iPod 上核对。")
             if not device.writable:
                 message = readonly_message(device)
-            if (device.root / STAGE).exists():
+            if has_pending_recovery(device.root):
                 message += " 检测到中断记录，请先点「工具与备份 → 恢复中断操作」。"
             self.status.set(message)
             if after_load:
                 after_load()
         self.render(keep_view=True)
         self._work("正在读取 iPod 曲库…", read, loaded)
+
+    def _confirm_unverified_write(self, dev=None):
+        """Show a one-time risk confirmation before the first write to an unverified iPod model."""
+        dev = self.device if dev is None else dev
+        profile = getattr(dev, "profile", None)
+        if dev is None or profile is None or profile.proven:
+            return True
+        key = f"{profile.family}|{profile.generation or ''}"
+        if key in self.confirmed_unverified:
+            return True
+        model_label = describe(profile) or profile.name
+        ok = messagebox.askyesno(
+            "未真机验证机型确认",
+            (f"当前连接的「{model_label}」尚未经过开发者真机完整验证，"
+             "程序按开源协议规范和机型目录进行写入。\n\n"
+             "建议首次使用时先只传入 1～2 首测试歌曲，安全弹出后在 iPod 上核对能否正常看到、播放和显示封面，"
+             "确认无误后再批量导入。\n\n"
+             "每次改动前的曲库索引都会自动备份在电脑上；是否继续本次写入？"),
+            icon="warning", default="no", parent=self.window,
+        )
+        if not ok:
+            self.status.set("已取消写入未验证机型。")
+            return False
+        self.confirmed_unverified.add(key)
+        self._remember()
+        return True
 
     def explain_readonly(self):
         dev = self.device
@@ -758,7 +789,8 @@ class App(RatingMixin):
                     json.dumps({"theme": theme.CURRENT, "browse": self.browse,
                                 "cover_mode": self.cover_mode, "lossless_mode": self.lossless_mode,
                                 "duplicate_mode": self.duplicate_mode,
-                                "subtitle_font": self.subtitle_font, "subtitle_size": self.subtitle_size}),
+                                "subtitle_font": self.subtitle_font, "subtitle_size": self.subtitle_size,
+                                "confirmed_unverified": sorted(self.confirmed_unverified)}),
                     encoding="utf8")
             except OSError:
                 pass
@@ -1378,6 +1410,8 @@ class App(RatingMixin):
         if not images:
             self.status.set("未找到可导入的图片文件（支持 JPG、PNG、WebP、BMP）。")
             return
+        if not self._confirm_unverified_write(dev):
+            return
         self._work(
             f"正在准备导入 {len(images)} 张照片…",
             lambda report: native_photos.add_photos(dev, images, BACKUPS, report, album_id=album_id),
@@ -1390,6 +1424,8 @@ class App(RatingMixin):
             return
         name = simpledialog.askstring("新建照片相册", "请输入相册名称", parent=self.window)
         if not name or not name.strip():
+            return
+        if not self._confirm_unverified_write(dev):
             return
         cleaned = name.strip()
         self._work(
@@ -1406,6 +1442,8 @@ class App(RatingMixin):
         name = simpledialog.askstring("重命名相册", "请输入新的相册名称", initialvalue=current, parent=self.window)
         if not name or not name.strip() or name.strip() == current:
             return
+        if not self._confirm_unverified_write(dev):
+            return
         cleaned = name.strip()
         self._work(
             "正在重命名相册…",
@@ -1421,6 +1459,8 @@ class App(RatingMixin):
         if not messagebox.askyesno("删除照片相册",
                                    f"删除相册「{current}」？\n\n仅移除相册分类，照片仍保留在「所有照片」中。",
                                    parent=self.window):
+            return
+        if not self._confirm_unverified_write(dev):
             return
         self._work(
             "正在删除相册…",
@@ -1447,6 +1487,8 @@ class App(RatingMixin):
         if not messagebox.askyesno("删除照片",
                                    f"从 iPod 删除选中的 {len(photo_ids)} 张照片？\n\n照片会从所有相册移除，删除前会自动备份照片库索引。",
                                    icon="warning", default="no", parent=self.window):
+            return
+        if not self._confirm_unverified_write(dev):
             return
         self._work(
             "正在更新照片库…",
@@ -1546,6 +1588,8 @@ class App(RatingMixin):
         dev, reviewed, target = self.device, self.pending.copy() if batch is None else batch, self.queue_target
         if not dev or not dev.writable or not reviewed or self.busy:
             return
+        if not self._confirm_unverified_write(dev):
+            return
         if not dev.library.snapshot.tracks:
             self._execute_send(dev, reviewed, target, previous_target=previous_target)
             return
@@ -1644,6 +1688,8 @@ class App(RatingMixin):
         if desired == dev.library.snapshot:
             self.status.set("没有需要保存的改动。")
             return
+        if not self._confirm_unverified_write(dev):
+            return
         self._work("正在保存曲库…", lambda report: transfer(dev, [], BACKUPS, report, desired=desired),
                    lambda _: self.load(dev.root, _guid_hex(dev), message, after_load, reload_covers=False))
 
@@ -1675,6 +1721,8 @@ class App(RatingMixin):
         dev = self.device
         if self.busy or not dev or not dev.writable or not dev.supports_covers:
             return
+        if not self._confirm_unverified_write(dev):
+            return
         def done(result):
             count, missing, _ = result
             message = f"已补齐 {count} 首歌曲的设备封面。" if count else "设备封面已核对。"
@@ -1691,6 +1739,8 @@ class App(RatingMixin):
             return
         cover_mode = self.cover_mode
         def run():
+            if not self._confirm_unverified_write(dev):
+                return
             def done(result):
                 count, missing, _ = result
                 if album_count > 1:
@@ -1817,6 +1867,8 @@ class App(RatingMixin):
         tracks = ([t for t in snap.tracks if is_music(t)] if all_music else self.selected())
         if not tracks or not all(is_music(t) if all_music else is_managed_media(t) for t in tracks):
             return
+        if not self._confirm_unverified_write(dev):
+            return
         ids = tuple(dict.fromkeys(t.track_id for t in tracks))
         device = f"「{snap.device_name or 'iPod'}」 ({dev.root})"
         if all_music:
@@ -1900,6 +1952,8 @@ class App(RatingMixin):
         snap = dev.library.snapshot
         playlist = next(p for p in snap.playlists if p.playlist_id == self.view)
         if action == "delete":
+            if not self._confirm_unverified_write(dev):
+                return
             if messagebox.askyesno("删除播放列表", f"删除播放列表「{playlist.name}」？\n其中的歌曲会保留在曲库中。",
                                    default="no", parent=self.window):
                 self._work("正在删除播放列表…",
@@ -1969,6 +2023,8 @@ class App(RatingMixin):
         """Give the selected songs this rating, from 0 to 100. Saving also merges what the iPod recorded."""
         dev, tracks = self.device, self.selected()
         if self.busy or not dev or not dev.writable or not tracks or self.view == "queue":
+            return
+        if not self._confirm_unverified_write(dev):
             return
         ratings = {**self.pending_ratings, **{t.track_id: rating for t in tracks}}
         self.pending_ratings = {}
@@ -2078,6 +2134,8 @@ class App(RatingMixin):
         menu.add_separator()
         menu.add_command(label="打开电脑上的曲库索引备份", state="normal" if BACKUPS.is_dir() else "disabled",
                          command=lambda: system.open_folder(BACKUPS))
+        menu.add_command(label="清理旧曲库备份…", state="normal" if BACKUPS.is_dir() and not self.busy else "disabled",
+                         command=self.cleanup_backups)
         def enter_guid():
             value = simpledialog.askstring("设备校验", "输入这台 iPod 的 16 位十六进制 FireWire GUID", parent=self.window)
             if value:
@@ -2088,10 +2146,11 @@ class App(RatingMixin):
                          state="normal" if can_enter_guid else "disabled")
         menu.add_command(label="Apple 编码器", command=self.apple_encoders,
                          state="disabled" if self.busy else "normal")
+        has_interrupted = bool(dev and dev.writable and not self.busy and has_pending_recovery(dev.root))
         menu.add_command(label="恢复中断操作",
-                         command=lambda: self._work("核对中断记录…", lambda _: recover_interrupted(dev, BACKUPS),
+                         command=lambda: self._work("核对中断记录…", lambda report: recover_interrupted(dev, BACKUPS, report),
                                                     lambda _: self.load(dev.root, _guid_hex(dev), "中断记录已处理。")),
-                         state="normal" if dev and dev.writable and (dev.root / STAGE).is_dir() and not self.busy else "disabled")
+                         state="normal" if has_interrupted else "disabled")
         menu.add_separator()
         looks = tk.Menu(menu, tearoff=False)
         self.theme_choice = tk.StringVar(self.window, theme.CURRENT)
@@ -2122,6 +2181,51 @@ class App(RatingMixin):
         menu.add_command(label="使用说明", command=lambda: messagebox.showinfo(
             "ClassicDrop " + __version__, dialogs.help_text(BACKUPS), parent=self.window))
         menu.tk_popup(self.tools_button.winfo_rootx(), self.tools_button.winfo_rooty() + self.tools_button.winfo_height())
+
+    def cleanup_backups(self):
+        """Inspect backup disk usage and safely prune old snapshots while protecting any pending recovery."""
+        if self.busy or not BACKUPS.is_dir():
+            return
+        dev = self.device
+
+        def inspect(_):
+            return backup_summary(BACKUPS, device=dev, keep=MANUAL_BACKUP_KEEP, all_devices=True)
+
+        def ready(summary):
+            if summary.removable_snapshots == 0:
+                if summary.skipped_pending_device:
+                    msg = ("当前连接设备存在未完成的中断记录，已自动跳过该设备的备份以保障恢复安全；"
+                           "其余设备暂无超出保留份数的旧备份。")
+                else:
+                    msg = (f"电脑上当前共有 {summary.total_snapshots} 份曲库索引备份"
+                           f"（约 {format_bytes(summary.total_bytes)}），"
+                           f"均在每台设备最近 {MANUAL_BACKUP_KEEP} 份保留范围内，无需清理。")
+                messagebox.showinfo("清理旧曲库备份", msg, parent=self.window)
+                return
+            note = ("\n\n注意：当前连接设备存在中断恢复记录，该设备的备份将被自动跳过以保障安全恢复。"
+                    if summary.skipped_pending_device else "")
+            prompt = (f"电脑上当前共有 {summary.total_snapshots} 份曲库索引备份"
+                      f"（约 {format_bytes(summary.total_bytes)}）。\n\n"
+                      f"将为每台设备保留最近 {MANUAL_BACKUP_KEEP} 份，"
+                      f"清理其余 {summary.removable_snapshots} 份旧备份"
+                      f"（预计释放约 {format_bytes(summary.removable_bytes)}）。"
+                      f"{note}\n\n是否继续清理？")
+            if not messagebox.askyesno("清理旧曲库备份", prompt, parent=self.window):
+                return
+
+            def do_prune(_):
+                return prune_backups(BACKUPS, device=dev, keep=MANUAL_BACKUP_KEEP, all_devices=True)
+
+            def pruned(res):
+                removed, freed = res
+                if removed:
+                    self.status.set(f"已清理 {removed} 份旧曲库备份，释放约 {format_bytes(freed)}。")
+                else:
+                    self.status.set("没有需要清理的旧曲库备份。")
+
+            self._work("正在清理旧曲库备份…", do_prune, pruned)
+
+        self._work("正在统计曲库备份…", inspect, ready)
 
     def apple_encoders(self):
         """Offer Apple's CoreAudioToolbox encoder, fetched from Apple's iTunes installer, or remove ours."""
