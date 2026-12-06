@@ -8,6 +8,7 @@ from xml.parsers.expat import ExpatError
 
 import shuffle_db
 import system
+from video_convert import VideoProfile
 from device_registry import (DEFAULT_DEVICE_REGISTRY, DatabaseChecksum, DeviceEvidence, DeviceIdentifier, EvidenceAuthority,
                              UsbIdentifier, parse_sysinfo, parse_sysinfo_extended)
 
@@ -59,7 +60,9 @@ def _shuffle_capabilities(sd_version):
         artwork_root_value=None,
         supports_sparse_artwork=False,
     )
-    return SimpleNamespace(database=db, artwork=art)
+    audio = SimpleNamespace(supports_podcasts=True)
+    video = SimpleNamespace(supported=False)
+    return SimpleNamespace(database=db, artwork=art, audio=audio, video=video)
 
 
 @dataclass(frozen=True)
@@ -107,6 +110,29 @@ class Player:
     def supports_covers(self):
         """Whether this model has a colour screen and native ArtworkDB cover thumbnails."""
         return bool(self.capabilities.artwork.cover_formats)
+
+    @property
+    def supports_photos(self):
+        """Whether this model has a colour screen and native PhotosDB support."""
+        return bool(getattr(self.capabilities.artwork, "photo_formats", ()))
+
+    @property
+    def supports_podcasts(self):
+        """Whether stock firmware on this model supports the native Podcasts section."""
+        return bool(getattr(getattr(self.capabilities, "audio", None), "supports_podcasts", True))
+
+    @property
+    def supports_video(self):
+        """Whether stock firmware on this model plays native iPod videos."""
+        return bool(getattr(getattr(self.capabilities, "video", None), "supported", False))
+
+    @property
+    def video_profile(self):
+        """Hardware video encoding constraints for this iPod model, or None when video is unsupported."""
+        return VideoProfile.from_capabilities(
+            getattr(self.capabilities, "video", None),
+            getattr(self.capabilities, "display", None),
+        )
 
     @property
     def name(self):

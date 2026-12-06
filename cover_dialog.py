@@ -75,25 +75,32 @@ class CoverSearchDialog(tk.Toplevel):
         self.messages = Queue()
         self.timer = None
 
-        self.query_var = tk.StringVar(self, online_covers.default_query(self.artist, self.album, self.title_hint))
+        init_artist = online_covers.clean_text(self.artist) or self.artist
+        init_album = online_covers.clean_text(self.album) or self.album
+        init_title = online_covers.clean_text(self.title_hint, strip_track=True) or self.title_hint
+        self.artist_var = tk.StringVar(self, init_artist)
+        self.album_var = tk.StringVar(self, init_album)
+        self.title_var = tk.StringVar(self, init_title)
+        self.query_var = tk.StringVar(self, online_covers.default_query(init_artist, init_album, init_title))
         self.status_var = tk.StringVar(self)
         self.apply_meta_var = tk.BooleanVar(self, value=self.missing_meta)
         self._layout()
         self.bind("<Escape>", lambda _: self.cancel())
-        _fit_toplevel(self, parent, self.px(640), self.px(540), self.px(520), self.px(400))
+        _fit_toplevel(self, parent, self.px(680), self.px(560), self.px(560), self.px(420))
         self.deiconify()
         self.grab_set()
         theme.title_bar(self)
-        self.query_entry.focus_set()
-        self.query_entry.selection_range(0, "end")
+        focus_entry = self.album_entry if (init_album or not init_title) else self.title_entry
+        focus_entry.focus_set()
+        focus_entry.selection_range(0, "end")
         self.timer = self.after(45, self._poll)
 
         if initial_candidates is not None:
             self._show_candidates(list(initial_candidates))
-        elif self.query_var.get().strip():
+        elif self._composed_query():
             self.start_search()
         else:
-            self.status_var.set("请输入歌手或专辑名后点「搜索」。")
+            self.status_var.set("请输入专辑名、歌名或歌手（任意一项或组合），按 Enter 或点「搜索」。")
 
     def _layout(self):
         px = self.px
@@ -106,12 +113,34 @@ class CoverSearchDialog(tk.Toplevel):
         top.columnconfigure(0, weight=1)
         search_row = tk.Frame(top, bg=theme.BAR)
         search_row.grid(row=0, sticky="ew")
-        search_row.columnconfigure(0, weight=1)
-        self.query_entry = ttk.Entry(search_row, textvariable=self.query_var)
-        self.query_entry.grid(row=0, column=0, sticky="ew", padx=px(0, 8))
-        self.query_entry.bind("<Return>", lambda _: self.start_search())
-        self.search_button = ttk.Button(search_row, text="搜索", command=self.start_search)
-        self.search_button.grid(row=0, column=1)
+        for col in (0, 1, 2):
+            search_row.columnconfigure(col, weight=1)
+
+        tk.Label(search_row, text="歌手", bg=theme.BAR, fg=theme.MUTED, anchor="w",
+                 font=(theme.FONT, 8)).grid(row=0, column=0, sticky="w", padx=px(0, 6))
+        tk.Label(search_row, text="专辑名", bg=theme.BAR, fg=theme.MUTED, anchor="w",
+                 font=(theme.FONT, 8)).grid(row=0, column=1, sticky="w", padx=px(0, 6))
+        tk.Label(search_row, text="歌名", bg=theme.BAR, fg=theme.MUTED, anchor="w",
+                 font=(theme.FONT, 8)).grid(row=0, column=2, sticky="w", padx=px(0, 8))
+
+        self.artist_entry = ttk.Entry(search_row, textvariable=self.artist_var)
+        self.artist_entry.grid(row=1, column=0, sticky="ew", padx=px(0, 6), pady=px(2, 0))
+        self.album_entry = ttk.Entry(search_row, textvariable=self.album_var)
+        self.album_entry.grid(row=1, column=1, sticky="ew", padx=px(0, 6), pady=px(2, 0))
+        self.title_entry = ttk.Entry(search_row, textvariable=self.title_var)
+        self.title_entry.grid(row=1, column=2, sticky="ew", padx=px(0, 8), pady=px(2, 0))
+        # Keep query_entry as an alias for album_entry for callers/tests inspecting the primary search input.
+        self.query_entry = self.album_entry
+
+        self.artist_entry.bind("<Return>", lambda _: self.start_search())
+        self.album_entry.bind("<Return>", lambda _: self.start_search())
+        self.title_entry.bind("<Return>", lambda _: self.start_search(prefer_title=True))
+
+        self.search_button = ttk.Button(search_row, text="搜索", style="Accent.TButton", command=self.start_search)
+        self.search_button.grid(row=1, column=3, padx=px(0, 5), pady=px(2, 0))
+        self.clear_fields_button = ttk.Button(search_row, text="清空", command=self.clear_fields)
+        self.clear_fields_button.grid(row=1, column=4, pady=px(2, 0))
+
         tk.Label(top, textvariable=self.status_var, bg=theme.BAR, fg=theme.MUTED, anchor="w",
                  font=(theme.FONT, 9)).grid(row=1, sticky="ew", pady=px(6, 0))
 
@@ -145,27 +174,53 @@ class CoverSearchDialog(tk.Toplevel):
                                        command=self.confirm, state="disabled")
         self.apply_button.pack(side="left")
 
-    def start_search(self):
+    def _composed_query(self, *, prefer_title=False):
+        artist = self.artist_var.get().strip()
+        album = self.album_var.get().strip()
+        title = self.title_var.get().strip()
+        if prefer_title and title:
+            return online_covers.default_query(artist, "", title) or title
+        return online_covers.default_query(artist, album, title) or " ".join(x for x in (artist, album, title) if x)
+
+    def clear_fields(self):
         if self.downloading:
             return
-        query = self.query_var.get().strip()
+        self.artist_var.set("")
+        self.album_var.set("")
+        self.title_var.set("")
+        self.query_var.set("")
+        self.status_var.set("已清空条件，可手动输入专辑名、歌名或歌手后点「搜索」。")
+        self.album_entry.focus_set()
+
+    def start_search(self, *, prefer_title=False):
+        if self.downloading:
+            return
+        artist = self.artist_var.get().strip()
+        album = self.album_var.get().strip()
+        title = self.title_var.get().strip()
+        query = self._composed_query(prefer_title=prefer_title)
+        self.query_var.set(query)
         if not query:
-            self.status_var.set("请输入歌手或专辑名再搜索。")
-            self.query_entry.focus_set()
+            self.status_var.set("请至少输入歌手、专辑名或歌名中的一项再搜索。")
+            self.album_entry.focus_set()
             return
         self.search_gen += 1
         gen = self.search_gen
         self.searching = True
         self.search_button.configure(state="disabled")
         self.apply_button.configure(state="disabled")
-        self.status_var.set("正在从在线曲库检索封面与专辑信息…")
+        self.status_var.set(f"正在检索「{query}」的封面与专辑信息…")
         self._clear_cards("正在搜索…")
-        artist, album, title = self.artist, self.album, self.title_hint
+        search_album = "" if (prefer_title and title) else album
+        include_songs = bool(title)
         messages, cancelled = self.messages, self.cancelled
 
         def worker():
             try:
-                hits = online_covers.search_albums(query, artist=artist, album=album, title=title, limit=12)
+                hits = online_covers.search_albums(
+                    query, artist=artist, album=search_album, title=title,
+                    limit=12, include_songs=include_songs,
+                )
                 if not cancelled.is_set():
                     messages.put(("results", gen, hits))
             except Exception as exc:
@@ -188,7 +243,7 @@ class CoverSearchDialog(tk.Toplevel):
         self.candidates = hits
         self._clear_cards()
         if not hits:
-            self.status_var.set("未找到匹配的专辑封面，可尝试简化或调整关键词重新搜索。")
+            self.status_var.set("未找到匹配的专辑封面，可点「清空」后手动输入准确的专辑名或歌名重试。")
             self._clear_cards("没有找到匹配的专辑。")
             self.apply_button.configure(state="disabled")
             return

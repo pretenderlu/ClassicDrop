@@ -74,7 +74,7 @@ def create_text_dialog(parent, px, *, title, height, width=58, intro=None, headi
     return dialog, text_box, state_label, buttons
 
 
-def open_edit_track_dialog(parent, px, track, on_save):
+def open_edit_track_dialog(parent, px, track, on_save, labels=("歌名", "歌手", "专辑")):
     """Modal editor for one iPod library track's title, artist and album."""
     dialog = tk.Toplevel(parent)
     dialog.title("编辑 iPod 曲库信息")
@@ -84,7 +84,7 @@ def open_edit_track_dialog(parent, px, track, on_save):
     dialog.grab_set()
     dialog.resizable(False, False)
     values = []
-    for i, (label, value) in enumerate((("歌名", track.title), ("歌手", track.artist), ("专辑", track.album))):
+    for i, (label, value) in enumerate(zip(labels, (track.title, track.artist, track.album))):
         ttk.Label(dialog, text=label).grid(row=i, column=0, padx=px(15), pady=px(8))
         field = ttk.Entry(dialog, width=38)
         field.insert(0, value)

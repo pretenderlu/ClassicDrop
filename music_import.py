@@ -19,6 +19,8 @@ import diagnostics
 import system
 from audio_convert import (ASK_FORMAT, GENERIC_FOLDERS, READERS, _ape_pictures, exceeds_cd_alac, is_native_playable,
                            lossless_profile, needs_48k_alac, riff_tags, source_audio, source_tags, tag_text)
+from video_convert import (DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, VIDEO_EXTENSIONS, extract_video_frame,
+                           find_sidecar_subtitle, is_native_ipod_video, is_video_file, probe_video)
 
 FIELDS = ("title", "artist", "album")
 PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
@@ -33,7 +35,7 @@ def _stamp(path):
 
 def picture_data(path, audio=None):
     suffix = path.suffix.lower()
-    if suffix in (".m4a", ".m4p", ".mp4"):
+    if suffix in (".m4a", ".m4p", ".mp4", ".m4v"):
         yield from MP4(path).get("covr", ())
     elif suffix == ".flac":
         pictures = (audio if audio is not None else source_audio(path)).pictures
@@ -209,6 +211,26 @@ class ImportSong:
     original_text: tuple
     original_cover: Cover | None
     cue: CueSlice | None = None
+    media_kind: str = "music"
+    show: str = ""
+    season_number: int = 0
+    episode_number: int = 0
+    release_date: int = 0
+    podcast_rss_url: str = ""
+    podcast_guid: str = ""
+    description: str = ""
+    subtitle: Path | None = None
+    subtitle_font: str = DEFAULT_SUBTITLE_FONT
+    subtitle_size: str = DEFAULT_SUBTITLE_SIZE
+    video_info: object = None
+
+    @property
+    def is_video(self):
+        return self.media_kind in ("movie", "music_video", "tv_show", "video_podcast") or is_video_file(self.path)
+
+    @property
+    def is_podcast(self):
+        return self.media_kind in ("podcast", "video_podcast")
 
     @property
     def key(self):
@@ -317,7 +339,7 @@ def _song_choices(path, audio, *, for_cue=False):
     return ("aac",)
 
 
-def _read_song(path, folder_covers):
+def _read_song(path, folder_covers, *, default_kind="music"):
     stamp = _stamp(path)
     audio = source_audio(path)
     tags = source_tags(audio)
@@ -326,8 +348,43 @@ def _read_song(path, folder_covers):
     embedded = _embedded(path, audio, stamp)
     cover = _find_cover(path, embedded, folder, folder_covers)
     choices = _song_choices(path, audio)
+    kind = "podcast" if default_kind == "podcast" else "music"
+    release_date = int(path.stat().st_mtime) if kind == "podcast" else 0
     return ImportSong(path, stamp, original[0] or path.stem, original[1] or tag_text(tags, "albumartist") or artist,
-                      original[2] or album, cover, choices[0], choices, original, embedded)
+                      original[2] or album, cover, choices[0], choices, original, embedded,
+                      media_kind=kind, release_date=release_date)
+
+
+def _read_video(path, folder_covers, *, default_kind="movie", video_profile=None):
+    stamp = _stamp(path)
+    info = probe_video(path)
+    folder, folder_artist, folder_album = _folder_tags(path)
+    embedded = None
+    if path.suffix.lower() in (".mp4", ".m4v"):
+        try:
+            embedded = _embedded(path, MP4(path), stamp)
+        except Exception:
+            embedded = None
+    cover = _find_cover(path, embedded, folder, folder_covers)
+    if cover is None:
+        try:
+            cover = Cover.from_bytes(extract_video_frame(path, info.duration), "视频截帧")
+        except Exception:
+            cover = None
+    subtitle = find_sidecar_subtitle(path)
+    native = is_native_ipod_video(path, info, video_profile) and subtitle is None
+    choices = ("video-copy", "video-fit") if native else ("video-fit",)
+    kind = "tv_show" if info.show else "movie"
+    title = info.title or path.stem
+    artist = info.artist or folder_artist
+    album = info.album or info.show or folder_album
+    original = (info.title, info.artist, info.album)
+    return ImportSong(
+        path, stamp, title, artist, album, cover, choices[0], choices, original, embedded,
+        media_kind=kind, show=info.show, season_number=info.season_number, episode_number=info.episode_number,
+        release_date=int(path.stat().st_mtime) if kind == "video_podcast" else 0,
+        description=info.description, subtitle=subtitle, video_info=info,
+    )
 
 
 def _read_cue(cue_path, known, folder_covers):
@@ -367,7 +424,7 @@ def _read_cue(cue_path, known, folder_covers):
     return songs, consumed
 
 
-def scan_inputs(inputs, known, report, cancelled):
+def scan_inputs(inputs, known, report, cancelled, *, default_kind="music", video_profile=None, allow_video=True):
     songs, errors, seen, folder_covers = [], [], set(), {}
     natural = lambda s: [int(v) if v.isdecimal() else v.casefold() for v in re.split(r"(\d+)", s)]
 
@@ -391,9 +448,17 @@ def scan_inputs(inputs, known, report, cancelled):
                 return
             seen.add(path)
             if len(seen) == 1 or len(seen) % 10 == 0:
-                report(f"正在读取第 {len(seen)} 首 · {path.name}")
+                report(f"正在读取第 {len(seen)} 项 · {path.name}")
             previous = known.get(path)
-            songs.append(previous if previous and previous.stamp == _stamp(path) else _read_song(path, folder_covers))
+            if is_video_file(path):
+                if not allow_video:
+                    errors.append(f"{path}　当前机型不支持视频，已跳过。")
+                    return
+                songs.append(previous if previous and previous.stamp == _stamp(path)
+                             else _read_video(path, folder_covers, default_kind=default_kind, video_profile=video_profile))
+            else:
+                songs.append(previous if previous and previous.stamp == _stamp(path)
+                             else _read_song(path, folder_covers, default_kind=default_kind))
         except (OSError, ValueError, MutagenError, Image.DecompressionBombError) as exc:
             errors.append(f"{path}　{diagnostics.friendly_error(exc)}")
 
@@ -433,12 +498,12 @@ def scan_inputs(inputs, known, report, cancelled):
                     if system.junk_file(name):
                         continue
                     file = directory / name
-                    if file.suffix.lower() in READERS and file.is_file():
+                    if (file.suffix.lower() in READERS or file.suffix.lower() in VIDEO_EXTENSIONS) and file.is_file():
                         read(file)
         elif path.suffix.lower() == ".cue":
             continue
-        elif path.suffix.lower() in READERS:
+        elif path.suffix.lower() in READERS or path.suffix.lower() in VIDEO_EXTENSIONS:
             read(path)
         else:
-            errors.append(f"{path}　不支持的音频格式")
+            errors.append(f"{path}　不支持的文件格式")
     return songs, errors

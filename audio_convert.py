@@ -15,6 +15,7 @@ from cue import CueKey
 import diagnostics
 import encoders
 import system
+from video_convert import VIDEO_MODE_LABELS, convert_video, is_video_file
 from mutagen.aiff import AIFF
 from mutagen.dsdiff import DSDIFF, DSDIFFFile
 from mutagen.dsf import DSF, DSFFile
@@ -44,7 +45,8 @@ LOSSLESS_MODES = {
 DEFAULT_LOSSLESS_MODE = "auto"
 LABELS = {"copy": "原格式", "alac": "ALAC 无损", "alac-fit": "ALAC 兼容转换",
           "alac-48": f"ALAC {MAX_ALAC_BITS} 位 / {MAX_ALAC_RATE // 1000} kHz",
-          "alac-cd": f"ALAC {CD_ALAC_BITS} 位 / 44.1 kHz", "aac": "AAC-LC"}
+          "alac-cd": f"ALAC {CD_ALAC_BITS} 位 / 44.1 kHz", "aac": "AAC-LC",
+          **VIDEO_MODE_LABELS}
 TAG_KEYS = {"title": "TIT2", "artist": "TPE1", "album": "TALB", "albumartist": "TPE2",
             "date": "TDRC", "genre": "TCON", "tracknumber": "TRCK", "discnumber": "TPOS"}
 APE_KEYS = {"title": ("title",), "artist": ("artist",), "album": ("album",),
@@ -808,7 +810,7 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True)
 
 
 @contextmanager
-def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_alac=True):
+def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_alac=True, video_profile=None):
     files = tuple(p if isinstance(p, CueKey) else Path(p) for p in files)
     formats = dict(formats or {})
     reviewed = reviewed or {}
@@ -828,6 +830,8 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                 formats[item] = "aac"
         elif isinstance(item, CueKey):
             raise ValueError("CUE 分轨需要通过导入预览确认后传入。")
+        elif is_video_file(item):
+            formats.setdefault(item, "video-fit")
         elif item.suffix.lower() in READERS:
             try:
                 audio = source_audio(item)
@@ -860,11 +864,29 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
             try:
                 source = source.resolve(strict=True)
                 stamp = source.stat()
-                if mode == "copy":
+                if mode in ("video-fit", "video-copy") or is_video_file(source):
+                    dest = Path(folder) / f"{index}.m4v"
+                    subtitle = getattr(song, "subtitle", None) if song else None
+                    sub_font = getattr(song, "subtitle_font", "auto") if song else "auto"
+                    sub_size = getattr(song, "subtitle_size", "medium") if song else "medium"
+                    if mode == "video-copy" and not subtitle:
+                        prefix = f"正在准备视频 {index}/{len(files)} · {label_name}"
+                    elif subtitle:
+                        prefix = f"正在转码并烧录字幕 {index}/{len(files)} · {label_name}"
+                    else:
+                        prefix = f"正在转码视频 {index}/{len(files)} · {label_name}"
+                    report(prefix)
+                    convert_video(source, dest, video_profile,
+                                  mode=mode if mode in ("video-fit", "video-copy") else "video-fit",
+                                  song=song, subtitle_path=subtitle,
+                                  subtitle_font=sub_font, subtitle_size=sub_size,
+                                  report=lambda pct, p=prefix: report(f"{p} · {pct}%"))
+                elif mode == "copy":
                     if cue is not None:
                         raise ValueError("CUE 分轨必须转换后传入。")
                     dest = Path(folder) / f"{index}{source.suffix}"
-                    report(f"正在写入歌曲信息 {index}/{len(files)} · {label_name}")
+                    info_verb = "播客信息" if (song and song.is_podcast) else "歌曲信息"
+                    report(f"正在写入{info_verb} {index}/{len(files)} · {label_name}")
                     shutil.copyfile(source, dest)
                     if song:
                         song.write_tags(dest, False)

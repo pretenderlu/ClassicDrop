@@ -1,0 +1,395 @@
+"""Search Apple Podcasts directory, parse RSS feeds and download podcast episodes. No UI code lives here."""
+
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+import html
+import json
+from pathlib import Path
+import re
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlparse
+from urllib.request import Request, urlopen
+import xml.etree.ElementTree as ET
+
+import diagnostics
+from music_import import cover_size
+import system
+import updates
+from version import __version__
+
+SUBSCRIPTIONS_FILE = system.DATA / "podcasts.json"
+
+REQUEST_TIMEOUT = 12
+DOWNLOAD_TIMEOUT = 30
+MAX_FEED_BYTES = 8 * 1024 * 1024
+MAX_COVER_BYTES = 16 * 1024 * 1024
+MAX_EPISODE_BYTES = 512 * 1024 * 1024
+
+ITUNES_NS = "http://www.itunes.com/dtds/podcast-1.0.dtd"
+_HTML_TAG = re.compile(r"<[^>]+>")
+_CJK = re.compile(r"[\u3400-\u9fff\uac00-\ud7af]")
+
+
+@dataclass(frozen=True)
+class PodcastShow:
+    title: str
+    author: str
+    feed_url: str
+    cover_url: str = ""
+    genre: str = ""
+
+
+@dataclass(frozen=True)
+class PodcastEpisode:
+    title: str
+    audio_url: str
+    mime_type: str
+    published: int  # Unix timestamp (seconds), 0 if unknown
+    duration_s: int
+    description: str
+    guid: str
+    image_url: str = ""
+    is_video: bool = False
+
+    @property
+    def duration_text(self):
+        if self.duration_s <= 0:
+            return ""
+        h, rem = divmod(self.duration_s, 3600)
+        m, s = divmod(rem, 60)
+        return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+@dataclass(frozen=True)
+class PodcastFeed:
+    title: str
+    author: str
+    feed_url: str
+    cover_url: str
+    episodes: tuple[PodcastEpisode, ...]
+
+
+@dataclass(frozen=True)
+class PodcastSubscription:
+    title: str
+    author: str
+    feed_url: str
+    cover_url: str = ""
+    added_at: int = 0
+
+
+def load_subscriptions(path=SUBSCRIPTIONS_FILE):
+    """Read saved podcast subscriptions from disk. Returns an empty list if absent or unreadable."""
+    file = Path(path)
+    if not file.is_file():
+        return []
+    try:
+        raw = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    seen = set()
+    items = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get("feed_url") or "").strip()
+        title = str(entry.get("title") or "").strip()
+        if not url or not title or url in seen:
+            continue
+        seen.add(url)
+        items.append(PodcastSubscription(
+            title=title,
+            author=str(entry.get("author") or "").strip(),
+            feed_url=url,
+            cover_url=str(entry.get("cover_url") or "").strip(),
+            added_at=int(entry.get("added_at") or 0),
+        ))
+    return items
+
+
+def save_subscriptions(subscriptions, path=SUBSCRIPTIONS_FILE):
+    file = Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    payload = [
+        {
+            "title": s.title,
+            "author": s.author,
+            "feed_url": s.feed_url,
+            "cover_url": s.cover_url,
+            "added_at": s.added_at,
+        }
+        for s in subscriptions
+    ]
+    file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def add_subscription(show_or_feed, path=SUBSCRIPTIONS_FILE):
+    """Add or update a podcast subscription by feed_url and return the updated list."""
+    url = _validate_http_url(show_or_feed.feed_url)
+    subs = load_subscriptions(path)
+    existing = next((s for s in subs if s.feed_url == url), None)
+    entry = PodcastSubscription(
+        title=(show_or_feed.title or "").strip() or (existing.title if existing else "未命名播客"),
+        author=(show_or_feed.author or "").strip() or (existing.author if existing else ""),
+        feed_url=url,
+        cover_url=(show_or_feed.cover_url or "").strip() or (existing.cover_url if existing else ""),
+        added_at=existing.added_at if existing else int(time.time()),
+    )
+    updated = [entry if s.feed_url == url else s for s in subs] if existing else [entry, *subs]
+    save_subscriptions(updated, path)
+    return updated
+
+
+def remove_subscription(feed_url, path=SUBSCRIPTIONS_FILE):
+    subs = [s for s in load_subscriptions(path) if s.feed_url != feed_url]
+    save_subscriptions(subs, path)
+    return subs
+
+
+def _user_agent():
+    return f"ClassicDrop/{__version__} ({updates.PROJECT_URL})"
+
+
+def _validate_http_url(url):
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("请输入以 http:// 或 https:// 开头的有效地址。")
+    return parsed.geturl()
+
+
+def _http_read(url, *, accept="*/*", timeout=REQUEST_TIMEOUT, max_bytes=MAX_FEED_BYTES):
+    url = _validate_http_url(url)
+    req = Request(url, headers={"Accept": accept, "User-Agent": _user_agent()})
+    with urlopen(req, timeout=timeout, context=updates._ssl_context()) as resp:
+        data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("下载内容超过大小限制。")
+        return data
+
+
+def _upgrade_artwork(url):
+    if not url:
+        return ""
+    return re.sub(r"/\d+x\d+bb\.(jpg|jpeg|png)$", "/600x600bb.jpg", url, flags=re.I)
+
+
+def search_podcasts(query, *, limit=12):
+    """Search public Apple Podcasts catalog and return shows with RSS feed URLs."""
+    term = (query or "").strip()
+    if not term:
+        return []
+    countries = ("cn", "hk", "us") if _CJK.search(term) else ("us", "hk")
+    seen = set()
+    results = []
+    last_error = None
+    succeeded = 0
+    for country in countries:
+        params = {"term": term, "media": "podcast", "entity": "podcast", "country": country, "limit": str(limit)}
+        url = "https://itunes.apple.com/search?" + urlencode(params)
+        try:
+            raw = _http_read(url, accept="application/json", max_bytes=2 * 1024 * 1024)
+            payload = json.loads(raw.decode("utf-8", "replace"))
+            succeeded += 1
+        except (OSError, ValueError, HTTPError, URLError) as exc:
+            last_error = exc
+            continue
+        for item in payload.get("results", ()):
+            feed_url = (item.get("feedUrl") or "").strip()
+            title = (item.get("collectionName") or item.get("trackName") or "").strip()
+            if not feed_url or not title or feed_url in seen:
+                continue
+            seen.add(feed_url)
+            art = _upgrade_artwork(item.get("artworkUrl600") or item.get("artworkUrl100") or "")
+            results.append(PodcastShow(
+                title=title,
+                author=(item.get("artistName") or "").strip(),
+                feed_url=feed_url,
+                cover_url=art,
+                genre=(item.get("primaryGenreName") or "").strip(),
+            ))
+            if len(results) >= limit:
+                return results
+    if not succeeded and last_error is not None:
+        raise RuntimeError(diagnostics.friendly_error(last_error)) from last_error
+    return results
+
+
+def _clean_html(text):
+    plain = _HTML_TAG.sub(" ", html.unescape(text or ""))
+    return re.sub(r"\s+", " ", plain).strip()
+
+
+def _parse_pubdate(text):
+    value = (text or "").strip()
+    if not value:
+        return 0
+    try:
+        dt = parsedate_to_datetime(value)
+        return max(0, int(dt.timestamp()))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _parse_itunes_duration(text):
+    value = (text or "").strip()
+    if not value:
+        return 0
+    if value.isdigit():
+        return int(value)
+    parts = value.split(":")
+    if all(p.isdigit() for p in parts):
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    return 0
+
+
+def _child_text(node, *tags):
+    for tag in tags:
+        found = node.find(tag)
+        if found is not None and found.text and found.text.strip():
+            return found.text.strip()
+    return ""
+
+
+def parse_feed_xml(xml_bytes, feed_url="", *, limit=60):
+    """Parse an RSS 2.0 / iTunes podcast XML payload into a PodcastFeed."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as exc:
+        raise ValueError("无法解析该 RSS 播客订阅源，请确认链接是否为有效的 XML。") from exc
+    channel = root.find("channel")
+    if channel is None:
+        raise ValueError("订阅源中缺少 channel 频道信息。")
+    show_title = _clean_html(_child_text(channel, "title")) or "未命名播客"
+    show_author = _clean_html(_child_text(channel, f"{{{ITUNES_NS}}}author", "managingEditor", "author"))
+    cover_url = ""
+    it_img = channel.find(f"{{{ITUNES_NS}}}image")
+    if it_img is not None and it_img.attrib.get("href"):
+        cover_url = it_img.attrib["href"].strip()
+    if not cover_url:
+        cover_url = _child_text(channel, "image/url")
+
+    episodes = []
+    for item in channel.findall("item"):
+        enclosure = item.find("enclosure")
+        if enclosure is None:
+            continue
+        media_url = (enclosure.attrib.get("url") or "").strip()
+        if not media_url or not media_url.startswith(("http://", "https://")):
+            continue
+        mime = (enclosure.attrib.get("type") or "").strip().lower()
+        path_suffix = Path(urlparse(media_url).path).suffix.lower()
+        is_video = mime.startswith("video/") or path_suffix in (".mp4", ".m4v", ".mov")
+        if mime and not (mime.startswith("audio/") or mime.startswith("video/") or "octet-stream" in mime):
+            continue
+        title = _clean_html(_child_text(item, "title")) or "未命名单集"
+        pub = _parse_pubdate(_child_text(item, "pubDate"))
+        dur = _parse_itunes_duration(_child_text(item, f"{{{ITUNES_NS}}}duration"))
+        desc = _clean_html(_child_text(item, f"{{{ITUNES_NS}}}summary", "description"))[:400]
+        guid = _child_text(item, "guid") or media_url
+        ep_img = ""
+        ep_it_img = item.find(f"{{{ITUNES_NS}}}image")
+        if ep_it_img is not None and ep_it_img.attrib.get("href"):
+            ep_img = ep_it_img.attrib["href"].strip()
+        episodes.append(PodcastEpisode(
+            title=title,
+            audio_url=media_url,
+            mime_type=mime,
+            published=pub,
+            duration_s=dur,
+            description=desc,
+            guid=guid,
+            image_url=ep_img or cover_url,
+            is_video=is_video,
+        ))
+        if len(episodes) >= limit:
+            break
+
+    return PodcastFeed(
+        title=show_title,
+        author=show_author,
+        feed_url=feed_url,
+        cover_url=cover_url,
+        episodes=tuple(episodes),
+    )
+
+
+def fetch_feed(url, *, limit=60):
+    url = _validate_http_url(url)
+    xml_bytes = _http_read(url, accept="application/rss+xml, application/xml, text/xml, */*", max_bytes=MAX_FEED_BYTES)
+    return parse_feed_xml(xml_bytes, feed_url=url, limit=limit)
+
+
+def download_cover(url):
+    if not url:
+        return None
+    try:
+        data = _http_read(url, accept="image/*", max_bytes=MAX_COVER_BYTES)
+        cover_size(data)
+        return data
+    except Exception:
+        return None
+
+
+def _episode_suffix(episode):
+    path_suffix = Path(urlparse(episode.audio_url).path).suffix.lower()
+    if path_suffix in (".mp3", ".m4a", ".mp4", ".m4v", ".wav", ".flac", ".aac", ".mov"):
+        return ".m4a" if path_suffix == ".aac" else path_suffix
+    if "mpeg" in episode.mime_type or "mp3" in episode.mime_type:
+        return ".mp3"
+    if "video" in episode.mime_type:
+        return ".mp4"
+    if "mp4" in episode.mime_type or "m4a" in episode.mime_type or "aac" in episode.mime_type:
+        return ".m4a"
+    return ".mp4" if episode.is_video else ".mp3"
+
+
+def download_episode(episode, dest_dir, *, index=1, total=1, report=None, cancelled=None):
+    """Download one podcast episode audio/video enclosure to dest_dir with optional progress callback."""
+    url = _validate_http_url(episode.audio_url)
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", episode.title)[:80].strip(" .") or f"episode-{index}"
+    suffix = _episode_suffix(episode)
+    dest = dest_dir / f"{index:02d} - {safe}{suffix}"
+    req = Request(url, headers={"User-Agent": _user_agent()})
+    with urlopen(req, timeout=DOWNLOAD_TIMEOUT, context=updates._ssl_context()) as resp:
+        header_len = resp.headers.get("Content-Length")
+        expected = int(header_len) if header_len and header_len.isdigit() else 0
+        if expected > MAX_EPISODE_BYTES:
+            raise ValueError("该期播客文件超过 512 MB 上限。")
+        written = 0
+        last_mark = -1
+        with dest.open("wb") as out:
+            while True:
+                if cancelled and cancelled():
+                    out.close()
+                    dest.unlink(missing_ok=True)
+                    return None
+                chunk = resp.read(128 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_EPISODE_BYTES:
+                    out.close()
+                    dest.unlink(missing_ok=True)
+                    raise ValueError("该期播客文件超过 512 MB 上限。")
+                out.write(chunk)
+                if report:
+                    if expected:
+                        pct = min(100, int(written * 100 / expected))
+                        if pct != last_mark and (pct == 100 or pct - last_mark >= 5):
+                            last_mark = pct
+                            report(f"下载播客 {index}/{total} · {episode.title} · {pct}%")
+                    elif written // (1024 * 1024) != last_mark:
+                        last_mark = written // (1024 * 1024)
+                        report(f"下载播客 {index}/{total} · {episode.title}（{written / 2**20:.1f} MB）")
+    if not written:
+        dest.unlink(missing_ok=True)
+        raise ValueError(f"播客音频下载为空：{episode.title}")
+    return dest

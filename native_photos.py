@@ -1,0 +1,505 @@
+"""Read, add, organize, export and delete native iPod Photos (Photos/Photo Database + Thumbs + Full Resolution)."""
+
+from dataclasses import replace
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import time
+from uuid import uuid4
+
+from PIL import Image, ImageOps
+
+import cpuarch
+import diagnostics
+import system
+cpuarch.import_wasmtime()
+from iPodDB.library import (
+    FileDependency,
+    IPodPhotoAlbumDetails,
+    Photo,
+    PhotoAlbum,
+    PhotoAlbumKind,
+    PhotoFileFormat,
+    PhotoLibrary,
+    PhotoPixelFormat,
+    PhotoPixels,
+    PhotoRepresentation,
+    PhotoRepresentationKind,
+    PhotoThumbnailFormat,
+    PreparedPhoto,
+    SourceFile,
+    WriteResources,
+    content_sha256,
+    encode_photo_thumbnail,
+    select_photo_thumbnail,
+)
+from library import MAX_DB, STAGE, fingerprint, inside, write_file
+from native_covers import CLASSIC
+from transfer import backup_bytes, device_lock
+
+PHOTO_DB = "Photos/Photo Database"
+PHOTO_THUMBS = "Photos/Thumbs"
+PHOTO_ORIGINALS = "Photos/Full Resolution"
+PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+PHOTO_FILETYPES = [("图片文件", "*.jpg *.jpeg *.png *.webp *.bmp")]
+_OWNED_ORIGINAL = re.compile(r"Photos/Full Resolution/CD[0-9A-F]{12}\.jpg", re.I)
+_MAX_PHOTO_SHARD = 250 * 1024 * 1024
+
+
+def photo_layout(device):
+    """Artwork capability block containing photo_formats for this iPod, or None when unsupported."""
+    if getattr(device, "shuffle_version", 0):
+        return None
+    player = device.profile
+    if player is not None:
+        art = player.capabilities.artwork
+        return art if getattr(art, "photo_formats", ()) else None
+    return CLASSIC
+
+
+def photo_formats(artwork):
+    if artwork is None:
+        return ()
+    return tuple(
+        PhotoThumbnailFormat(f.format_id, f.width, f.height, f.row_bytes, PhotoPixelFormat(f.pixel_format.value))
+        for f in artwork.photo_formats
+    )
+
+
+def load_photo_library(device):
+    """Return (library_with_photos, PhotoLibrary). When no Photo Database exists yet, returns an empty PhotoLibrary."""
+    db_path = inside(device.root, PHOTO_DB)
+    if not db_path.is_file():
+        return device.library, PhotoLibrary()
+    size = db_path.stat().st_size
+    if not 0 < size <= MAX_DB:
+        raise ValueError("现有 Photo Database 的大小无效。")
+    raw = db_path.read_bytes()
+    lib = device.library.with_photos(raw)
+    return lib, lib.snapshot.photos or PhotoLibrary()
+
+
+def load_photo_thumbnail(root, photo, formats, target_px=160):
+    """Decode one stored iPod photo thumbnail into a PIL RGB Image, or None if unreadable."""
+    read = select_photo_thumbnail(photo, formats, target_px)
+    if read is None:
+        return None
+    path = inside(root, read.relative_path)
+    if not path.is_file():
+        return None
+    with path.open("rb") as stream:
+        stream.seek(read.offset)
+        payload = stream.read(read.length)
+    if len(payload) != read.length:
+        return None
+    pixels = read.decode(payload)
+    return Image.frombytes("RGB", (pixels.width, pixels.height), pixels.rgb888)
+
+
+def _photo_target(device, artwork):
+    formats = photo_formats(artwork)
+    return replace(
+        device.write_target(),
+        photo_formats=formats,
+        photos_root_value=getattr(artwork, "photos_root_value", 6) or 6,
+        include_auxiliary_image_records=getattr(artwork, "include_auxiliary_image_records", True),
+    )
+
+
+def _prepare_rgb_and_jpeg(path):
+    """Open, EXIF-orient and convert a local image to RGB + verified JPEG bytes."""
+    path = Path(path).resolve(strict=True)
+    if path.suffix.lower() not in PHOTO_EXTENSIONS:
+        raise ValueError(f"不支持的照片格式：{path.name}")
+    if path.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError(f"照片文件超过 64 MB：{path.name}")
+    with Image.open(path) as raw_img:
+        if raw_img.width * raw_img.height > 32 * 1024 * 1024:
+            raise ValueError(f"照片超过 3200 万像素：{path.name}")
+        img = ImageOps.exif_transpose(raw_img)
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+        else:
+            rgb = img.convert("RGB")
+    # Fit huge originals within 4096px max edge so JPEG fits iPod Full Resolution cleanly and fast.
+    if max(rgb.width, rgb.height) > 4096:
+        rgb.thumbnail((4096, 4096), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=92, optimize=True)
+    jpeg = buf.getvalue()
+    return rgb, jpeg
+
+
+def _fit_thumbnail_pixels(rgb, fmt):
+    """Scale RGB image to fit fmt.width x fmt.height preserving aspect ratio, returning (PhotoPixels, hp, vp)."""
+    scale = min(fmt.width / rgb.width, fmt.height / rgb.height)
+    vis_w = max(1, min(fmt.width, round(rgb.width * scale)))
+    vis_h = max(1, min(fmt.height, round(rgb.height * scale)))
+    # Symmetric padding requires (fmt.width - vis_w) and (fmt.height - vis_h) to be even so
+    # fmt.width - 2 * hp == vis_w exactly!
+    if (fmt.width - vis_w) % 2:
+        vis_w = vis_w - 1 if vis_w > 1 else min(fmt.width, vis_w + 1)
+    if (fmt.height - vis_h) % 2:
+        vis_h = vis_h - 1 if vis_h > 1 else min(fmt.height, vis_h + 1)
+    hp = (fmt.width - vis_w) // 2
+    vp = (fmt.height - vis_h) // 2
+    resized = rgb.resize((vis_w, vis_h), Image.Resampling.LANCZOS)
+    return PhotoPixels(vis_w, vis_h, resized.tobytes()), hp, vp
+
+
+def _validate_album_name(photo_lib, name, *, album_id=None):
+    cleaned = (name or "").strip()
+    if not cleaned or len(cleaned) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        raise ValueError("请输入 1 至 128 个字符的相册名称。")
+    if any(a.album_id != album_id and a.kind is PhotoAlbumKind.ALBUM and a.name.casefold() == cleaned.casefold()
+           for a in photo_lib.albums):
+        raise ValueError("同名相册已存在，请选择其他名称。")
+    return cleaned
+
+
+def _existing_shard(root, format_id):
+    """Return the highest-numbered existing Photos/Thumbs/F<fid>_<n>.ithmb relative path and bytes, or None."""
+    thumbs = inside(root, PHOTO_THUMBS)
+    if not thumbs.is_dir():
+        return None, 0, b""
+    pattern = re.compile(rf"F{format_id}_([1-9][0-9]*)\.ithmb$", re.I)
+    best_num = 0
+    best_path = None
+    for entry in thumbs.iterdir():
+        if not entry.is_file() or system.junk_file(entry.name):
+            continue
+        match = pattern.fullmatch(entry.name)
+        if match:
+            num = int(match[1])
+            if num > best_num:
+                best_num = num
+                best_path = entry
+    if best_path is None:
+        return None, 0, b""
+    rel = f"{PHOTO_THUMBS}/{best_path.name}"
+    return rel, best_num, best_path.read_bytes()
+
+
+def _publish_photo_files(device, backups, old_db_bytes, new_db_bytes, file_writes, *, orphan_originals=()):
+    """Back up existing Photo Database to PC, then atomically write media/thumbs followed by Photo Database."""
+    if Path(backups).resolve().is_relative_to(device.root):
+        raise ValueError("照片库备份必须存放在电脑上。")
+    if old_db_bytes is not None:
+        old_sha = content_sha256(old_db_bytes)
+        backup_dir = Path(backups) / device.backup_key / "Photos"
+        backup_bytes(backup_dir / f"Photo Database-{old_sha}", old_db_bytes, old_sha)
+    stage_dir = inside(device.root, STAGE)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    part = stage_dir / "photo.part"
+    try:
+        for rel, data in file_writes.items():
+            dest = inside(device.root, rel)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            part.unlink(missing_ok=True)
+            write_file(part, data)
+            if fingerprint(part) != content_sha256(data):
+                raise OSError(f"照片文件写入前未通过校验：{dest.name}")
+            os.replace(part, dest)
+        db_dest = inside(device.root, PHOTO_DB)
+        db_dest.parent.mkdir(parents=True, exist_ok=True)
+        part.unlink(missing_ok=True)
+        write_file(part, new_db_bytes)
+        if fingerprint(part) != content_sha256(new_db_bytes):
+            raise OSError("Photo Database 写入前未通过校验。")
+        os.replace(part, db_dest)
+    finally:
+        part.unlink(missing_ok=True)
+        try:
+            stage_dir.rmdir()
+        except OSError:
+            pass
+    for rel in orphan_originals:
+        if _OWNED_ORIGINAL.fullmatch(rel):
+            try:
+                inside(device.root, rel).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, new_album_name=None):
+    """Import local image files into the iPod's native Photo Database + Thumbs + Full Resolution."""
+    artwork = photo_layout(device)
+    if artwork is None:
+        raise ValueError("当前连接的 iPod 机型不支持照片功能。")
+    formats = photo_formats(artwork)
+    if not formats:
+        raise ValueError("当前机型未声明受支持的照片缩略图格式。")
+    source_paths = [Path(p).resolve(strict=True) for p in paths]
+    if not source_paths:
+        return 0
+    if album_id is not None and new_album_name is not None:
+        raise ValueError("请只选择一个目标相册或新建一个相册。")
+
+    with device_lock(device):
+        db_path = inside(device.root, PHOTO_DB)
+        old_db = db_path.read_bytes() if db_path.is_file() else None
+        lib, existing = load_photo_library(device)
+        if new_album_name is not None:
+            new_album_name = _validate_album_name(existing, new_album_name)
+        elif album_id is not None and not any(a.album_id == album_id and a.kind is PhotoAlbumKind.ALBUM for a in existing.albums):
+            raise ValueError("所选相册不存在，请刷新后重试。")
+
+        # Load current shard tails per thumbnail format so new thumbnails append cleanly.
+        shards = {}  # format_id -> [rel_path, shard_num, bytearray, prefix_dep_or_None]
+        for fmt in formats:
+            rel, num, raw = _existing_shard(device.root, fmt.format_id)
+            if rel is not None and raw and len(raw) < _MAX_PHOTO_SHARD:
+                prefix_dep = FileDependency(rel, len(raw), content_sha256(raw))
+                shards[fmt.format_id] = [rel, num, bytearray(raw), prefix_dep]
+            else:
+                next_num = num + 1
+                new_rel = f"{PHOTO_THUMBS}/F{fmt.format_id}_{next_num}.ithmb"
+                shards[fmt.format_id] = [new_rel, next_num, bytearray(), None]
+
+        next_photo_id = max((p.photo_id for p in existing.photos), default=99) + 1
+        now = int(time.time())
+        new_photos = []
+        raw_originals = {}  # rel_path -> bytes
+        declared_formats = {f.format_id: f for f in existing.formats}
+        pending_records = []  # (photo, orig_rel, used_shard_rels)
+
+        for idx, path in enumerate(source_paths, 1):
+            report(f"处理照片 {idx}/{len(source_paths)} · {path.name}")
+            rgb, jpeg = _prepare_rgb_and_jpeg(path)
+            orig_rel = f"{PHOTO_ORIGINALS}/CD{uuid4().hex[:12].upper()}.jpg"
+            raw_originals[orig_rel] = jpeg
+            reps = [
+                PhotoRepresentation(
+                    kind=PhotoRepresentationKind.FULL_RESOLUTION,
+                    format_id=1,
+                    relative_path=orig_rel,
+                    offset=0,
+                    size_bytes=len(jpeg),
+                    width=rgb.width,
+                    height=rgb.height,
+                )
+            ]
+            used_shard_fids = []
+            for fmt in formats:
+                pixels, hp, vp = _fit_thumbnail_pixels(rgb, fmt)
+                encoded = encode_photo_thumbnail(pixels, fmt, horizontal_padding=hp, vertical_padding=vp)
+                state = shards[fmt.format_id]
+                if len(state[2]) + len(encoded) > _MAX_PHOTO_SHARD and len(state[2]) > 0:
+                    # Roll to a new shard if current shard would exceed limit.
+                    next_num = state[1] + 1
+                    new_rel = f"{PHOTO_THUMBS}/F{fmt.format_id}_{next_num}.ithmb"
+                    shards[fmt.format_id] = state = [new_rel, next_num, bytearray(), None]
+                offset = len(state[2])
+                state[2].extend(encoded)
+                used_shard_fids.append((fmt.format_id, state[0]))
+                reps.append(
+                    PhotoRepresentation(
+                        kind=PhotoRepresentationKind.THUMBNAIL,
+                        format_id=fmt.format_id,
+                        relative_path=state[0],
+                        offset=offset,
+                        size_bytes=len(encoded),
+                        width=fmt.width - hp,
+                        height=fmt.height - vp,
+                        horizontal_padding=hp,
+                        vertical_padding=vp,
+                    )
+                )
+                if fmt.format_id not in declared_formats:
+                    declared_formats[fmt.format_id] = PhotoFileFormat(fmt.format_id, len(encoded))
+            mtime = int(path.stat().st_mtime)
+            photo = Photo(
+                photo_id=next_photo_id,
+                original_date=mtime or now,
+                taken_date=mtime or now,
+                source_size_bytes=len(jpeg),
+                representations=tuple(reps),
+            )
+            next_photo_id += 1
+            new_photos.append(photo)
+            pending_records.append((photo, orig_rel, used_shard_fids))
+
+        # Build shared SourceFile objects for final thumbnail shard contents.
+        shard_sources = {}  # rel_path -> (SourceFile, prefix_dep_or_None)
+        file_writes = dict(raw_originals)
+        for fid, (rel, _, buf, prefix_dep) in shards.items():
+            data = bytes(buf)
+            if not data:
+                continue
+            dep = FileDependency(rel, len(data), content_sha256(data))
+            shard_sources[rel] = (SourceFile(dep, data), prefix_dep)
+            file_writes[rel] = data
+
+        prepared_assets = []
+        for photo, orig_rel, used_fids in pending_records:
+            orig_bytes = raw_originals[orig_rel]
+            orig_dep = FileDependency(orig_rel, len(orig_bytes), content_sha256(orig_bytes))
+            files = [SourceFile(orig_dep, orig_bytes)]
+            prefixes = []
+            seen_rels = {orig_rel}
+            for _, srel in used_fids:
+                if srel in seen_rels:
+                    continue
+                seen_rels.add(srel)
+                sf, pref = shard_sources[srel]
+                files.append(sf)
+                if pref is not None:
+                    prefixes.append(pref)
+            prepared_assets.append(PreparedPhoto(photo, tuple(files), file_prefixes=tuple(prefixes)))
+
+        # Update Master album + optional target/new PhotoAlbum.
+        all_photos = existing.photos + tuple(new_photos)
+        new_ids = tuple(p.photo_id for p in new_photos)
+        albums = list(existing.albums)
+        master_idx = next((i for i, a in enumerate(albums) if a.kind is PhotoAlbumKind.MASTER), None)
+        if master_idx is None:
+            albums.insert(0, PhotoAlbum(
+                album_id=1, name="Photo Library", photo_ids=tuple(p.photo_id for p in all_photos),
+                kind=PhotoAlbumKind.MASTER, ipod=IPodPhotoAlbumDetails(album_type=1),
+            ))
+        else:
+            m = albums[master_idx]
+            albums[master_idx] = replace(m, photo_ids=m.photo_ids + new_ids)
+
+        if new_album_name is not None:
+            next_alb_id = max((a.album_id for a in albums), default=1) + 1
+            creation_type = getattr(artwork, "photo_album_creation_type", 2) or 2
+            albums.append(PhotoAlbum(
+                album_id=next_alb_id, name=new_album_name, photo_ids=new_ids,
+                kind=PhotoAlbumKind.ALBUM, ipod=IPodPhotoAlbumDetails(album_type=creation_type),
+            ))
+        elif album_id is not None:
+            albums = [replace(a, photo_ids=a.photo_ids + new_ids) if a.album_id == album_id else a for a in albums]
+
+        desired_photos = PhotoLibrary(
+            photos=all_photos,
+            albums=tuple(albums),
+            formats=tuple(declared_formats.values()),
+        )
+        report("核对并写入 iPod 照片库…")
+        target = _photo_target(device, artwork)
+        desired_snap = replace(lib.snapshot, photos=desired_photos)
+        draft = lib.begin_draft(desired_snap)
+        plan = lib.analyze(draft, target)
+        result = lib.prepare(plan, WriteResources(photos=tuple(prepared_assets), pending_playback_sidecars=False))
+        if result.prepared is None or result.prepared.photos is None:
+            raise ValueError("照片库未通过写入检查。\n" + "\n".join(i.message for i in result.issues[:4]))
+
+        _publish_photo_files(device, backups, old_db, result.prepared.photos, file_writes)
+        return len(new_photos)
+
+
+def _commit_photo_edit(device, backups, mutator, *, delete_omissions=False, orphan_originals=()):
+    artwork = photo_layout(device)
+    if artwork is None:
+        raise ValueError("当前连接的 iPod 机型不支持照片功能。")
+    with device_lock(device):
+        db_path = inside(device.root, PHOTO_DB)
+        old_db = db_path.read_bytes() if db_path.is_file() else None
+        lib, existing = load_photo_library(device)
+        desired_photos, orphans = mutator(existing, artwork)
+        target = _photo_target(device, artwork)
+        desired_snap = replace(lib.snapshot, photos=desired_photos)
+        draft = lib.begin_draft(desired_snap, delete_omissions=delete_omissions)
+        plan = lib.analyze(draft, target)
+        result = lib.prepare(plan, WriteResources(pending_playback_sidecars=False))
+        if result.prepared is None or result.prepared.photos is None:
+            raise ValueError("照片库未通过写入检查。\n" + "\n".join(i.message for i in result.issues[:4]))
+        _publish_photo_files(device, backups, old_db, result.prepared.photos, {}, orphan_originals=(*orphan_originals, *orphans))
+
+
+def create_photo_album(device, name, backups, *, photo_ids=()):
+    def edit(existing, artwork):
+        cleaned = _validate_album_name(existing, name)
+        albums = list(existing.albums)
+        if not any(a.kind is PhotoAlbumKind.MASTER for a in albums):
+            albums.insert(0, PhotoAlbum(
+                album_id=1, name="Photo Library", photo_ids=tuple(p.photo_id for p in existing.photos),
+                kind=PhotoAlbumKind.MASTER, ipod=IPodPhotoAlbumDetails(album_type=1),
+            ))
+        valid = {p.photo_id for p in existing.photos}
+        members = tuple(dict.fromkeys(pid for pid in photo_ids if pid in valid))
+        next_id = max((a.album_id for a in albums), default=1) + 1
+        creation_type = getattr(artwork, "photo_album_creation_type", 2) or 2
+        albums.append(PhotoAlbum(
+            album_id=next_id, name=cleaned, photo_ids=members,
+            kind=PhotoAlbumKind.ALBUM, ipod=IPodPhotoAlbumDetails(album_type=creation_type),
+        ))
+        return replace(existing, albums=tuple(albums)), ()
+    _commit_photo_edit(device, backups, edit)
+
+
+def rename_photo_album(device, album_id, name, backups):
+    def edit(existing, _):
+        target_alb = next((a for a in existing.albums if a.album_id == album_id and a.kind is PhotoAlbumKind.ALBUM), None)
+        if target_alb is None:
+            raise ValueError("请选择可重命名的照片相册。")
+        cleaned = _validate_album_name(existing, name, album_id=album_id)
+        albums = tuple(replace(a, name=cleaned) if a.album_id == album_id else a for a in existing.albums)
+        return replace(existing, albums=albums), ()
+    _commit_photo_edit(device, backups, edit)
+
+
+def delete_photo_album(device, album_id, backups):
+    def edit(existing, _):
+        target_alb = next((a for a in existing.albums if a.album_id == album_id and a.kind is PhotoAlbumKind.ALBUM), None)
+        if target_alb is None:
+            raise ValueError("无法删除照片总库，请选择普通相册。")
+        albums = tuple(a for a in existing.albums if a.album_id != album_id)
+        return replace(existing, albums=albums), ()
+    _commit_photo_edit(device, backups, edit, delete_omissions=True)
+
+
+def delete_photos(device, photo_ids, backups):
+    remove_set = set(photo_ids)
+    if not remove_set:
+        return
+    def edit(existing, _):
+        if not remove_set <= {p.photo_id for p in existing.photos}:
+            raise ValueError("选中的部分照片已不在当前照片库中，请刷新后重试。")
+        kept = tuple(p for p in existing.photos if p.photo_id not in remove_set)
+        kept_paths = {rep.relative_path.casefold() for p in kept for rep in p.representations}
+        orphans = [
+            rep.relative_path
+            for p in existing.photos if p.photo_id in remove_set
+            for rep in p.representations
+            if rep.kind is PhotoRepresentationKind.FULL_RESOLUTION and rep.relative_path.casefold() not in kept_paths
+        ]
+        albums = tuple(
+            replace(a, photo_ids=tuple(pid for pid in a.photo_ids if pid not in remove_set))
+            for a in existing.albums
+        )
+        return replace(existing, photos=kept, albums=albums), orphans
+    _commit_photo_edit(device, backups, edit, delete_omissions=True)
+
+
+def export_photos(device, photos, directory, report=lambda _: None):
+    """Export selected iPod photos (original Full Resolution JPEG if present, else largest thumbnail PNG)."""
+    directory = Path(directory).resolve(strict=True)
+    if directory.is_relative_to(device.root) or not directory.is_dir():
+        raise ValueError("请选择电脑上的导出文件夹。")
+    artwork = photo_layout(device)
+    formats = photo_formats(artwork)
+    exported = 0
+    for idx, photo in enumerate(photos, 1):
+        report(f"导出照片 {idx}/{len(photos)} · #{photo.photo_id}")
+        orig = next((r for r in photo.representations if r.kind is PhotoRepresentationKind.FULL_RESOLUTION), None)
+        if orig is not None:
+            src = inside(device.root, orig.relative_path)
+            if src.is_file():
+                dest = directory / f"iPod_Photo_{photo.photo_id}{src.suffix.lower() or '.jpg'}"
+                if not dest.exists():
+                    dest.write_bytes(src.read_bytes())
+                    exported += 1
+                continue
+        img = load_photo_thumbnail(device.root, photo, formats, target_px=2048)
+        if img is not None:
+            dest = directory / f"iPod_Photo_{photo.photo_id}.png"
+            if not dest.exists():
+                img.save(dest, format="PNG")
+                exported += 1
+    return exported

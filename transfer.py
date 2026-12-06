@@ -19,13 +19,14 @@ import system
 cpuarch.import_wasmtime()
 from iPodDB.library import IPodLibrary, WriteResources
 from library import (CDB, DB, MUSIC, PLAY_COUNTS, SD, SQLITE_DIR, SQLITE_NAMES, STAGE, delete_playlist,
-                     fingerprint, inside, is_music, playlist_edit, prepared_database, read_sqlite_sources,
-                     select_additions, validate_playlist_name, with_listening, without_music, write_file)
+                     fingerprint, inside, is_managed_media, is_music, is_podcast, is_video, playlist_edit,
+                     prepared_database, read_sqlite_sources, select_additions, validate_playlist_name,
+                     with_listening, without_music, without_tracks, write_file)
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, prepare_covers, publish_covers, settle_covers
 from removal import (GENIUS, checked_receipt, genius_source, merge_receipt, quarantine, removal_receipt,
                      settle_removal)
 
-NEW_FILE = re.compile(r"iPod_Control/Music/F\d{2}/CD[0-9A-F]{12}\.(?:mp3|m4a|wav)", re.I)
+NEW_FILE = re.compile(r"iPod_Control/Music/F\d{2}/CD[0-9A-F]{12}\.(?:mp3|m4a|wav|m4v)", re.I)
 ALLOWED_EXTRAS = {SD, *(f"{SQLITE_DIR}/{name}" for name in SQLITE_NAMES)}
 
 
@@ -199,7 +200,7 @@ def recover_interrupted(device, backups=None):
 
 def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_playlist_id, playlist_id,
                     new_playlist_name, repair_covers, reviewed, ratings, cover_mode=DEFAULT_COVER_MODE,
-                    custom_covers=None):
+                    custom_covers=None, reviewed_items=(), remove_music_only=True):
     """Build the target library snapshot, optional artwork/Genius/SQLite/iTunesSD updates and final DB."""
     counts = None
     if ratings:
@@ -221,10 +222,10 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
             pass
     before = device.library.snapshot
     if removed:
-        desired = without_music(before, removed)
+        desired = without_tracks(before, removed, music_only=remove_music_only)
     if delete_playlist_id is not None:
         desired = delete_playlist(before, delete_playlist_id)
-    additions, skipped, track_ids = select_additions(device, ready, report) if ready else ([], 0, ())
+    additions, skipped, track_ids = select_additions(device, ready, report, reviewed_items=reviewed_items) if ready else ([], 0, ())
     if reviewed:
         for song in reviewed.values():
             song.check_source()
@@ -235,7 +236,7 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
     if playlist_id is not None or new_playlist_name is not None:
         desired = playlist_edit(desired, track_ids, playlist_id=playlist_id, name=new_playlist_name)
     paths = ({t.track_id: inside(device.root, t.metadata.location) for t in before.tracks
-              if is_music(t) and t.metadata.location} if repair_covers
+              if is_managed_media(t) and t.metadata.location} if repair_covers
              else dict(zip(track_ids, ready, strict=True)))
     sqlite_sources = read_sqlite_sources(device)
     cover_kwargs = {"sqlite_sources": sqlite_sources} if sqlite_sources else {}
@@ -246,7 +247,7 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
     covers, missing = prepare_covers(device, additions, desired, paths, stack, report, **cover_kwargs)
     if not covers and not additions and (desired is None or desired == before):
         return None, (0, missing if (repair_covers or custom_covers) else skipped, None)
-    report("生成曲库并核对原有歌曲、播放列表及设备校验值…")
+    report("生成曲库并核对原有曲目、播放列表及设备校验值…")
     genius = None
     sqlite_set = None
     after_snapshot = None
@@ -363,7 +364,12 @@ def _commit_stage(device, backups, database, new_hash, backup, plan, receipt, ad
         if receipt is not None:
             quarantine(device, receipt, report)
         for idx, item in enumerate(additions, 1):
-            report(f"复制并校验 {idx}/{len(additions)} · {item.track.title}")
+            if is_video(item.track):
+                report(f"正在写入视频 {idx}/{len(additions)} · {item.track.title}")
+            elif is_podcast(item.track):
+                report(f"正在写入播客 {idx}/{len(additions)} · {item.track.title}")
+            else:
+                report(f"复制并校验 {idx}/{len(additions)} · {item.track.title}")
             temp = _stage_file(device, "media.part")
             with item.source.open("rb") as source, temp.open("xb") as out:
                 shutil.copyfileobj(source, out, 1024 * 1024)
@@ -400,7 +406,7 @@ def _commit_stage(device, backups, database, new_hash, backup, plan, receipt, ad
             raise OSError(f"{exc}\n恢复记录已保留。重新连接后点「恢复中断操作」。\n{recovery_error}") from exc
         raise
     if removed:
-        report("曲库已提交，正在更新播放记录并释放音频空间…")
+        report("曲库已提交，正在更新播放记录并释放存储空间…")
     try:
         recover(device, backups)
     except (OSError, ValueError) as exc:
@@ -409,7 +415,7 @@ def _commit_stage(device, backups, database, new_hash, backup, plan, receipt, ad
 
 def transfer(device, files, backups, report=lambda _: None, *, desired=None, remove_ids=(),
              formats=None, playlist_id=None, new_playlist_name=None, delete_playlist_id=None, repair_covers=False, reviewed=None,
-             ratings=None, cover_mode=DEFAULT_COVER_MODE, custom_covers=None):
+             ratings=None, cover_mode=DEFAULT_COVER_MODE, custom_covers=None, remove_music_only=True):
     """ratings maps track ids to a new rating from 0 to 100, in steps of 20 for whole stars."""
     if cover_mode not in COVER_MODES:
         raise ValueError("不支持的封面填充方式。")
@@ -425,7 +431,10 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
         raise ValueError("设备处于只读状态。")
     if new_playlist_name is not None:
         validate_playlist_name(device.library.snapshot, new_playlist_name)
-    with prepared_files(files, formats, device.root, report, reviewed=reviewed, allow_alac=device.supports_alac) as ready, \
+    ordered_files = tuple(files)
+    reviewed_items = tuple(reviewed[item] for item in ordered_files) if reviewed else ()
+    with prepared_files(ordered_files, formats, device.root, report, reviewed=reviewed,
+                        allow_alac=device.supports_alac, video_profile=device.video_profile) as ready, \
             device_lock(device) as release_database, ExitStack() as stack:
         recover(device, backups)
         prepared, noop = _prepare_commit(
@@ -433,7 +442,8 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
             delete_playlist_id=delete_playlist_id, playlist_id=playlist_id,
             new_playlist_name=new_playlist_name, repair_covers=repair_covers,
             reviewed=reviewed, ratings=ratings, cover_mode=cover_mode,
-            custom_covers=custom_covers,
+            custom_covers=custom_covers, reviewed_items=reviewed_items,
+            remove_music_only=remove_music_only,
         )
         if noop is not None:
             return noop

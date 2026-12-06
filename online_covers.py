@@ -66,10 +66,13 @@ class AlbumCandidate:
     thumb_url: str = ""
     cover_url: str = ""
     score: float = 0.0
+    track_name: str = ""
 
     @property
     def summary(self):
         parts = [self.artist] if self.artist else []
+        if self.track_name and _norm(self.track_name) != _norm(self.album):
+            parts.append(f"含曲目「{self.track_name}」")
         if self.year:
             parts.append(self.year)
         if self.track_count:
@@ -191,6 +194,7 @@ def _search_itunes(query, *, country, entity, limit=8):
         if not year.isdigit():
             year = ""
         count = int(item.get("trackCount") or 0)
+        track_name = (item.get("trackName") or "").strip() if entity == "song" else ""
         # Keep the search engine's own relevance order as a small tie-breaker.
         results.append((rank, AlbumCandidate(
             source="Apple Music",
@@ -200,6 +204,7 @@ def _search_itunes(query, *, country, entity, limit=8):
             track_count=count,
             thumb_url=thumb_url,
             cover_url=cover_url,
+            track_name=track_name,
         )))
     return results
 
@@ -227,6 +232,35 @@ def _search_deezer(query, *, limit=8):
             track_count=count,
             thumb_url=thumb_url,
             cover_url=cover_url,
+        )))
+    return results
+
+
+def _search_deezer_tracks(query, *, limit=8):
+    url = "https://api.deezer.com/search/track?" + urlencode({"q": query, "limit": str(limit)})
+    raw, _ = _http_get(url, timeout=REQUEST_TIMEOUT)
+    payload = json.loads(raw.decode("utf-8", "replace"))
+    results = []
+    for rank, item in enumerate(payload.get("data", ())):
+        alb = item.get("album") or {}
+        cover_url = alb.get("cover_xl") or alb.get("cover_big") or alb.get("cover_medium") or ""
+        thumb_url = alb.get("cover_medium") or alb.get("cover_big") or cover_url
+        if not cover_url or not _allowed_image_url(cover_url):
+            continue
+        track_name = (item.get("title") or "").strip()
+        album = (alb.get("title") or track_name).strip()
+        artist = ((item.get("artist") or {}).get("name") or "").strip()
+        if not album:
+            continue
+        results.append((rank, AlbumCandidate(
+            source="Deezer",
+            album=album,
+            artist=artist,
+            year="",
+            track_count=0,
+            thumb_url=thumb_url,
+            cover_url=cover_url,
+            track_name=track_name,
         )))
     return results
 
@@ -289,6 +323,7 @@ def _score_candidate(candidate, rank, *, query, artist="", album="", title=""):
     t_norm = _norm(title)
     cand_alb = _norm(candidate.album)
     cand_art = _norm(candidate.artist)
+    cand_track = _norm(candidate.track_name)
     combined = cand_art + cand_alb
 
     if a_norm and alb_norm:
@@ -296,9 +331,24 @@ def _score_candidate(candidate, rank, *, query, artist="", album="", title=""):
     elif alb_norm:
         score = 78.0 * _similarity(alb_norm, cand_alb) + 10.0 * _similarity(q_norm, combined)
     elif a_norm and t_norm:
-        score = 48.0 * _similarity(a_norm, cand_art) + 34.0 * _similarity(t_norm, cand_alb)
+        if cand_track:
+            score = 46.0 * _similarity(t_norm, cand_track) + 42.0 * _similarity(a_norm, cand_art)
+        else:
+            score = 48.0 * _similarity(a_norm, cand_art) + 34.0 * _similarity(t_norm, cand_alb)
+    elif t_norm and cand_track:
+        score = 84.0 * _similarity(t_norm, cand_track)
     else:
         score = 78.0 * max(_similarity(q_norm, combined), _similarity(q_norm, cand_alb))
+
+    # When both album and song title were entered, let a strong track-name match rescue noisy album tags.
+    if t_norm and cand_track:
+        track_sim = _similarity(t_norm, cand_track)
+        if alb_norm:
+            track_score = (46.0 * track_sim + 40.0 * _similarity(a_norm, cand_art)) if a_norm else 80.0 * track_sim
+            if track_sim >= 0.75:
+                score = max(score, track_score)
+            else:
+                score += 8.0 * track_sim
 
     # Catalog search-engine relevance rank bonus (helps cross-script matches like 简/繁 or zh/en).
     score += max(0.0, 14.0 - rank * 2.0)
@@ -306,8 +356,8 @@ def _score_candidate(candidate, rank, *, query, artist="", album="", title=""):
         score += 5.0
 
     # Penalize tribute/karaoke spam (and lightly de-prioritize live recordings) unless explicitly requested.
-    low_query = query.casefold()
-    low_cand = f"{candidate.artist} {candidate.album}".casefold()
+    low_query = f"{query} {artist} {album} {title}".casefold()
+    low_cand = f"{candidate.artist} {candidate.album} {candidate.track_name}".casefold()
     if any(word in low_cand and word not in low_query for word in _SPAM_WORDS):
         score -= 38.0
     if any(word in low_cand and word not in low_query for word in _LIVE_WORDS):
@@ -315,23 +365,28 @@ def _score_candidate(candidate, rank, *, query, artist="", album="", title=""):
     return round(max(0.0, min(score, 100.0)), 1)
 
 
-def search_albums(query, *, artist="", album="", title="", limit=10):
+def search_albums(query="", *, artist="", album="", title="", limit=10, include_songs=False):
     """Query Apple Music (iTunes), Deezer and fallback MusicBrainz for matching album covers and metadata."""
     cleaned = clean_text(query) or default_query(artist, album, title)
-    if not cleaned:
+    clean_title = clean_text(title, strip_track=True)
+    song_query = default_query(artist, "", clean_title) if clean_title else ""
+    if not cleaned and not song_query:
         return []
-    has_kana = bool(_KANA.search(cleaned))
-    has_cjk = bool(_CJK.search(cleaned))
+    primary = cleaned or song_query
+    has_kana = bool(_KANA.search(primary + " " + song_query))
+    has_cjk = bool(_CJK.search(primary + " " + song_query))
     countries = ("jp", "hk") if has_kana else (("hk", "us") if has_cjk else ("us", "hk"))
-    search_songs = not clean_text(album)
+    search_songs = (not clean_text(album)) or (include_songs and bool(song_query))
 
     tasks = [
-        ("iTunes-" + countries[0], lambda c=countries[0]: _search_itunes(cleaned, country=c, entity="album", limit=8)),
-        ("iTunes-" + countries[1], lambda c=countries[1]: _search_itunes(cleaned, country=c, entity="album", limit=6)),
-        ("Deezer", lambda: _search_deezer(cleaned, limit=8)),
+        ("iTunes-" + countries[0], lambda c=countries[0]: _search_itunes(primary, country=c, entity="album", limit=8)),
+        ("iTunes-" + countries[1], lambda c=countries[1]: _search_itunes(primary, country=c, entity="album", limit=6)),
+        ("Deezer", lambda: _search_deezer(primary, limit=8)),
     ]
     if search_songs:
-        tasks.append(("iTunes-song", lambda c=countries[0]: _search_itunes(cleaned, country=c, entity="song", limit=6)))
+        sq = song_query or primary
+        tasks.append(("iTunes-song", lambda c=countries[0], q=sq: _search_itunes(q, country=c, entity="song", limit=8)))
+        tasks.append(("Deezer-track", lambda q=sq: _search_deezer_tracks(q, limit=6)))
 
     raw_hits = []
     errors = []
@@ -350,7 +405,7 @@ def search_albums(query, *, artist="", album="", title="", limit=10):
     # Fallback to MusicBrainz + Cover Art Archive when primary catalogs found fewer than 2 hits.
     if len(raw_hits) < 2:
         try:
-            raw_hits.extend(_search_musicbrainz(cleaned, artist=clean_text(artist), album=clean_text(album), limit=6))
+            raw_hits.extend(_search_musicbrainz(primary, artist=clean_text(artist), album=clean_text(album), limit=6))
             succeeded += 1
         except (OSError, ValueError, HTTPError, URLError) as exc:
             diagnostics.log.info("在线封面检索 MusicBrainz 失败：%s", exc)
@@ -360,7 +415,7 @@ def search_albums(query, *, artist="", album="", title="", limit=10):
         raise CoverSearchError(diagnostics.friendly_error(errors[0])) from errors[0]
 
     scored = [
-        replace(cand, score=_score_candidate(cand, rank, query=cleaned, artist=artist, album=album, title=title))
+        replace(cand, score=_score_candidate(cand, rank, query=primary, artist=artist, album=album, title=title))
         for rank, cand in raw_hits
     ]
     scored.sort(key=lambda c: (-c.score, c.source != "Apple Music", c.album.casefold()))

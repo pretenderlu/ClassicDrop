@@ -17,7 +17,7 @@ from iPodDB.sidecars import (MAX_SIDECAR_BYTES, genius_playlist_number, is_playb
                              parse_itunes_stats, parse_play_counts_plist, remap_genius_playlist,
                              remap_playback_sidecar)
 from iPodDB.SQLiteDB.genius import GeniusData, GeniusDatabase, parse_genius_database, serialize_genius_database
-from library import DB, MUSIC, MUSIC_SUFFIXES, STAGE, fingerprint, inside, write_file
+from library import DB, MEDIA_SUFFIXES, MUSIC, STAGE, fingerprint, inside, write_file
 
 GENIUS = "Extras.itdb"
 MAX_GENIUS = 128 * 1024 * 1024
@@ -94,7 +94,7 @@ def _remap(name, data, before, after, old_ids, new_ids):
 def _music_file(device, location):
     parts = Path(location).parts
     if (len(parts) == 4 and "/".join(parts[:2]).casefold() == MUSIC.casefold()
-            and re.fullmatch(r"F[0-9]{2}", parts[2], re.I) and Path(parts[3]).suffix.lower() in MUSIC_SUFFIXES):
+            and re.fullmatch(r"F[0-9]{2}", parts[2], re.I) and Path(parts[3]).suffix.lower() in MEDIA_SUFFIXES):
         return inside(device.root, location)
     return None
 

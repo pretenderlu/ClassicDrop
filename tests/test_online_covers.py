@@ -163,6 +163,47 @@ class OnlineCoverSearchTests(unittest.TestCase):
         self.assertEqual(hits[0].year, "1998")
         self.assertEqual(hits[0].cover_url, "https://coverartarchive.org/release/11111111-2222-3333-4444-555555555555/front-500")
 
+    def test_search_by_manual_song_title_scores_track_match_high_and_shows_track_summary(self):
+        calls = []
+
+        def fake_urlopen(req, timeout=None, context=None):
+            url = req.full_url
+            calls.append(url)
+            if "itunes.apple.com/search" in url and "entity=song" in url:
+                return _FakeResponse({
+                    "results": [{
+                        "artistName": "周杰伦",
+                        "collectionName": "叶惠美",
+                        "trackName": "晴天",
+                        "releaseDate": "2003-07-31T00:00:00Z",
+                        "trackCount": 11,
+                        "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/yhm/100x100bb.jpg",
+                    }]
+                }, url)
+            if "api.deezer.com/search/track" in url:
+                return _FakeResponse({
+                    "data": [{
+                        "title": "晴天",
+                        "artist": {"name": "周杰伦"},
+                        "album": {
+                            "title": "叶惠美",
+                            "cover_medium": "https://cdn-images.dzcdn.net/images/cover/yhm/250x250.jpg",
+                            "cover_xl": "https://cdn-images.dzcdn.net/images/cover/yhm/1000x1000.jpg",
+                        },
+                    }]
+                }, url)
+            return _FakeResponse({"results": [], "data": []}, url)
+
+        with patch.object(oc, "urlopen", side_effect=fake_urlopen):
+            hits = oc.search_albums("", artist="", album="奇怪命名目录_01", title="晴天", include_songs=True)
+
+        self.assertTrue(any("entity=song" in u for u in calls))
+        self.assertTrue(any("api.deezer.com/search/track" in u for u in calls))
+        self.assertEqual(len(hits), 1)
+        self.assertEqual((hits[0].album, hits[0].artist, hits[0].track_name), ("叶惠美", "周杰伦", "晴天"))
+        self.assertGreaterEqual(hits[0].score, oc.AUTO_SELECT_SCORE)
+        self.assertIn("含曲目「晴天」", hits[0].summary)
+
     def test_search_raises_only_when_every_source_fails(self):
         with patch.object(oc, "urlopen", side_effect=URLError("offline")):
             with self.assertRaises(oc.CoverSearchError):
@@ -414,6 +455,71 @@ class OnlineCoverUITests(unittest.TestCase):
             self.assertGreater(after2.artwork_id, 0)
             self.assertEqual((after2.artist, after2.album), ("机内歌手", "机内新专辑"))
             self.assertIn(after2.artwork_id, ui.covers)
+
+    def test_cover_search_dialog_manual_album_and_song_input_overrides_weird_tags(self):
+        seen_calls = []
+        cover_bytes = _png_bytes((240, 240), (30, 150, 210))
+        cand_album = oc.AlbumCandidate("Apple Music", "叶惠美", "周杰伦", "2003", 11,
+                                       "https://is1-ssl.mzstatic.com/yhm/200x200bb.jpg",
+                                       "https://is1-ssl.mzstatic.com/yhm/600x600bb.jpg", 94.0,
+                                       track_name="晴天")
+
+        def fake_search(query, **kwargs):
+            seen_calls.append((query, kwargs))
+            if "晴天" in query or "叶惠美" in query:
+                return [cand_album]
+            return []
+
+        window = self.make_window()
+        window.geometry("600x400+28000+28000")
+        window.update()
+
+        applied = []
+        with patch.object(oc, "search_albums", side_effect=fake_search), \
+             patch.object(oc, "download_image", return_value=cover_bytes):
+            dlg = CoverSearchDialog(
+                window,
+                artist="unknown_ripper_99",
+                album="新建文件夹_001",
+                title="xyz_999_weird_file",
+                on_apply=lambda data, cand, meta: applied.append((data, cand, meta)),
+                missing_meta=False,
+            )
+            try:
+                # Initial auto-search with weird filename returns empty.
+                self.wait_until(window, lambda: not dlg.searching and len(seen_calls) == 1)
+                self.assertEqual(dlg.candidates, [])
+                self.assertEqual(str(dlg.apply_button["state"]), "disabled")
+
+                # Clear weird tags and manually enter song title only ("晴天") -> hits album cover.
+                dlg.clear_fields_button.invoke()
+                self.assertEqual((dlg.artist_var.get(), dlg.album_var.get(), dlg.title_var.get()), ("", "", ""))
+                dlg.title_var.set("晴天")
+                dlg.start_search(prefer_title=True)
+                self.wait_until(window, lambda: not dlg.searching and len(dlg.candidates) == 1)
+                q2, kw2 = seen_calls[-1]
+                self.assertEqual(q2, "晴天")
+                self.assertEqual((kw2["artist"], kw2["album"], kw2["title"]), ("", "", "晴天"))
+                self.assertTrue(kw2["include_songs"])
+
+                # Also test manual album name input ("叶惠美").
+                dlg.clear_fields()
+                dlg.album_var.set("叶惠美")
+                dlg.search_button.invoke()
+                self.wait_until(window, lambda: not dlg.searching and len(seen_calls) == 3 and len(dlg.candidates) == 1)
+                q3, kw3 = seen_calls[-1]
+                self.assertEqual(q3, "叶惠美")
+                self.assertEqual((kw3["artist"], kw3["album"], kw3["title"]), ("", "叶惠美", ""))
+
+                dlg.apply_meta_var.set(True)
+                dlg.apply_button.invoke()
+                self.wait_until(window, lambda: not dlg.winfo_exists())
+            finally:
+                if dlg.winfo_exists():
+                    dlg.cancel()
+
+        self.assertEqual(len(applied), 1)
+        self.assertEqual((applied[0][1].artist, applied[0][1].album, applied[0][2]), ("周杰伦", "叶惠美", True))
 
 
 if __name__ == "__main__":

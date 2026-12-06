@@ -29,9 +29,11 @@ from iPodDB.library.signing import (
 )
 from iPodDB.sidecars import MAX_SIDECAR_BYTES, PlaybackSidecar
 from iPodDB.library import (
-    AudioEncoding, FileDependency, IPodLibrary, MediaType, Playlist, PlaylistKind, SQLiteSource, Track,
-    TrackMetadata, PlaylistSortOrder, WriteChecksum, WriteResources, WriteTarget, playlist_entries, prepared_audio,
+    AudioEncoding, FileDependency, IPodLibrary, MediaType, Playlist, PlaylistKind, PreparedVideoMetadata,
+    SQLiteSource, SubtitleSelection, Track, TrackMetadata, PlaylistSortOrder, VideoPlaybackMetadata,
+    WriteChecksum, WriteResources, WriteTarget, is_video_track, playlist_entries, prepared_audio, prepared_video,
 )
+from video_convert import CLASSIC_VIDEO, pack_iso639_2, probe_video
 
 DB = "iPod_Control/iTunes/iTunesDB"
 CDB = "iPod_Control/iTunes/iTunesCDB"
@@ -43,8 +45,9 @@ HASH_INFO = "iPod_Control/Device/HashInfo"
 MUSIC = "iPod_Control/Music"
 STAGE = "iPod_Control/iTunes/ClassicDrop.transfer"
 PLAY_COUNTS = "iPod_Control/iTunes/Play Counts"
-FORMATS = (".mp3", ".m4a", ".wav")
+FORMATS = (".mp3", ".m4a", ".wav", ".m4v")
 MUSIC_SUFFIXES = {".mp3", ".m4a", ".m4p", ".aac", ".mp4", ".wav", ".wave", ".aif", ".aiff", ".aifc"}
+MEDIA_SUFFIXES = MUSIC_SUFFIXES | {".m4v"}
 MAX_DB = 256 * 1024 * 1024
 # Known Apple USB product IDs for non-iOS mass-storage iPods (1G-7G, mini, nano 1-7G, shuffle 1-4G).
 IPOD_USB_PIDS = {
@@ -367,6 +370,36 @@ class Device:
         return True
 
     @property
+    def supports_photos(self):
+        if self.shuffle_version:
+            return False
+        if self.profile is not None:
+            return self.profile.supports_photos
+        return True
+
+    @property
+    def supports_podcasts(self):
+        if self.profile is not None:
+            return self.profile.supports_podcasts
+        return True
+
+    @property
+    def supports_video(self):
+        if self.shuffle_version:
+            return False
+        if self.profile is not None:
+            return self.profile.supports_video
+        return not self.is_cdb
+
+    @property
+    def video_profile(self):
+        if not self.supports_video:
+            return None
+        if self.profile is not None:
+            return self.profile.video_profile
+        return CLASSIC_VIDEO
+
+    @property
     def backup_key(self):
         if self.guid:
             return self.guid.hex()
@@ -658,7 +691,10 @@ class Addition:
     source: Path
     track: Track
     dependency: FileDependency
-    encoding: AudioEncoding
+    encoding: AudioEncoding | None
+    is_video: bool = False
+    has_audio: bool = True
+    video_metadata: VideoPlaybackMetadata | None = None
 
 
 def _numbers(value):
@@ -666,7 +702,7 @@ def _numbers(value):
     return (int(result[1]), int(result[2] or 0)) if result else (0, 0)
 
 
-def audio_track(source, track_id, destination, size, *, allow_alac=True):
+def audio_track(source, track_id, destination, size, *, allow_alac=True, song=None):
     suffix = source.suffix.lower()
     audio = source_audio(source)
     if needs_48k_alac(audio):
@@ -698,18 +734,89 @@ def audio_track(source, track_id, destination, size, *, allow_alac=True):
     number, total = _numbers(tag_text(tags, "tracknumber"))
     disc, discs = _numbers(tag_text(tags, "discnumber"))
     year = re.match(r"\d{4}", tag_text(tags, "date"))
-    meta = TrackMetadata(location=destination, file_format=label, sample_rate_hz=info.sample_rate,
-                         total_tracks=total, disc_number=disc, total_discs=discs,
-                         date_added=int(time.time()), last_modified=int(source.stat().st_mtime))
-    track = Track(track_id, tag_text(tags, "title") or source.stem, tag_text(tags, "artist"),
-                  tag_text(tags, "album"), max(1, round(info.length * 1000)),
-                  genre=tag_text(tags, "genre"), year=int(year[0]) if year else 0,
+    now = int(time.time())
+    is_pod = bool(song and getattr(song, "media_kind", "music") == "podcast")
+    media_types = (MediaType.PODCAST,) if is_pod else (MediaType.AUDIO,)
+    release_date = (getattr(song, "release_date", 0) or now) if is_pod else 0
+    meta = TrackMetadata(
+        location=destination, file_format=label, sample_rate_hz=info.sample_rate,
+        total_tracks=total, disc_number=disc, total_discs=discs,
+        date_added=now, last_modified=int(source.stat().st_mtime),
+        podcast=is_pod,
+        remember_position=is_pod,
+        skip_shuffle=is_pod,
+        release_date=release_date,
+        podcast_rss_url=getattr(song, "podcast_rss_url", "") if is_pod else "",
+        podcast_guid=getattr(song, "podcast_guid", "") if is_pod else "",
+        description=getattr(song, "description", "") if is_pod else "",
+    )
+    title = (song.title if song and song.title else tag_text(tags, "title")) or source.stem
+    artist = song.artist if song is not None else tag_text(tags, "artist")
+    album = song.album if song is not None else tag_text(tags, "album")
+    track = Track(track_id, title, artist, album, max(1, round(info.length * 1000)),
+                  genre=("Podcast" if is_pod and not tag_text(tags, "genre") else tag_text(tags, "genre")),
+                  year=int(year[0]) if year else 0,
                   album_artist=tag_text(tags, "albumartist"), track_number=number, size_bytes=size,
-                  bitrate_kbps=round(getattr(info, "bitrate", 0) / 1000), metadata=meta)
+                  bitrate_kbps=round(getattr(info, "bitrate", 0) / 1000),
+                  media_types=media_types, metadata=meta)
     return track, encoding
 
 
-def select_additions(device, files, report):
+def video_track(source, track_id, destination, size, *, song=None):
+    info = probe_video(source)
+    if size >= 2**32 or info.duration * 1000 >= 2**32:
+        raise ValueError("视频文件大小或时长超过 iPod 上限。")
+    kind = getattr(song, "media_kind", "movie") if song is not None else "movie"
+    media_map = {
+        "movie": (MediaType.VIDEO,),
+        "music_video": (MediaType.MUSIC_VIDEO,),
+        "tv_show": (MediaType.TV_SHOW,),
+        "video_podcast": (MediaType.VIDEO_PODCAST,),
+    }
+    media_types = media_map.get(kind, (MediaType.VIDEO,))
+    is_pod = kind == "video_podcast"
+    now = int(time.time())
+    year_match = re.match(r"\d{4}", info.date)
+    title = (song.title if song and song.title else info.title) or source.stem
+    artist = song.artist if song is not None else info.artist
+    album = song.album if song is not None else info.album
+    show = (getattr(song, "show", "") if song is not None else "") or info.show or (album if kind == "tv_show" else "")
+    season = getattr(song, "season_number", 0) if song is not None else info.season_number
+    episode = getattr(song, "episode_number", 0) if song is not None else info.episode_number
+    description = (getattr(song, "description", "") if song is not None else "") or info.description
+    meta = TrackMetadata(
+        location=destination,
+        file_format="MPEG-4 video file",
+        sample_rate_hz=info.sample_rate if info.has_audio and info.sample_rate else 48000,
+        date_added=now,
+        last_modified=int(source.stat().st_mtime),
+        podcast=is_pod,
+        remember_position=kind != "music_video",
+        skip_shuffle=kind != "music_video",
+        release_date=(getattr(song, "release_date", 0) or now) if is_pod else 0,
+        podcast_rss_url=getattr(song, "podcast_rss_url", "") if is_pod else "",
+        podcast_guid=getattr(song, "podcast_guid", "") if is_pod else "",
+        description=description,
+    )
+    track = Track(
+        track_id, title, artist, album, max(1, round(info.duration * 1000)),
+        year=int(year_match[0]) if year_match else 0,
+        size_bytes=size,
+        bitrate_kbps=info.overall_bitrate_kbps or (info.video_bitrate_kbps + info.audio_bitrate_kbps),
+        media_types=media_types,
+        show=show,
+        season_number=int(season or 0),
+        episode_number=int(episode or 0),
+        metadata=meta,
+    )
+    subtitle = None
+    if info.subtitle_track_id > 0 and info.subtitle_track_index >= 0:
+        subtitle = SubtitleSelection(info.subtitle_track_id, info.subtitle_track_index,
+                                     pack_iso639_2(info.subtitle_language or "chi"))
+    return track, info.has_audio, VideoPlaybackMetadata(subtitle=subtitle, has_closed_captions=False)
+
+
+def select_additions(device, files, report, *, reviewed_items=()):
     music = inside(device.root, MUSIC)
     folders = sorted(p.name for p in music.iterdir() if re.fullmatch(r"F\d\d", p.name, re.I) and p.is_dir()) if music.is_dir() else []
     folders = folders or ["F00"]
@@ -723,10 +830,11 @@ def select_additions(device, files, report):
     skipped = 0
     for idx, file in enumerate(files, 1):
         source = Path(file).resolve(strict=True)
-        report(f"检查歌曲 {idx}/{len(files)} · {source.name}")
+        song = reviewed_items[idx - 1] if idx - 1 < len(reviewed_items) else None
+        report(f"检查媒体 {idx}/{len(files)} · {source.name}")
         try:
             if source.suffix.lower() not in FORMATS or not source.is_file():
-                raise ValueError("请选择 MP3、M4A 或 PCM WAV 文件。FLAC、DSF 和 DFF 需要先选择传输格式。")
+                raise ValueError("请选择受支持的音频（MP3/M4A/WAV）或已转码的 iPod 视频（M4V）文件。")
             size = source.stat().st_size
             digest = fingerprint(source)
             # Read each matching-size device file at most once, even in large batches.
@@ -742,8 +850,17 @@ def select_additions(device, files, report):
             dest = f"{MUSIC}/{folder}/CD{uuid4().hex[:12].upper()}{source.suffix.lower()}"
             if inside(device.root, dest).exists():
                 raise ValueError("文件名冲突，请重试。")
-            track, enc = audio_track(source, -1 - len(additions), dest, size, allow_alac=device.supports_alac)
-            additions.append(Addition(source, track, FileDependency(dest, size, digest), enc))
+            if source.suffix.lower() == ".m4v":
+                if not device.supports_video:
+                    raise ValueError("当前连接的 iPod 机型不支持播放视频。")
+                track, has_audio, vmeta = video_track(source, -1 - len(additions), dest, size, song=song)
+                additions.append(Addition(source, track, FileDependency(dest, size, digest), None,
+                                          is_video=True, has_audio=has_audio, video_metadata=vmeta))
+            else:
+                if song and getattr(song, "media_kind", "music") == "podcast" and not device.supports_podcasts:
+                    raise ValueError("当前连接的 iPod 机型不支持播客。")
+                track, enc = audio_track(source, -1 - len(additions), dest, size, allow_alac=device.supports_alac, song=song)
+                additions.append(Addition(source, track, FileDependency(dest, size, digest), enc))
             seen[digest] = track.track_id
             track_ids.append(track.track_id)
         except Exception as exc:
@@ -832,10 +949,25 @@ def is_music(track):
                                   and Path(location).suffix.lower() in MUSIC_SUFFIXES)))
 
 
-def without_music(snapshot, removed):
-    songs = {t.track_id for t in snapshot.tracks if is_music(t)}
-    if not removed or not removed <= songs:
-        raise ValueError("只能删除当前曲库中的音乐曲目。请刷新后重新选择。")
+def is_podcast(track):
+    return (MediaType.PODCAST in track.media_types
+            or MediaType.VIDEO_PODCAST in track.media_types
+            or bool(track.metadata.podcast))
+
+
+def is_video(track):
+    return is_video_track(track) or bool(track.ipod and track.ipod.movie_flag)
+
+
+def is_managed_media(track):
+    return is_music(track) or is_podcast(track) or is_video(track)
+
+
+def without_tracks(snapshot, removed, *, music_only=True):
+    allowed = {t.track_id for t in snapshot.tracks if (is_music(t) if music_only else is_managed_media(t))}
+    if not removed or not removed <= allowed:
+        msg = "只能删除当前曲库中的音乐曲目。请刷新后重新选择。" if music_only else "只能删除当前曲库中的音乐、播客或视频。请刷新后重新选择。"
+        raise ValueError(msg)
     tracks = tuple(t for t in snapshot.tracks if t.track_id not in removed)
     playlists = []
     for playlist in snapshot.playlists:
@@ -846,6 +978,10 @@ def without_music(snapshot, removed):
         playlists.append(playlist)
     desired = replace(snapshot, tracks=tracks, playlists=tuple(playlists))
     return reconcile_genius_playlists(snapshot, desired)
+
+
+def without_music(snapshot, removed):
+    return without_tracks(snapshot, removed, music_only=True)
 
 
 def rename_device(snapshot, name):
@@ -861,11 +997,38 @@ def prepared_database(device, additions, desired=None, *, removed=frozenset(), d
     if desired is None:
         desired = replace(before, tracks=before.tracks + tuple(item.track for item in additions))
     target = target or device.write_target()
-    draft = device.library.begin_draft(desired, delete_omissions=bool(removed) or delete_playlist_id is not None)
+    before_podcasts = tuple(t.track_id for t in before.tracks if is_podcast(t))
+    desired_podcasts = tuple(t.track_id for t in desired.tracks if is_podcast(t))
+    touched_podcasts = (before_podcasts != desired_podcasts
+                        or any(is_podcast(a.track) for a in additions)
+                        or any(is_podcast(t) for t in before.tracks if t.track_id in removed))
+    normalize_podcasts = bool(touched_podcasts and device.supports_podcasts)
+    if normalize_podcasts:
+        non_pod_albums = {(t.album, t.album_artist or t.artist) for t in desired.tracks if not is_podcast(t)}
+        for track in desired.tracks:
+            if is_podcast(track) and (track.album, track.album_artist or track.artist) in non_pod_albums:
+                raise ValueError(f"播客节目「{track.album or '未命名'}」与同作者的音乐专辑同名，请区分播客节目名称后再传入。")
+    draft = device.library.begin_draft(
+        desired,
+        delete_omissions=bool(removed) or delete_playlist_id is not None,
+        normalize_podcasts=normalize_podcasts,
+    )
     plan = device.library.analyze(draft, target)
-    media = tuple(prepared_audio(a.track.track_id, a.dependency, a.encoding) for a in additions)
+    media = tuple(
+        prepared_video(a.track.track_id, a.dependency, has_audio=a.has_audio)
+        if a.is_video else prepared_audio(a.track.track_id, a.dependency, a.encoding)
+        for a in additions
+    )
+    res_updates = {"media": media, "pending_playback_sidecars": False}
+    if target.sqlite_database:
+        vmeta = tuple(
+            PreparedVideoMetadata(a.track.track_id, a.dependency, a.video_metadata)
+            for a in additions if a.is_video and a.video_metadata is not None
+        )
+        if vmeta:
+            res_updates["video_metadata"] = vmeta
     # Appending preserves positional sidecars. Deletion remaps them in the transaction.
-    result = device.library.prepare(plan, replace(resources or WriteResources(), media=media, pending_playback_sidecars=False))
+    result = device.library.prepare(plan, replace(resources or WriteResources(), **res_updates))
     if result.prepared is None:
         raise ValueError("曲库未通过写入检查。\n" + "\n".join(i.message for i in result.issues[:4]))
     prepared = result.prepared
@@ -874,10 +1037,13 @@ def prepared_database(device, additions, desired=None, *, removed=frozenset(), d
     prefix = after.tracks[:len(retained)]
     ids = {m.draft_id: m.output_id for m in prepared.identities if m.subject == "playlist"}
     track_ids = {m.draft_id: m.output_id for m in prepared.identities if m.subject == "track"}
+    # System-managed Podcasts playlists are normalized automatically by iPodDB when podcasts change.
+    skip_pod = normalize_podcasts
     expected_lists = {(ids.get(p.playlist_id, p.playlist_id), p.name, p.kind, p.parent_id, p.sort_order,
                        tuple(track_ids.get(t, t) for t in p.track_ids))
-                      for p in desired.playlists}
-    actual_lists = {(p.playlist_id, p.name, p.kind, p.parent_id, p.sort_order, p.track_ids) for p in after.playlists}
+                      for p in desired.playlists if not (skip_pod and p.system_managed)}
+    actual_lists = {(p.playlist_id, p.name, p.kind, p.parent_id, p.sort_order, p.track_ids)
+                    for p in after.playlists if not (skip_pod and p.system_managed)}
     if (len(after.tracks) != len(desired.tracks) or len(prefix) != len(retained)
             or after.device_name != desired.device_name or actual_lists != expected_lists
             or any((a.track_id, a.metadata.location, a.ipod.db_track_id)
