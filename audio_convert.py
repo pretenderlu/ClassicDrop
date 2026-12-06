@@ -34,8 +34,17 @@ LOSSLESS_CODECS = {".flac", ".ape", ".wv", ".tta", ".aif", ".aiff"}
 DSD_FILES = (".dsf", ".dff")
 MAX_ALAC_BITS = 24
 MAX_ALAC_RATE = 48000
+CD_ALAC_BITS = 16
+CD_ALAC_RATE = 44100
+ALAC_MODES = ("alac", "alac-fit", "alac-48", "alac-cd")
+LOSSLESS_MODES = {
+    "auto": "按原规格（高规格转 24 位 / 48 kHz）",
+    "cd": "16 位 / 44.1 kHz（CD 品质）",
+}
+DEFAULT_LOSSLESS_MODE = "auto"
 LABELS = {"copy": "原格式", "alac": "ALAC 无损", "alac-fit": "ALAC 兼容转换",
-          "alac-48": f"ALAC {MAX_ALAC_BITS} 位 / {MAX_ALAC_RATE // 1000} kHz", "aac": "AAC-LC"}
+          "alac-48": f"ALAC {MAX_ALAC_BITS} 位 / {MAX_ALAC_RATE // 1000} kHz",
+          "alac-cd": f"ALAC {CD_ALAC_BITS} 位 / 44.1 kHz", "aac": "AAC-LC"}
 TAG_KEYS = {"title": "TIT2", "artist": "TPE1", "album": "TALB", "albumartist": "TPE2",
             "date": "TDRC", "genre": "TCON", "tracknumber": "TRCK", "discnumber": "TPOS"}
 APE_KEYS = {"title": ("title",), "artist": ("artist",), "album": ("album",),
@@ -269,6 +278,16 @@ def needs_48k_alac(audio):
     # AAC/MP3 have no source PCM bit depth. The sample size in an AAC container is not such a depth.
     pcm_depth = 0 if (getattr(info, "codec", "") or "").startswith("mp4a") else getattr(info, "bits_per_sample", 0)
     return isinstance(audio, (DSF, DSDIFF)) or info.sample_rate > MAX_ALAC_RATE or pcm_depth > MAX_ALAC_BITS
+
+
+def exceeds_cd_alac(audio):
+    """True when a lossless or DSD source exceeds 16-bit / 44.1 kHz stereo CD quality."""
+    info = audio.info
+    pcm_depth = 0 if (getattr(info, "codec", "") or "").startswith("mp4a") else getattr(info, "bits_per_sample", 0)
+    return (isinstance(audio, (DSF, DSDIFF))
+            or info.sample_rate > CD_ALAC_RATE
+            or pcm_depth > CD_ALAC_BITS
+            or info.channels > 2)
 
 
 def is_native_playable(suffix, info):
@@ -608,7 +627,7 @@ def _verify_cue_duration(expected, encoded, is_last):
 
 
 def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True):
-    if mode not in ("alac", "alac-fit", "alac-48", "aac"):
+    if mode not in (*ALAC_MODES, "aac"):
         raise ValueError("未知的传输格式。")
     audio = source_audio(source)
     info = audio.info
@@ -625,16 +644,29 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True)
             raise ValueError(f"第 {cue.track_number} 轨的时长无效。")
     suffix = source.suffix.lower()
     if needs_48k_alac(audio):
-        mode = "alac-48" if allow_alac else "aac"
-    elif not allow_alac and mode in ("alac", "alac-fit", "alac-48"):
+        if not allow_alac:
+            mode = "aac"
+        elif mode not in ("alac-48", "alac-cd"):
+            mode = "alac-48"
+    elif not allow_alac and mode in ALAC_MODES:
         mode = "aac"
-    alac_m4a_cue = cue is not None and suffix == ".m4a" and (getattr(info, "codec", "") or "").lower() == "alac"
+    alac_m4a = suffix == ".m4a" and (getattr(info, "codec", "") or "").lower() == "alac"
+    alac_m4a_cue = cue is not None and alac_m4a
     if mode in ("alac", "alac-fit") and suffix not in ASK_FORMAT and not alac_m4a_cue:
+        raise ValueError("请选择无损音频作为 ALAC 转换源。")
+    if mode == "alac-cd" and not needs_48k_alac(audio) and suffix not in ASK_FORMAT and not alac_m4a:
         raise ValueError("请选择无损音频作为 ALAC 转换源。")
     if mode == "alac" and not lossless_profile(source, audio, allow_alac_m4a=alac_m4a_cue):
         raise ValueError("此音源需要适配。请在待传列表的「传输格式」中选择 ALAC 兼容转换或 AAC。")
-    rate = MAX_ALAC_RATE if mode == "alac-48" else info.sample_rate
-    bits = MAX_ALAC_BITS if mode == "alac-48" or getattr(info, "bits_per_sample", 0) > 16 else 16
+    if mode == "alac-cd":
+        rate = CD_ALAC_RATE
+        bits = CD_ALAC_BITS
+    elif mode == "alac-48":
+        rate = MAX_ALAC_RATE
+        bits = MAX_ALAC_BITS
+    else:
+        rate = info.sample_rate
+        bits = MAX_ALAC_BITS if getattr(info, "bits_per_sample", 0) > 16 else 16
     if mode == "aac" and rate not in AAC_RATES:
         rate = 44100 if rate % 44100 == 0 else 48000
     channels = min(2, info.channels)
@@ -792,7 +824,7 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
             song = reviewed[item]
             song.check_source()
             mode = formats.setdefault(item, song.mode)
-            if not allow_alac and mode in ("alac", "alac-fit", "alac-48"):
+            if not allow_alac and mode in ALAC_MODES:
                 formats[item] = "aac"
         elif isinstance(item, CueKey):
             raise ValueError("CUE 分轨需要通过导入预览确认后传入。")
@@ -800,11 +832,11 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
             try:
                 audio = source_audio(item)
                 if not allow_alac and (
-                        formats.get(item) in ("alac", "alac-fit", "alac-48")
+                        formats.get(item) in ALAC_MODES
                         or (item.suffix.lower() == ".m4a" and (getattr(audio.info, "codec", "") or "").lower() == "alac")
                         or needs_48k_alac(audio)):
                     formats[item] = "aac"
-                elif needs_48k_alac(audio):
+                elif needs_48k_alac(audio) and formats.get(item) != "alac-cd":
                     formats[item] = "alac-48"
             except Exception as exc:
                 raise ValueError(f"{item.name}\n{diagnostics.friendly_error(exc)}") from exc

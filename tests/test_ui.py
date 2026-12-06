@@ -340,7 +340,7 @@ class WindowsUITests(unittest.TestCase):
                 self.assertEqual(ui.pending[second].mode, "aac")
                 self.review(window, lambda: ui.add_files([hires]), answer("cancel"))
                 self.assertEqual([v for v, _ in observed], ["alac", "alac", "alac", "alac-48"])
-                self.assertEqual(observed[-1][1], ("alac-48",))
+                self.assertEqual(observed[-1][1], ("alac-48", "alac-cd"))
                 self.assertEqual((root / app.DB).read_bytes(), device.original)
 
                 with patch.object(app.simpledialog, "askstring", return_value="测试播放列表"):
@@ -651,3 +651,72 @@ class WindowsUITests(unittest.TestCase):
             self.assertFalse(ui.progress.winfo_manager())
         finally:
             ui._end_progress()
+
+    def test_import_dialog_cd_lossless_mode_selector_and_default_persistence(self):
+        from audio_convert import LOSSLESS_MODES
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            settings = site / "settings.json"
+            hires = site / "hires.wav"
+            cd_wav = site / "cd.wav"
+            write_wave(hires, rate=96000, width=3)
+            write_wave(cd_wav, rate=44100, width=2)
+            mp3 = FIXTURES / "tone.mp3"
+
+            window = self.make_window()
+            ui = app.App(window, settings=settings)
+            window.geometry("900x560+28000+28000")
+            window.update()
+
+            def first(d):
+                self.assertEqual(d.lossless_mode, "auto")
+                self.assertEqual(d.rows[hires].mode, "alac-48")
+                self.assertEqual(d.rows[hires].choices, ("alac-48", "alac-cd"))
+                self.assertEqual(d.rows[cd_wav].mode, "alac")
+                self.assertNotIn("alac-cd", d.rows[cd_wav].choices)
+                self.assertEqual(d.rows[mp3].mode, "copy")
+                self.assertNotIn("alac-cd", d.rows[mp3].choices)
+
+                # Switching default lossless preset to CD immediately updates eligible tracks & persists.
+                d.lossless_mode_box.set(LOSSLESS_MODES["cd"])
+                d.lossless_mode_box.event_generate("<<ComboboxSelected>>")
+                window.update()
+                self.assertEqual(d.lossless_mode, "cd")
+                self.assertEqual(ui.lossless_mode, "cd")
+                self.assertEqual(json.loads(settings.read_text(encoding="utf8"))["lossless_mode"], "cd")
+                self.assertEqual(d.rows[hires].mode, "alac-cd")
+                self.assertEqual(d.rows[cd_wav].mode, "alac")
+                self.assertEqual(d.rows[mp3].mode, "copy")
+                d.tree.selection_set(str(hires))
+                window.update()
+                self.assertEqual(d.mode.get(), MODE_NAMES["alac-cd"])
+                self.assertIn("CD 品质", d.hint["text"])
+                d.cancel()
+
+            self.review(window, lambda: ui.add_files([hires, cd_wav, mp3]), first)
+
+            # Reopening starts with CD preset active and defaults Hi-Res directly to alac-cd.
+            def reopen(d):
+                self.assertEqual(d.lossless_mode, "cd")
+                self.assertEqual(d.rows[hires].mode, "alac-cd")
+                d.lossless_mode_box.set(LOSSLESS_MODES["auto"])
+                d.lossless_mode_box.event_generate("<<ComboboxSelected>>")
+                window.update()
+                self.assertEqual(d.rows[hires].mode, "alac-48")
+                self.assertEqual(ui.lossless_mode, "auto")
+                d.cancel()
+
+            self.review(window, lambda: ui.add_files([hires]), reopen)
+
+            # Non-ALAC devices disable the lossless quality selector.
+            ui.device = SimpleNamespace(
+                writable=True, supports_alac=False, supports_covers=False,
+                profile=SimpleNamespace(name="iPod shuffle 2G"),
+                library=SimpleNamespace(snapshot=SimpleNamespace(device_name="iPod shuffle", playlists=())),
+            )
+            def no_alac(d):
+                self.assertEqual(str(d.lossless_mode_box["state"]), "disabled")
+                self.assertEqual(d.rows[hires].mode, "aac")
+                d.cancel()
+
+            self.review(window, lambda: ui.add_files([hires]), no_alac)

@@ -1,10 +1,10 @@
-# ClassicDrop 1.8.0
+# ClassicDrop 1.8.1
 
 Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classic（已在 2009 年末 160 GB 薄款上真机验证）、iPod video（5/5.5 代）、iPod 1–4 代、iPod mini（1/2 代）、iPod nano（1–7 代）与 iPod shuffle（1–4 代），所有日常操作都在本地完成，见「支持的机型」。支持 Windows 10/11 x64 与 macOS 12+（Apple 芯片和 Intel）；在 Windows 11 ARM64 电脑上以模拟方式运行 x64 版（Windows 10 ARM64 不能运行 x64 程序，不支持）。
 
 ## 安装与更新
 
-从 [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) 或中国大陆镜像 [CNB 发行版](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)（免登录直下）下载 `ClassicDropSetup-v1.8.0.exe` 并运行。程序装在 `%LOCALAPPDATA%\Programs\ClassicDrop`，安装和卸载都不需要管理员权限。同一页面的 `ClassicDrop-Windows-x64.zip` 是免安装版，解压后运行其中的 ClassicDrop.exe。
+从 [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) 或中国大陆镜像 [CNB 发行版](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)（免登录直下）下载 `ClassicDropSetup-v1.8.1.exe` 并运行。程序装在 `%LOCALAPPDATA%\Programs\ClassicDrop`，安装和卸载都不需要管理员权限。同一页面的 `ClassicDrop-Windows-x64.zip` 是免安装版，解压后运行其中的 ClassicDrop.exe。
 
 启动后程序会查询最新的正式版本（优先 GitHub，无法访问时自动切换至 CNB 国内镜像）。窗口右下角有 GitHub 链接、「反馈」和当前版本号。点「反馈」会打开一个小窗口，列出诊断信息（软件版本、Windows 版本、iPod 机型、最近一次报错和最近的运行日志）供先过目，再复制到剪贴板并打开 GitHub 的新建 Issue 页面。运行日志存在 `%LOCALAPPDATA%\ClassicDrop\Logs`，最多 3 个文件、每个 1 MB，会自动轮替。日志里会记录歌曲文件名；设备序列号、FireWire GUID 和设备名称一律不写入，写日志和诊断信息前会被替换成「[已隐藏]」，你的用户文件夹显示为 `~`。点版本号可以查看各个版本的更新记录。有新版本时，版本号旁边会出现一个红点，更新记录里会多出「下载并安装」按钮。点它之后程序下载安装包（GitHub 连接失败或中断时会自动切换至 CNB 镜像下载），核对 SHA-256 校验值，再自动安装并重新打开。正在传歌，或待传列表里还有歌曲时，需要先处理完再更新。也可以随时点「工具与备份 → 检查更新」。下载失败时可以重试，或打开发布页手动下载。查询只访问发布接口，不上传任何曲库或设备信息。
 
@@ -49,6 +49,7 @@ Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classi
 - **Apple Lossless（ALAC）** 是 FLAC、整数 PCM WAV、APE、WV、TTA、AIFF 及无损 CUE 整轨的默认选项。单声道或双声道音源在 24 位、48 kHz 以内（含上限）时，保留原采样率和全部音频采样。例如 16 位 / 44.1 kHz、24 位 / 44.1 kHz 和 24 位 / 48 kHz 均按各自的规格输出 M4A。
 - **CUE + 整轨自动分轨** 支持单文件和多文件 CUE，自动识别 UTF-8 / UTF-16 / GB18030 / Big5 / Shift-JIS 编码；当 CUE 里的 `FILE` 扩展名与实际文件不同（如写 `.wav` 而目录中是 `.flac`/`.ape`/`.wv`）或单整轨改名时会自动匹配。默认按每轨 `INDEX 01` 到下一轨 `INDEX 01` 采样级无缝切分，写入音轨号、碟号、年份、流派与封面，并保留确定性校验以支持重复导入去重。
 - **ALAC 24 位 / 48 kHz** 用于有效位深超过 24 位或采样率超过 48 kHz 的音源，包括高规格 M4A。超出任一项就固定转到此规格，例如 32 位 / 44.1 kHz、16 位 / 88.2 kHz 和 24 位 / 192 kHz。单声道保留，多声道混合为立体声。
+- **ALAC 16 位 / 44.1 kHz（CD 品质）** 为超过 16 位或 44.1 kHz 的无损/高解析/DSD 音源提供标准 CD 发行规格选项，体积更小、老款 iPod 播放更省电稳妥。既可在「导入预览」的「传输格式」中按单曲/专辑随时选择，也可在「工具与备份 → 无损默认规格」或「导入预览 → 无损默认规格（记住为默认）」设为默认行为（本身已是 16 位 / 44.1 kHz 的无损与 MP3/AAC 不会多余重编码）。
 - **DSF 和 DFF（DSD 音频）** 统一转换为 24 位 / 48 kHz PCM，再用 ALAC 保存为 M4A。DFF 支持未压缩的 DSD 和 DST 压缩，歌名和歌手会读取 ID3 标签或文件自带的 DIIN 信息。
 - **ALAC 兼容转换** 可将位深和采样率在范围内的多声道 FLAC 或 WAV 混合为立体声。
 - **AAC-LC** 适合节省机内空间，输出 M4A。目标码率为立体声 256 kbps、单声道 128 kbps，实际码率随音源而变化。

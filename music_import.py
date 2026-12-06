@@ -17,8 +17,8 @@ from mutagen.wave import WAVE
 from cue import CueSlice, parse_cue
 import diagnostics
 import system
-from audio_convert import (ASK_FORMAT, GENERIC_FOLDERS, READERS, _ape_pictures, is_native_playable, lossless_profile,
-                           needs_48k_alac, riff_tags, source_audio, source_tags, tag_text)
+from audio_convert import (ASK_FORMAT, GENERIC_FOLDERS, READERS, _ape_pictures, exceeds_cd_alac, is_native_playable,
+                           lossless_profile, needs_48k_alac, riff_tags, source_audio, source_tags, tag_text)
 
 FIELDS = ("title", "artist", "album")
 PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
@@ -298,18 +298,23 @@ def _find_cover(path, embedded, album_folder, folder_covers):
 
 def _song_choices(path, audio, *, for_cue=False):
     suffix = path.suffix.lower()
+    alac_m4a = suffix == ".m4a" and (getattr(audio.info, "codec", "") or "").lower() == "alac"
+    cd_option = ("alac-cd",) if exceeds_cd_alac(audio) else ()
     if needs_48k_alac(audio):
-        return ("alac-48",)
+        return ("alac-48", "alac-cd")
     if for_cue:
-        alac_m4a = suffix == ".m4a" and (getattr(audio.info, "codec", "") or "").lower() == "alac"
         if suffix in ASK_FORMAT or alac_m4a:
             exact = lossless_profile(path, audio, allow_alac_m4a=alac_m4a)
-            return (("alac" if exact else "alac-fit"), "aac")
+            return (("alac" if exact else "alac-fit"), *cd_option, "aac")
         return ("aac",)
     if suffix in ASK_FORMAT:
         exact = lossless_profile(path, audio)
-        return ("alac", "copy", "aac") if exact and suffix == ".wav" else (("alac" if exact else "alac-fit"), "aac")
-    return ("copy", "aac") if is_native_playable(suffix, audio.info) else ("aac",)
+        if exact and suffix == ".wav":
+            return ("alac", *cd_option, "copy", "aac")
+        return (("alac" if exact else "alac-fit"), *cd_option, "aac")
+    if is_native_playable(suffix, audio.info):
+        return ("copy", *cd_option, "aac") if alac_m4a else ("copy", "aac")
+    return ("aac",)
 
 
 def _read_song(path, folder_covers):

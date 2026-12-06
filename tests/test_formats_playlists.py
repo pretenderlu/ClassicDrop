@@ -215,7 +215,7 @@ class FormatsAndPlaylists(unittest.TestCase):
                     ffmpeg("-i", wav, "-c:a", codec, *options, src)
                 songs, errors = scan_inputs([src], {}, lambda _: None, lambda: False)
                 self.assertEqual(errors, [])
-                self.assertEqual(songs[0].choices, ("alac-48",))
+                self.assertEqual(songs[0].choices, ("alac-48", "alac-cd"))
                 if codec == "alac":
                     with self.assertRaisesRegex(ValueError, "48 kHz ALAC"):
                         audio_track(src, -1, "raw.m4a", src.stat().st_size)
@@ -376,3 +376,45 @@ class FormatsAndPlaylists(unittest.TestCase):
         changed = move_playlist_entries(draft, p.playlist_id, [p.entries[2].entry_id], -1)
         self.assertEqual([e.entry_id for e in changed.playlists[0].entries],
                          [p.entries[i].entry_id for i in (0, 2, 1, 3)])
+
+    def test_cd_quality_alac_16bit_44k_transcoding_and_choices(self):
+        # 1. 24-bit / 96 kHz WAV, 24-bit / 48 kHz FLAC, and 24-bit / 48 kHz ALAC M4A all offer & transcode to 16-bit / 44.1 kHz ALAC.
+        hires_wav = self.site / "hires-96k.wav"
+        write_wave(hires_wav, rate=96000, width=3)
+        wav48 = self.site / "src-48k.wav"
+        write_wave(wav48, rate=48000, width=3)
+        flac48 = self.site / "src-48k.flac"
+        ffmpeg("-i", wav48, "-c:a", "flac", flac48)
+        alac48 = self.site / "src-48k.m4a"
+        ffmpeg("-i", wav48, "-c:a", "alac", alac48)
+
+        for src, expected_choices in (
+            (hires_wav, ("alac-48", "alac-cd")),
+            (flac48, ("alac", "alac-cd", "aac")),
+            (alac48, ("copy", "alac-cd", "aac")),
+        ):
+            with self.subTest(src=src.name):
+                song, = scan_inputs([src], {}, lambda _: None, lambda: False)[0]
+                self.assertEqual(song.choices, expected_choices)
+                reviewed = {src: replace(song, mode="alac-cd")}
+                with prepared_files([src], {}, self.root, lambda _: None, reviewed=reviewed) as files:
+                    out, = files
+                    info = EasyMP4(out).info
+                    self.assertEqual((out.suffix, info.codec, info.sample_rate, info.bits_per_sample, info.channels),
+                                     (".m4a", "alac", 44100, 16, 2))
+                # Non-ALAC devices transparently downgrade alac-cd to AAC-LC.
+                with prepared_files([src], {src: "alac-cd"}, self.root, lambda _: None, allow_alac=False) as files:
+                    out, = files
+                    info = EasyMP4(out).info
+                    self.assertEqual(info.codec, "mp4a.40.2")
+
+        # 2. Already 16-bit / 44.1 kHz stereo WAV and lossy MP3 do not offer redundant alac-cd.
+        cd_wav = self.site / "already-cd.wav"
+        write_wave(cd_wav, rate=44100, width=2)
+        cd_song, = scan_inputs([cd_wav], {}, lambda _: None, lambda: False)[0]
+        self.assertNotIn("alac-cd", cd_song.choices)
+        mp3_song, = scan_inputs([FIXTURES / "tone.mp3"], {}, lambda _: None, lambda: False)[0]
+        self.assertNotIn("alac-cd", mp3_song.choices)
+        with self.assertRaisesRegex(ValueError, "无损音频"):
+            with prepared_files([FIXTURES / "tone.mp3"], {FIXTURES / "tone.mp3": "alac-cd"}, self.root, lambda _: None):
+                pass

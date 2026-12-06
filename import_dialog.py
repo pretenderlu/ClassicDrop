@@ -9,7 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 from mutagen import MutagenError
 from PIL import Image, ImageTk
 from tkinterdnd2 import DND_FILES
-from audio_convert import DSD_FILES, LABELS, READERS
+from audio_convert import ALAC_MODES, DEFAULT_LOSSLESS_MODE, DSD_FILES, LABELS, LOSSLESS_MODES, READERS
 from cover_dialog import BatchCoverDialog, CoverSearchDialog
 import diagnostics
 from library import editable_playlist, validate_playlist_name
@@ -20,7 +20,7 @@ import system
 import theme
 
 MODE_NAMES = {"copy": "保留原格式", "alac": "Apple Lossless（ALAC）", "alac-fit": "ALAC 兼容转换", "alac-48": LABELS["alac-48"],
-              "aac": "AAC-LC（有损）"}
+              "alac-cd": "ALAC 16 位 / 44.1 kHz（CD 品质）", "aac": "AAC-LC（有损）"}
 AUDIO_TYPES = [("音频与 CUE", " ".join("*" + suffix for suffix in (*READERS, ".cue")))]
 
 
@@ -41,7 +41,8 @@ def playlist_targets(snapshot, selected=None):
 class ImportDialog(tk.Toplevel):
     def __init__(self, parent, *, on_close, paths=(), initial=(), known=None, device_name="", snapshot=None,
                  target=None, new_playlist=False, allow_alac=True, cover_mode=DEFAULT_COVER_MODE,
-                 on_cover_mode=None, supports_covers=True):
+                 on_cover_mode=None, supports_covers=True, lossless_mode=DEFAULT_LOSSLESS_MODE,
+                 on_lossless_mode=None):
         super().__init__(parent)
         self.withdraw()
         self.title("导入预览")
@@ -54,9 +55,11 @@ class ImportDialog(tk.Toplevel):
         self.cover_mode = cover_mode if cover_mode in COVER_MODES else DEFAULT_COVER_MODE
         self.on_cover_mode = on_cover_mode
         self.supports_covers = supports_covers
+        self.lossless_mode = lossless_mode if lossless_mode in LOSSLESS_MODES else DEFAULT_LOSSLESS_MODE
+        self.on_lossless_mode = on_lossless_mode
         self.preview_image = None
         self._cover_size = None
-        self.rows = {s.key: self._fit_song(s) for s in initial}
+        self.rows = {s.key: self._fit_song(s, apply_default=False) for s in initial}
         self.key_by_iid = {str(s.key): s.key for s in initial}
         self.editing = bool(self.rows)
         self.selected_paths = ()
@@ -87,8 +90,8 @@ class ImportDialog(tk.Toplevel):
             widget.dnd_bind("<<Drop>>", self._drop)
         self.update_idletasks()
         width = min(self.px(960), self.winfo_screenwidth() - self.px(24))
-        height = min(self.px(640), self.winfo_screenheight() - self.px(68))
-        self.minsize(min(width, self.px(780)), min(height, self.px(500)))
+        height = min(self.px(690), self.winfo_screenheight() - self.px(68))
+        self.minsize(min(width, self.px(780)), min(height, self.px(540)))
         x = max(0, min(parent.winfo_rootx() + (parent.winfo_width() - width) // 2, self.winfo_screenwidth() - width))
         y = max(0, min(parent.winfo_rooty() + (parent.winfo_height() - height) // 2, self.winfo_screenheight() - height - 40))
         self.geometry(f"{width}x{height}+{x}+{y}")
@@ -149,17 +152,17 @@ class ImportDialog(tk.Toplevel):
         cover_head = ttk.Frame(edit, style="Import.TFrame")
         cover_head.grid(row=0, sticky="ew", pady=px(1, 6))
         cover_head.columnconfigure(1, weight=1, minsize=px(172))
-        self.cover_side = px(128)
+        self.cover_side = px(120)
         self.canvas = tk.Canvas(cover_head, width=self.cover_side, height=self.cover_side, bd=0, highlightthickness=1,
                                 highlightbackground=theme.LINE, bg=theme.SIDE)
         self.canvas.grid(row=0, column=0, rowspan=4, sticky="nw", padx=px(0, 12))
         self.search_cover_button = ttk.Button(cover_head, text="在线搜索封面", command=self.search_cover)
-        self.search_cover_button.grid(row=4, column=0, sticky="ew", padx=px(0, 12), pady=px(6, 0))
+        self.search_cover_button.grid(row=4, column=0, sticky="ew", padx=px(0, 12), pady=px(5, 0))
         self.cover_name = ttk.Label(cover_head, anchor="w", wraplength=px(170), style="Import.TLabel",
                                     foreground=theme.MUTED, font=(theme.FONT, 9))
-        self.cover_name.grid(row=0, column=1, sticky="ew", pady=px(0, 5))
+        self.cover_name.grid(row=0, column=1, sticky="ew", pady=px(0, 4))
         art = ttk.Frame(cover_head, style="Import.TFrame")
-        art.grid(row=1, column=1, sticky="w", pady=px(0, 8))
+        art.grid(row=1, column=1, sticky="w", pady=px(0, 6))
         self.replace_button = ttk.Button(art, text="更换封面", command=self.pick_cover)
         self.replace_button.pack(side="left", padx=px(0, 6))
         self.clear_button = ttk.Button(art, text="移除封面", command=lambda: self.set_cover(None))
@@ -174,15 +177,21 @@ class ImportDialog(tk.Toplevel):
         self.cover_mode_box.bind("<<ComboboxSelected>>", self.change_cover_mode)
         def field(row, label, widget):
             ttk.Label(edit, text=label, style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 9)).grid(
-                row=row, sticky="w", pady=px(5, 1))
+                row=row, sticky="w", pady=px(4, 1))
             widget.grid(row=row + 1, sticky="ew")
             return widget
         for row, (key, label) in zip((1, 3, 5), zip(FIELDS, ("歌名", "歌手", "专辑"))):
             self.entries[key] = field(row, label, ttk.Entry(edit, textvariable=self.values[key]))
         self.mode = field(7, "传输格式", ttk.Combobox(edit, state="readonly"))
         self.mode.bind("<<ComboboxSelected>>", self.change_mode)
+        self.lossless_mode_box = field(
+            9, "无损默认规格（记住为默认）",
+            ttk.Combobox(edit, state="readonly" if self.allow_alac else "disabled",
+                         values=list(LOSSLESS_MODES.values())))
+        self.lossless_mode_box.set(LOSSLESS_MODES[self.lossless_mode])
+        self.lossless_mode_box.bind("<<ComboboxSelected>>", self.change_lossless_mode)
         self.hint_box = tk.Frame(edit, bg=theme.BAR, padx=px(10), pady=px(7))
-        self.hint_box.grid(row=9, sticky="ew", pady=px(10, 0))
+        self.hint_box.grid(row=11, sticky="ew", pady=px(8, 0))
         self.hint = tk.Label(self.hint_box, wraplength=px(290), justify="left", anchor="w", bg=theme.BAR, fg=theme.MUTED,
                              font=(theme.FONT, 9))
         self.hint.pack(fill="x")
@@ -262,15 +271,17 @@ class ImportDialog(tk.Toplevel):
         Thread(target=worker, daemon=True).start()
         self.timer = self.after(45, self._poll)
 
-    def _fit_song(self, song):
-        """Drop ALAC choices for models whose stock firmware cannot decode ALAC (e.g. shuffle 1-2G, mini 1G)."""
-        if self.allow_alac:
-            return song
-        choices = tuple(c for c in song.choices if c not in ("alac", "alac-fit", "alac-48")) or ("aac",)
-        mode = song.mode if song.mode in choices else choices[0]
-        if (mode, choices) == (song.mode, song.choices):
-            return song
-        return replace(song, mode=mode, choices=choices)
+    def _fit_song(self, song, *, apply_default=True):
+        """Drop ALAC choices for models without ALAC support, and apply the default lossless quality preset."""
+        if not self.allow_alac:
+            choices = tuple(c for c in song.choices if c not in ALAC_MODES) or ("aac",)
+            mode = song.mode if song.mode in choices else choices[0]
+            if (mode, choices) == (song.mode, song.choices):
+                return song
+            return replace(song, mode=mode, choices=choices)
+        if apply_default and self.lossless_mode == "cd" and "alac-cd" in song.choices and song.mode != "aac":
+            return replace(song, mode="alac-cd")
+        return song
 
     def _poll(self):
         self.timer = None
@@ -283,7 +294,8 @@ class ImportDialog(tk.Toplevel):
                 songs, errors = data
                 self.errors.extend(errors)
                 for song in songs:
-                    song = self._fit_song(song)
+                    from_known = song.key in self.known and self.known[song.key] == song
+                    song = self._fit_song(song, apply_default=not from_known)
                     key = song.key
                     existing = self.rows.get(key)
                     changed = (existing is None or song.stamp != existing.stamp
@@ -347,6 +359,10 @@ class ImportDialog(tk.Toplevel):
             if songs and any("alac-fit" in s.choices for s in songs) and all("alac" in s.choices or "alac-fit" in s.choices for s in songs):
                 if "alac-fit" not in choices:
                     choices.insert(0, "alac-fit")
+            if (songs and any("alac-cd" in s.choices for s in songs)
+                    and all(any(m in s.choices for m in ("alac-cd", "alac", "copy")) for s in songs)):
+                if "alac-cd" not in choices:
+                    choices.append("alac-cd")
             modes = {s.mode for s in songs}
             editable = choices and (len(choices) > 1 or modes != {choices[0]})
             self.mode.configure(values=[MODE_NAMES[k] for k in choices], state="readonly" if editable else "disabled")
@@ -374,6 +390,8 @@ class ImportDialog(tk.Toplevel):
             lines.append("DSF、DFF 的 DSD 音频会先转换为 PCM。")
         if any(s.mode == "alac-48" for s in songs):
             lines.append(f"高规格音源统一转为 {LABELS['alac-48']}，最多双声道。")
+        if any(s.mode == "alac-cd" for s in songs):
+            lines.append(f"将转为 {LABELS['alac-cd']}（CD 品质），最多双声道。")
         if any(s.mode == "alac-fit" for s in songs):
             lines.append("兼容转换保留采样率，最多输出双声道。")
         elif any(s.mode == "aac" for s in songs):
@@ -434,11 +452,32 @@ class ImportDialog(tk.Toplevel):
             return
         for p in self.selected_paths:
             song = self.rows[p]
-            mode = "alac" if selected == "alac-fit" and "alac-fit" not in song.choices else selected
+            if selected == "alac-fit" and "alac-fit" not in song.choices:
+                mode = "alac"
+            elif selected == "alac-cd" and "alac-cd" not in song.choices:
+                mode = "alac" if "alac" in song.choices else "copy"
+            else:
+                mode = selected
             if mode in song.choices:
                 self.rows[p] = replace(song, mode=mode)
                 self._row(self.rows[p])
         self._hint([self.rows[p] for p in self.selected_paths])
+
+    def change_lossless_mode(self, _=None):
+        selected = next((k for k, v in LOSSLESS_MODES.items() if v == self.lossless_mode_box.get()), None)
+        if not selected:
+            return
+        self.lossless_mode = selected
+        if self.on_lossless_mode:
+            self.on_lossless_mode(selected)
+        for p, song in list(self.rows.items()):
+            if selected == "cd" and "alac-cd" in song.choices and song.mode != "aac":
+                self.rows[p] = replace(song, mode="alac-cd")
+                self._row(self.rows[p])
+            elif selected == "auto" and song.mode == "alac-cd" and song.choices:
+                self.rows[p] = replace(song, mode=song.choices[0])
+                self._row(self.rows[p])
+        self._selection()
 
     def change_cover_mode(self, _=None):
         selected = next((k for k, v in COVER_MODES.items() if v == self.cover_mode_box.get()), None)

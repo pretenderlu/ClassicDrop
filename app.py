@@ -19,7 +19,7 @@ if not getattr(sys, "frozen", False):
 
 from PIL import Image, ImageTk
 from tkinterdnd2 import DND_FILES, TkinterDnD
-from audio_convert import LABELS
+from audio_convert import DEFAULT_LOSSLESS_MODE, LABELS, LOSSLESS_MODES
 from cover_dialog import BatchCoverDialog, CoverSearchDialog
 from coverflow import CoverFlow
 from device_identity import describe
@@ -84,6 +84,7 @@ class App(RatingMixin):
         if saved.get("browse") in ("all", "album", "artist"):
             browse = saved["browse"]
         cover_mode = saved.get("cover_mode") if saved.get("cover_mode") in COVER_MODES else DEFAULT_COVER_MODE
+        lossless_mode = saved.get("lossless_mode") if saved.get("lossless_mode") in LOSSLESS_MODES else DEFAULT_LOSSLESS_MODE
         px = self.px = theme.scaler(window)
         window.title("ClassicDrop · iPod 音乐管理")
         width = min(px(1100), window.winfo_screenwidth() - px(28))
@@ -102,6 +103,7 @@ class App(RatingMixin):
         self.view = "library"
         self.browse = browse
         self.cover_mode = cover_mode
+        self.lossless_mode = lossless_mode
         self.group = self.album = None
         self.album_rows = {}
         self.group_keys = []
@@ -633,7 +635,8 @@ class App(RatingMixin):
             try:
                 Path(self.settings).parent.mkdir(parents=True, exist_ok=True)
                 Path(self.settings).write_text(
-                    json.dumps({"theme": theme.CURRENT, "browse": self.browse, "cover_mode": self.cover_mode}),
+                    json.dumps({"theme": theme.CURRENT, "browse": self.browse,
+                                "cover_mode": self.cover_mode, "lossless_mode": self.lossless_mode}),
                     encoding="utf8")
             except OSError:
                 pass
@@ -645,6 +648,14 @@ class App(RatingMixin):
         self._remember()
         if not from_dialog:
             self.status.set(f"非正方形封面已设为：{COVER_MODES[mode]}（对后续传入和补齐的封面生效）。")
+
+    def set_lossless_mode(self, mode, *, from_dialog=False):
+        if mode == self.lossless_mode or mode not in LOSSLESS_MODES or self.busy or (not from_dialog and _disabled(self.window)):
+            return
+        self.lossless_mode = mode
+        self._remember()
+        if not from_dialog:
+            self.status.set(f"无损默认规格已设为：{LOSSLESS_MODES[mode]}（对后续导入的无损歌曲生效）。")
 
     def set_theme(self, name):
         if name == theme.CURRENT or name not in theme.THEMES or self.busy or _disabled(self.window):
@@ -994,7 +1005,9 @@ class App(RatingMixin):
                          allow_alac=dev.supports_alac if dev else True,
                          cover_mode=self.cover_mode,
                          supports_covers=dev.supports_covers if dev else True,
-                         on_cover_mode=lambda mode: self.set_cover_mode(mode, from_dialog=True))
+                         on_cover_mode=lambda mode: self.set_cover_mode(mode, from_dialog=True),
+                         lossless_mode=self.lossless_mode,
+                         on_lossless_mode=lambda mode: self.set_lossless_mode(mode, from_dialog=True))
         except Exception:
             system.WINDOWS and self.window.attributes("-disabled", False)
             raise
@@ -1500,6 +1513,12 @@ class App(RatingMixin):
             cover_menu.add_radiobutton(label=label, value=mode, variable=self.cover_mode_choice,
                                        command=lambda mode=mode: self.set_cover_mode(mode))
         menu.add_cascade(label="非正方形封面", menu=cover_menu, state="disabled" if self.busy else "normal")
+        lossless_menu = tk.Menu(menu, tearoff=False)
+        self.lossless_mode_choice = tk.StringVar(self.window, self.lossless_mode)
+        for mode, label in LOSSLESS_MODES.items():
+            lossless_menu.add_radiobutton(label=label, value=mode, variable=self.lossless_mode_choice,
+                                          command=lambda mode=mode: self.set_lossless_mode(mode))
+        menu.add_cascade(label="无损默认规格", menu=lossless_menu, state="disabled" if self.busy else "normal")
         menu.add_command(label="检查更新", command=lambda: self.check_updates(asked=True))
         menu.add_command(label="使用说明", command=lambda: messagebox.showinfo(
             "ClassicDrop " + __version__, dialogs.help_text(BACKUPS), parent=self.window))

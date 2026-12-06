@@ -71,7 +71,7 @@ class DffImportTests(unittest.TestCase):
             songs, errors = scan([src])
             self.assertEqual(errors, [])
             song, = songs
-            self.assertEqual((song.mode, song.choices), ("alac-48", ("alac-48",)))
+            self.assertEqual((song.mode, song.choices), ("alac-48", ("alac-48", "alac-cd")))
             stereo_or_mono = min(channels, 2)
             reference = ffmpeg("-i", src, "-map", "0:a:0", "-ar", 48000, "-ac", stereo_or_mono, "-f", "s24le", "-")
             self.assertLessEqual(abs(len(reference) / (3 * stereo_or_mono) - 11037 * 48000 / 44100), 1)
