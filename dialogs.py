@@ -4,6 +4,8 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from PIL import Image, ImageTk
+
 import lyrics as lyr
 import theme
 
@@ -31,8 +33,12 @@ def help_text(backups_dir):
 
 def center_dialog(parent, dialog):
     dialog.update_idletasks()
-    x = parent.winfo_rootx() + (parent.winfo_width() - dialog.winfo_width()) // 2
-    y = parent.winfo_rooty() + (parent.winfo_height() - dialog.winfo_height()) // 2
+    w = dialog.winfo_width()
+    h = dialog.winfo_height()
+    if w <= 1 or h <= 1:
+        w, h = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+    x = max(0, parent.winfo_rootx() + (parent.winfo_width() - w) // 2)
+    y = max(0, parent.winfo_rooty() + (parent.winfo_height() - h) // 2)
     dialog.geometry(f"+{x}+{y}")
 
 
@@ -242,4 +248,92 @@ def open_lyrics_dialog(parent, px, *, title, initial_text="", source_label="", r
     theme.title_bar(dialog)
     text_box.focus_set()
     return dialog
+
+
+SUPPORT_TIERS = (
+    ("中杯", "¥3"),
+    ("大杯", "¥6"),
+    ("超大杯", "¥12"),
+)
+
+
+def open_support_dialog(parent, px, *, qr_path, on_close):
+    """Centered modal dialog inviting voluntary WeChat appreciation with the 3-tier QR code."""
+    dialog = tk.Toplevel(parent)
+    dialog.withdraw()
+    dialog.title("请我喝一杯")
+    dialog.configure(bg=theme.SURFACE)
+    dialog.resizable(False, False)
+    if parent.winfo_viewable():
+        dialog.transient(parent)
+
+    frame = tk.Frame(dialog, bg=theme.SURFACE, padx=px(24), pady=px(20))
+    frame.pack(fill="both", expand=True)
+
+    tk.Label(frame, text="请作者喝一杯", bg=theme.SURFACE, fg=theme.NAVY,
+             font=(theme.FONT, 14, "bold")).pack(anchor="w")
+    tk.Label(
+        frame,
+        text="ClassicDrop 永久免费开源，无论支持与否功能完全一致。\n如果它帮你重新点亮了手里的 iPod，欢迎请我喝一杯～",
+        bg=theme.SURFACE, fg=theme.MUTED, justify="left", anchor="w",
+        wraplength=px(360), font=(theme.FONT, 9),
+    ).pack(fill="x", pady=px(6, 14))
+
+    tiers = tk.Frame(frame, bg=theme.SURFACE)
+    tiers.pack(fill="x", pady=px(0, 14))
+    for col, (name, price) in enumerate(SUPPORT_TIERS):
+        tiers.columnconfigure(col, weight=1, uniform="tier")
+        border = tk.Frame(tiers, bg=theme.LINE, padx=1, pady=1)
+        border.grid(row=0, column=col, sticky="ew", padx=px(0 if col == 0 else 4, 0 if col == 2 else 4))
+        card = tk.Frame(border, bg=theme.BAR, padx=px(10), pady=px(8))
+        card.pack(fill="both", expand=True)
+        tk.Label(card, text=name, bg=theme.BAR, fg=theme.MUTED, font=(theme.FONT, 9)).pack()
+        tk.Label(card, text=price, bg=theme.BAR, fg=theme.NAVY,
+                 font=(theme.FONT, 12, "bold")).pack(pady=px(2, 0))
+
+    qr_wrap = tk.Frame(frame, bg=theme.LINE, padx=1, pady=1)
+    qr_wrap.pack(pady=px(0, 10))
+    # Always keep a pure-white quiet zone behind the QR code so dark theme never hurts scan reliability.
+    qr_card = tk.Frame(qr_wrap, bg="#ffffff", padx=px(10), pady=px(10))
+    qr_card.pack()
+    dialog._qr_photo = None
+    qr_side = px(208)
+    qr_file = Path(qr_path) if qr_path else None
+    if qr_file is not None and qr_file.is_file():
+        try:
+            with Image.open(qr_file) as raw:
+                resized = raw.convert("RGB").resize((qr_side, qr_side), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(resized, master=dialog)
+            dialog._qr_photo = photo
+            tk.Label(qr_card, image=photo, bg="#ffffff", bd=0).pack()
+        except OSError:
+            dialog._qr_photo = None
+    if dialog._qr_photo is None:
+        tk.Label(qr_card, text="未找到收款码图片资源", bg="#ffffff", fg="#526378",
+                 width=22, height=10, font=(theme.FONT, 9)).pack()
+
+    hint_row = tk.Frame(frame, bg=theme.SURFACE)
+    hint_row.pack(pady=px(0, 14))
+    tk.Label(hint_row, text="●", bg=theme.SURFACE, fg="#07C160", font=(theme.FONT, 8)).pack(side="left", padx=px(0, 4))
+    tk.Label(hint_row, text="微信「扫一扫」，扫码后可直接选择中杯 / 大杯 / 超大杯",
+             bg=theme.SURFACE, fg=theme.MUTED, font=(theme.FONT, 9)).pack(side="left")
+
+    foot = tk.Frame(frame, bg=theme.SURFACE)
+    foot.pack(fill="x")
+    tk.Label(foot, text="感谢每一位热爱 iPod 的朋友", bg=theme.SURFACE, fg=theme.FAINT,
+             font=(theme.FONT, 9)).pack(side="left")
+    ttk.Button(foot, text="关闭", command=on_close).pack(side="right")
+
+    def _cleanup(event):
+        if event.widget is dialog:
+            dialog._qr_photo = None
+            theme.release_tk_vars(dialog)
+
+    dialog.bind("<Escape>", lambda _: on_close())
+    dialog.protocol("WM_DELETE_WINDOW", on_close)
+    dialog.bind("<Destroy>", _cleanup, add="+")
+    center_dialog(parent, dialog)
+    dialog.deiconify()
+    dialog.grab_set()
+    theme.title_bar(dialog)
     return dialog

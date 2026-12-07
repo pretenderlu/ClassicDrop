@@ -24,6 +24,33 @@ MAX_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_CACHE_ITEMS = 128
 AUTO_SELECT_SCORE = 52.0
 
+DEFAULT_COVER_REGION = "auto"
+COVER_REGIONS = {
+    "auto": "自动（智能）",
+    "hk": "中国香港 (HK)",
+    "tw": "中国台湾 (TW)",
+    "cn": "中国大陆 (CN)",
+    "jp": "日本 (JP)",
+    "us": "美国 (US)",
+    "gb": "英国 (UK)",
+}
+COUNTRY_BADGES = {
+    "hk": "HK",
+    "tw": "TW",
+    "cn": "CN",
+    "jp": "JP",
+    "us": "US",
+    "gb": "UK",
+}
+_REGION_ALIASES = {"uk": "gb"}
+
+
+def normalize_region(region):
+    """Normalize an Apple Music storefront code (accepting 'uk' as 'gb')."""
+    key = (region or "").strip().lower()
+    key = _REGION_ALIASES.get(key, key)
+    return key if key in COVER_REGIONS else DEFAULT_COVER_REGION
+
 ALLOWED_IMAGE_HOSTS = (
     "mzstatic.com",
     "dzcdn.net",
@@ -67,6 +94,7 @@ class AlbumCandidate:
     cover_url: str = ""
     score: float = 0.0
     track_name: str = ""
+    country: str = ""
 
     @property
     def summary(self):
@@ -78,7 +106,8 @@ class AlbumCandidate:
         if self.track_count:
             parts.append(f"{self.track_count} 首")
         if self.source:
-            parts.append(self.source)
+            badge = COUNTRY_BADGES.get(self.country)
+            parts.append(f"{self.source} · {badge}" if badge else self.source)
         return " · ".join(parts)
 
 
@@ -205,6 +234,7 @@ def _search_itunes(query, *, country, entity, limit=8):
             thumb_url=thumb_url,
             cover_url=cover_url,
             track_name=track_name,
+            country=country,
         )))
     return results
 
@@ -316,7 +346,12 @@ def _similarity(wanted, actual):
     return SequenceMatcher(None, wanted, actual).ratio()
 
 
-def _score_candidate(candidate, rank, *, query, artist="", album="", title=""):
+def _image_identity(url):
+    parsed = urlparse(url)
+    return (parsed.path or url).lower()
+
+
+def _score_candidate(candidate, rank, *, query, artist="", album="", title="", preferred_country=""):
     q_norm = _norm(query)
     a_norm = _norm(artist)
     alb_norm = _norm(album)
@@ -354,6 +389,8 @@ def _score_candidate(candidate, rank, *, query, artist="", album="", title=""):
     score += max(0.0, 14.0 - rank * 2.0)
     if candidate.source == "Apple Music":
         score += 5.0
+        if preferred_country and candidate.country == preferred_country:
+            score += 3.0
 
     # Penalize tribute/karaoke spam (and lightly de-prioritize live recordings) unless explicitly requested.
     low_query = f"{query} {artist} {album} {title}".casefold()
@@ -365,7 +402,8 @@ def _score_candidate(candidate, rank, *, query, artist="", album="", title=""):
     return round(max(0.0, min(score, 100.0)), 1)
 
 
-def search_albums(query="", *, artist="", album="", title="", limit=10, include_songs=False):
+def search_albums(query="", *, artist="", album="", title="", limit=10, include_songs=False,
+                  region=DEFAULT_COVER_REGION):
     """Query Apple Music (iTunes), Deezer and fallback MusicBrainz for matching album covers and metadata."""
     cleaned = clean_text(query) or default_query(artist, album, title)
     clean_title = clean_text(title, strip_track=True)
@@ -373,16 +411,24 @@ def search_albums(query="", *, artist="", album="", title="", limit=10, include_
     if not cleaned and not song_query:
         return []
     primary = cleaned or song_query
-    has_kana = bool(_KANA.search(primary + " " + song_query))
-    has_cjk = bool(_CJK.search(primary + " " + song_query))
-    countries = ("jp", "hk") if has_kana else (("hk", "us") if has_cjk else ("us", "hk"))
+    norm_region = normalize_region(region)
+    if norm_region != DEFAULT_COVER_REGION:
+        countries = (norm_region,)
+        preferred_country = norm_region
+    else:
+        has_kana = bool(_KANA.search(primary + " " + song_query))
+        has_cjk = bool(_CJK.search(primary + " " + song_query))
+        countries = ("jp", "hk") if has_kana else (("hk", "cn", "tw") if has_cjk else ("us", "gb"))
+        preferred_country = ""
     search_songs = (not clean_text(album)) or (include_songs and bool(song_query))
 
+    primary_limit = 10 if preferred_country else 8
     tasks = [
-        ("iTunes-" + countries[0], lambda c=countries[0]: _search_itunes(primary, country=c, entity="album", limit=8)),
-        ("iTunes-" + countries[1], lambda c=countries[1]: _search_itunes(primary, country=c, entity="album", limit=6)),
-        ("Deezer", lambda: _search_deezer(primary, limit=8)),
+        ("iTunes-" + code, lambda c=code, lim=(primary_limit if idx == 0 else 6): _search_itunes(
+            primary, country=c, entity="album", limit=lim))
+        for idx, code in enumerate(countries)
     ]
+    tasks.append(("Deezer", lambda: _search_deezer(primary, limit=8)))
     if search_songs:
         sq = song_query or primary
         tasks.append(("iTunes-song", lambda c=countries[0], q=sq: _search_itunes(q, country=c, entity="song", limit=8)))
@@ -415,22 +461,37 @@ def search_albums(query="", *, artist="", album="", title="", limit=10, include_
         raise CoverSearchError(diagnostics.friendly_error(errors[0])) from errors[0]
 
     scored = [
-        replace(cand, score=_score_candidate(cand, rank, query=primary, artist=artist, album=album, title=title))
+        replace(cand, score=_score_candidate(
+            cand, rank, query=primary, artist=artist, album=album, title=title,
+            preferred_country=preferred_country,
+        ))
         for rank, cand in raw_hits
     ]
-    scored.sort(key=lambda c: (-c.score, c.source != "Apple Music", c.album.casefold()))
+    scored.sort(key=lambda c: (
+        -c.score,
+        bool(preferred_country and c.country != preferred_country),
+        c.source != "Apple Music",
+        c.album.casefold(),
+        c.country,
+        c.cover_url,
+    ))
 
-    # Deduplicate by cover URL and by normalized (artist, album), keeping the highest-scored entry.
-    seen_urls = set()
-    seen_keys = set()
+    # Deduplicate by artwork path (ignoring CDN shard host) and normalized (artist, album),
+    # while allowing up to 2 genuinely distinct Apple Music cover editions for the same album.
+    seen_imgs = set()
+    seen_keys = {}
     unique = []
     for cand in scored:
+        img_id = _image_identity(cand.cover_url)
         key = (_norm(cand.artist), _norm(cand.album))
-        if cand.cover_url in seen_urls or (key[1] and key in seen_keys):
+        if img_id in seen_imgs:
             continue
-        seen_urls.add(cand.cover_url)
+        if key[1] and key in seen_keys:
+            if cand.source != "Apple Music" or seen_keys[key] >= 2:
+                continue
+        seen_imgs.add(img_id)
         if key[1]:
-            seen_keys.add(key)
+            seen_keys[key] = seen_keys.get(key, 0) + 1
         unique.append(cand)
         if len(unique) >= limit:
             break

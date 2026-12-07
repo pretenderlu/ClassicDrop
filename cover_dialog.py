@@ -45,11 +45,16 @@ def _fit_toplevel(dialog, parent, width, height, min_w, min_h):
     dialog.geometry(f"{w}x{h}+{x}+{y}")
 
 
+_REGION_ITEMS = tuple(online_covers.COVER_REGIONS.items())
+_REGION_BY_LABEL = {label: code for code, label in _REGION_ITEMS}
+
+
 class CoverSearchDialog(tk.Toplevel):
     """Search Apple Music / Deezer / MusicBrainz for one album's cover and metadata."""
 
     def __init__(self, parent, *, artist="", album="", title="", on_apply,
-                 missing_meta=False, initial_candidates=None):
+                 missing_meta=False, initial_candidates=None,
+                 region=online_covers.DEFAULT_COVER_REGION, on_region_change=None):
         super().__init__(parent)
         self.withdraw()
         self.title("在线搜索专辑封面")
@@ -64,6 +69,8 @@ class CoverSearchDialog(tk.Toplevel):
         self.title_hint = (title or "").strip()
         self.on_apply = on_apply
         self.missing_meta = bool(missing_meta)
+        self.region = online_covers.normalize_region(region)
+        self.on_region_change = on_region_change
         self.candidates = []
         self.selected_index = -1
         self.cards = []
@@ -81,12 +88,13 @@ class CoverSearchDialog(tk.Toplevel):
         self.artist_var = tk.StringVar(self, init_artist)
         self.album_var = tk.StringVar(self, init_album)
         self.title_var = tk.StringVar(self, init_title)
+        self.region_var = tk.StringVar(self, online_covers.COVER_REGIONS[self.region])
         self.query_var = tk.StringVar(self, online_covers.default_query(init_artist, init_album, init_title))
         self.status_var = tk.StringVar(self)
         self.apply_meta_var = tk.BooleanVar(self, value=self.missing_meta)
         self._layout()
         self.bind("<Escape>", lambda _: self.cancel())
-        _fit_toplevel(self, parent, self.px(680), self.px(560), self.px(560), self.px(420))
+        _fit_toplevel(self, parent, self.px(750), self.px(560), self.px(630), self.px(420))
         self.deiconify()
         self.grab_set()
         theme.title_bar(self)
@@ -121,25 +129,35 @@ class CoverSearchDialog(tk.Toplevel):
         tk.Label(search_row, text="专辑名", bg=theme.BAR, fg=theme.MUTED, anchor="w",
                  font=(theme.FONT, 8)).grid(row=0, column=1, sticky="w", padx=px(0, 6))
         tk.Label(search_row, text="歌名", bg=theme.BAR, fg=theme.MUTED, anchor="w",
-                 font=(theme.FONT, 8)).grid(row=0, column=2, sticky="w", padx=px(0, 8))
+                 font=(theme.FONT, 8)).grid(row=0, column=2, sticky="w", padx=px(0, 6))
+        tk.Label(search_row, text="地区", bg=theme.BAR, fg=theme.MUTED, anchor="w",
+                 font=(theme.FONT, 8)).grid(row=0, column=3, sticky="w", padx=px(0, 8))
 
         self.artist_entry = ttk.Entry(search_row, textvariable=self.artist_var)
         self.artist_entry.grid(row=1, column=0, sticky="ew", padx=px(0, 6), pady=px(2, 0))
         self.album_entry = ttk.Entry(search_row, textvariable=self.album_var)
         self.album_entry.grid(row=1, column=1, sticky="ew", padx=px(0, 6), pady=px(2, 0))
         self.title_entry = ttk.Entry(search_row, textvariable=self.title_var)
-        self.title_entry.grid(row=1, column=2, sticky="ew", padx=px(0, 8), pady=px(2, 0))
+        self.title_entry.grid(row=1, column=2, sticky="ew", padx=px(0, 6), pady=px(2, 0))
         # Keep query_entry as an alias for album_entry for callers/tests inspecting the primary search input.
         self.query_entry = self.album_entry
+
+        self.region_combo = ttk.Combobox(
+            search_row, textvariable=self.region_var,
+            values=[label for _, label in _REGION_ITEMS],
+            state="readonly", width=13,
+        )
+        self.region_combo.grid(row=1, column=3, sticky="ew", padx=px(0, 8), pady=px(2, 0))
+        self.region_combo.bind("<<ComboboxSelected>>", self._region_selected)
 
         self.artist_entry.bind("<Return>", lambda _: self.start_search())
         self.album_entry.bind("<Return>", lambda _: self.start_search())
         self.title_entry.bind("<Return>", lambda _: self.start_search(prefer_title=True))
 
         self.search_button = ttk.Button(search_row, text="搜索", style="Accent.TButton", command=self.start_search)
-        self.search_button.grid(row=1, column=3, padx=px(0, 5), pady=px(2, 0))
+        self.search_button.grid(row=1, column=4, padx=px(0, 5), pady=px(2, 0))
         self.clear_fields_button = ttk.Button(search_row, text="清空", command=self.clear_fields)
-        self.clear_fields_button.grid(row=1, column=4, pady=px(2, 0))
+        self.clear_fields_button.grid(row=1, column=5, pady=px(2, 0))
 
         tk.Label(top, textvariable=self.status_var, bg=theme.BAR, fg=theme.MUTED, anchor="w",
                  font=(theme.FONT, 9)).grid(row=1, sticky="ew", pady=px(6, 0))
@@ -192,6 +210,16 @@ class CoverSearchDialog(tk.Toplevel):
         self.status_var.set("已清空条件，可手动输入专辑名、歌名或歌手后点「搜索」。")
         self.album_entry.focus_set()
 
+    def _region_selected(self, _event=None):
+        chosen = _REGION_BY_LABEL.get(self.region_var.get(), online_covers.DEFAULT_COVER_REGION)
+        if chosen == self.region:
+            return
+        self.region = chosen
+        if self.on_region_change is not None:
+            self.on_region_change(chosen)
+        if not self.downloading and self._composed_query():
+            self.start_search()
+
     def start_search(self, *, prefer_title=False):
         if self.downloading:
             return
@@ -206,10 +234,15 @@ class CoverSearchDialog(tk.Toplevel):
             return
         self.search_gen += 1
         gen = self.search_gen
+        region = self.region
         self.searching = True
         self.search_button.configure(state="disabled")
         self.apply_button.configure(state="disabled")
-        self.status_var.set(f"正在检索「{query}」的封面与专辑信息…")
+        if region != online_covers.DEFAULT_COVER_REGION:
+            label = online_covers.COVER_REGIONS[region]
+            self.status_var.set(f"正在从 {label} 检索「{query}」的封面与专辑信息…")
+        else:
+            self.status_var.set(f"正在检索「{query}」的封面与专辑信息…")
         self._clear_cards("正在搜索…")
         search_album = "" if (prefer_title and title) else album
         include_songs = bool(title)
@@ -219,7 +252,7 @@ class CoverSearchDialog(tk.Toplevel):
             try:
                 hits = online_covers.search_albums(
                     query, artist=artist, album=search_album, title=title,
-                    limit=12, include_songs=include_songs,
+                    limit=12, include_songs=include_songs, region=region,
                 )
                 if not cancelled.is_set():
                     messages.put(("results", gen, hits))
@@ -421,7 +454,8 @@ class CoverSearchDialog(tk.Toplevel):
 class BatchCoverDialog(tk.Toplevel):
     """Fetch covers for multiple missing-cover albums in parallel, preview and confirm before applying."""
 
-    def __init__(self, parent, *, targets, on_apply, heading="批量在线抓取缺失封面", allow_meta_fill=True):
+    def __init__(self, parent, *, targets, on_apply, heading="批量在线抓取缺失封面", allow_meta_fill=True,
+                 region=online_covers.DEFAULT_COVER_REGION, on_region_change=None):
         super().__init__(parent)
         self.withdraw()
         self.title(heading)
@@ -434,22 +468,27 @@ class BatchCoverDialog(tk.Toplevel):
         self.targets = list(targets)
         self.on_apply = on_apply
         self.allow_meta_fill = allow_meta_fill
+        self.region = online_covers.normalize_region(region)
+        self.on_region_change = on_region_change
         self.rows = []  # per-target dicts: target, var, check, canvas, info_lbl, pick_btn, candidates, chosen, bytes
         self.photos = {}
         self.fetching = False
         self.applying = False
+        self.batch_gen = 0
         self.stop_fetch = Event()
         self.cancelled = Event()
         self.messages = Queue()
         self.timer = None
         self.done_count = 0
+        self.batch_total = len(self.targets)
 
         self.status_var = tk.StringVar(self, f"准备抓取 {len(self.targets)} 张无封面专辑…")
         self.count_var = tk.StringVar(self)
         self.fill_meta_var = tk.BooleanVar(self, value=True)
+        self.region_var = tk.StringVar(self, online_covers.COVER_REGIONS[self.region])
         self._layout()
         self.bind("<Escape>", lambda _: self.cancel())
-        _fit_toplevel(self, parent, self.px(740), self.px(560), self.px(600), self.px(420))
+        _fit_toplevel(self, parent, self.px(800), self.px(560), self.px(660), self.px(420))
         self.deiconify()
         self.grab_set()
         theme.title_bar(self)
@@ -469,6 +508,14 @@ class BatchCoverDialog(tk.Toplevel):
                  font=(theme.FONT, 10)).grid(row=0, column=0, sticky="ew")
         top_btns = tk.Frame(top, bg=theme.BAR)
         top_btns.grid(row=0, column=1, sticky="e")
+        tk.Label(top_btns, text="地区", bg=theme.BAR, fg=theme.MUTED, font=(theme.FONT, 9)).pack(side="left", padx=px(8, 4))
+        self.region_combo = ttk.Combobox(
+            top_btns, textvariable=self.region_var,
+            values=[label for _, label in _REGION_ITEMS],
+            state="readonly", width=13,
+        )
+        self.region_combo.pack(side="left", padx=px(0, 8))
+        self.region_combo.bind("<<ComboboxSelected>>", self._region_selected)
         self.stop_button = ttk.Button(top_btns, text="停止抓取", command=self._stop)
         self.stop_button.pack(side="left", padx=px(0, 6))
         self.select_all_button = ttk.Button(top_btns, text="全选已匹配", command=lambda: self._toggle_all(True))
@@ -522,7 +569,7 @@ class BatchCoverDialog(tk.Toplevel):
             self.rows.append({
                 "target": target, "var": var, "check": check, "canvas": canvas,
                 "info_lbl": info_lbl, "pick_btn": pick_btn,
-                "candidates": None, "chosen": None, "bytes": None,
+                "candidates": None, "candidates_region": None, "chosen": None, "bytes": None, "manual": False,
             })
 
         ttk.Separator(self).grid(row=2, sticky="ew")
@@ -542,24 +589,76 @@ class BatchCoverDialog(tk.Toplevel):
         self.apply_button.pack(side="left")
         self._update_counts()
 
-    def _start_batch(self):
+    def _region_selected(self, _event=None):
+        chosen = _REGION_BY_LABEL.get(self.region_var.get(), online_covers.DEFAULT_COVER_REGION)
+        if chosen == self.region:
+            return
+        self.region = chosen
+        if self.on_region_change is not None:
+            self.on_region_change(chosen)
+        if self.applying:
+            return
+        pending_indices = []
+        for idx, row in enumerate(self.rows):
+            if row["manual"]:
+                continue
+            row["candidates"] = None
+            row["candidates_region"] = None
+            row["chosen"] = None
+            row["bytes"] = None
+            row["var"].set(False)
+            row["check"].configure(state="disabled")
+            row["pick_btn"].configure(text="手动搜索")
+            self.photos.pop(idx, None)
+            canvas = row["canvas"]
+            canvas.delete("all")
+            center = int(canvas["width"]) // 2 + 1
+            canvas.create_text(center, center, text="等待", fill=theme.MUTED, font=(theme.FONT, 8))
+            row["info_lbl"].configure(text="等待重新检索…", fg=theme.MUTED)
+            pending_indices.append(idx)
+        self._update_counts()
+        if pending_indices:
+            self._start_batch(indices=pending_indices)
+
+    def _child_region_changed(self, chosen):
+        chosen = online_covers.normalize_region(chosen)
+        if chosen != self.region:
+            self.region = chosen
+            self.region_var.set(online_covers.COVER_REGIONS[chosen])
+            if self.on_region_change is not None:
+                self.on_region_change(chosen)
+
+    def _start_batch(self, *, indices=None):
+        self.stop_fetch.set()
+        self.stop_fetch = Event()
+        self.batch_gen += 1
+        gen = self.batch_gen
+        region = self.region
         self.fetching = True
         self.done_count = 0
+        work_indices = list(range(len(self.targets))) if indices is None else list(indices)
+        self.batch_total = len(work_indices)
+        self.stop_button.configure(state="normal")
+        if region != online_covers.DEFAULT_COVER_REGION:
+            label = online_covers.COVER_REGIONS[region]
+            self.status_var.set(f"正在从 {label} 抓取 {self.batch_total} 张专辑…")
+        else:
+            self.status_var.set(f"正在抓取 0/{self.batch_total} 张专辑…")
         messages, stop_fetch, cancelled = self.messages, self.stop_fetch, self.cancelled
-        targets = list(self.targets)
+        targets = [(idx, self.targets[idx]) for idx in work_indices]
         side = self.px(48)
 
         def fetch_one(idx, target):
             if stop_fetch.is_set() or cancelled.is_set():
                 return
-            messages.put(("row_start", idx))
+            messages.put(("row_start", gen, idx))
             query = target.query
             if not query:
-                messages.put(("row_done", idx, [], None, "缺少可搜索的专辑或歌曲名"))
+                messages.put(("row_done", gen, idx, [], None, "缺少可搜索的专辑或歌曲名", region))
                 return
             try:
                 hits = online_covers.search_albums(query, artist=target.artist, album=target.album,
-                                                   title=target.title, limit=8)
+                                                   title=target.title, limit=8, region=region)
                 thumb_img = None
                 if hits and not stop_fetch.is_set() and not cancelled.is_set():
                     try:
@@ -568,21 +667,21 @@ class BatchCoverDialog(tk.Toplevel):
                     except Exception:
                         thumb_img = None
                 if not cancelled.is_set():
-                    messages.put(("row_done", idx, hits, thumb_img, ""))
+                    messages.put(("row_done", gen, idx, hits, thumb_img, "", region))
             except Exception as exc:
                 if not cancelled.is_set():
-                    messages.put(("row_done", idx, [], None, diagnostics.friendly_error(exc)))
+                    messages.put(("row_done", gen, idx, [], None, diagnostics.friendly_error(exc), region))
 
         def worker():
             with ThreadPoolExecutor(max_workers=3) as pool:
-                futures = [pool.submit(fetch_one, idx, t) for idx, t in enumerate(targets)]
+                futures = [pool.submit(fetch_one, idx, t) for idx, t in targets]
                 for fut in as_completed(futures):
                     try:
                         fut.result()
                     except Exception:
                         pass
             if not cancelled.is_set():
-                messages.put(("batch_done",))
+                messages.put(("batch_done", gen))
 
         Thread(target=worker, daemon=True).start()
 
@@ -607,6 +706,7 @@ class BatchCoverDialog(tk.Toplevel):
         def picked(data, cand, _apply_meta):
             row["chosen"] = cand
             row["bytes"] = data
+            row["manual"] = True
             row["check"].configure(state="normal")
             row["var"].set(True)
             row["pick_btn"].configure(text="换一张")
@@ -616,7 +716,8 @@ class BatchCoverDialog(tk.Toplevel):
         CoverSearchDialog(
             self, artist=target.artist, album=target.album, title=target.title,
             on_apply=picked, missing_meta=missing,
-            initial_candidates=row["candidates"],
+            initial_candidates=row["candidates"] if row.get("candidates_region") == self.region else None,
+            region=self.region, on_region_change=self._child_region_changed,
         )
 
     def _render_row_match(self, idx, cand, img):
@@ -692,7 +793,9 @@ class BatchCoverDialog(tk.Toplevel):
                 msg = self.messages.get_nowait()
                 kind = msg[0]
                 if kind == "row_start":
-                    idx = msg[1]
+                    gen, idx = msg[1], msg[2]
+                    if gen != self.batch_gen:
+                        continue
                     row = self.rows[idx]
                     if row["chosen"] is None:
                         row["info_lbl"].configure(text="正在检索…")
@@ -701,10 +804,13 @@ class BatchCoverDialog(tk.Toplevel):
                         center = int(canvas["width"]) // 2 + 1
                         canvas.create_text(center, center, text="…", fill=theme.MUTED, font=(theme.FONT, 9))
                 elif kind == "row_done":
-                    idx, hits, img, err = msg[1], msg[2], msg[3], msg[4]
+                    gen, idx, hits, img, err, used_region = msg[1], msg[2], msg[3], msg[4], msg[5], msg[6]
+                    if gen != self.batch_gen:
+                        continue
                     self.done_count += 1
                     row = self.rows[idx]
                     row["candidates"] = hits
+                    row["candidates_region"] = used_region
                     # Don't overwrite if the user already manually picked a cover for this row.
                     if row["chosen"] is None:
                         if hits:
@@ -721,9 +827,11 @@ class BatchCoverDialog(tk.Toplevel):
                             canvas.create_text(center, center, text="未命中", fill=theme.MUTED, font=(theme.FONT, 8))
                             row["info_lbl"].configure(text=err or "未找到匹配封面，可点右侧「手动搜索」。")
                     if self.fetching and not self.applying:
-                        self.status_var.set(f"正在抓取 {self.done_count}/{len(self.rows)} 张专辑…")
+                        self.status_var.set(f"正在抓取 {self.done_count}/{self.batch_total} 张专辑…")
                     self._update_counts()
                 elif kind == "batch_done":
+                    if msg[1] != self.batch_gen:
+                        continue
                     self.fetching = False
                     self.stop_button.configure(state="disabled")
                     if not self.applying:

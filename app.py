@@ -31,7 +31,7 @@ import mac_update
 from import_dialog import ALL_MEDIA_TYPES, AUDIO_TYPES, ImportDialog, MEDIA_KIND_NAMES, NewPlaylist, playlist_targets
 from media_player import AudioPlayer, VideoPreviewDialog, decode_audio_wav, format_clock
 import native_photos
-from online_covers import AlbumTarget
+from online_covers import AlbumTarget, DEFAULT_COVER_REGION, normalize_region
 from photo_panel import PhotoPanel
 from podcast_dialog import PodcastFeedDialog
 from ratings import RatingMixin
@@ -54,6 +54,14 @@ import system
 BACKUPS = system.DATA / "Backups"
 SETTINGS = BACKUPS.with_name("settings.json")
 MOD = system.MOD
+
+
+def _asset_path(*parts):
+    base = Path(getattr(sys, "_MEIPASS", BASE))
+    candidate = base.joinpath(*parts)
+    if candidate.is_file():
+        return candidate
+    return BASE.joinpath(*parts)
 
 
 def _has_library(path):
@@ -93,7 +101,7 @@ class App(RatingMixin):
         check_updates asks GitHub for a newer release shortly after start.
         """
         self.window = window
-        self.latest_update = self.update_dialog = self.feedback_dialog = None
+        self.latest_update = self.update_dialog = self.feedback_dialog = self.support_dialog = None
         self.history_stamp = 0
         self.settings = settings
         saved = {}
@@ -107,6 +115,7 @@ class App(RatingMixin):
         if saved.get("browse") in ("all", "album", "artist"):
             browse = saved["browse"]
         cover_mode = saved.get("cover_mode") if saved.get("cover_mode") in COVER_MODES else DEFAULT_COVER_MODE
+        cover_region = normalize_region(saved.get("cover_region"))
         lossless_mode = saved.get("lossless_mode") if saved.get("lossless_mode") in LOSSLESS_MODES else DEFAULT_LOSSLESS_MODE
         duplicate_mode = saved.get("duplicate_mode") if saved.get("duplicate_mode") in DUPLICATE_MODES else DEFAULT_DUPLICATE_MODE
         lyrics_mode = saved.get("lyrics_mode") if saved.get("lyrics_mode") in LYRICS_MODES else DEFAULT_LYRICS_MODE
@@ -135,6 +144,7 @@ class App(RatingMixin):
         self.view = "library"
         self.browse = browse
         self.cover_mode = cover_mode
+        self.cover_region = cover_region
         self.lossless_mode = lossless_mode
         self.duplicate_mode = duplicate_mode
         self.lyrics_mode = lyrics_mode
@@ -408,6 +418,8 @@ class App(RatingMixin):
             label.bind("<Enter>", lambda _: label.configure(fg=theme.BLUE))
             label.bind("<Leave>", lambda _: label.configure(fg=theme.MUTED))
             return label
+        self.support_link = link("请我喝一杯", self.open_support)
+        self.support_link.pack(side="left", padx=px(0, 14))
         self.github_link = link("GitHub", lambda: webbrowser.open(PROJECT_URL, new=2))
         self.github_link.pack(side="left", padx=px(0, 14))
         self.feedback_link = link("反馈", self.open_feedback)
@@ -789,7 +801,8 @@ class App(RatingMixin):
                 Path(self.settings).parent.mkdir(parents=True, exist_ok=True)
                 Path(self.settings).write_text(
                     json.dumps({"theme": theme.CURRENT, "browse": self.browse,
-                                "cover_mode": self.cover_mode, "lossless_mode": self.lossless_mode,
+                                "cover_mode": self.cover_mode, "cover_region": self.cover_region,
+                                "lossless_mode": self.lossless_mode,
                                 "duplicate_mode": self.duplicate_mode, "lyrics_mode": self.lyrics_mode,
                                 "subtitle_font": self.subtitle_font, "subtitle_size": self.subtitle_size,
                                 "confirmed_unverified": sorted(self.confirmed_unverified)}),
@@ -815,6 +828,13 @@ class App(RatingMixin):
         self._remember()
         if not from_dialog:
             self.status.set(f"非正方形封面已设为：{COVER_MODES[mode]}（对后续传入和补齐的封面生效）。")
+
+    def set_cover_region(self, region):
+        normalized = normalize_region(region)
+        if normalized == self.cover_region:
+            return
+        self.cover_region = normalized
+        self._remember()
 
     def set_lossless_mode(self, mode, *, from_dialog=False):
         if mode == self.lossless_mode or mode not in LOSSLESS_MODES or self.busy or (not from_dialog and _disabled(self.window)):
@@ -1568,7 +1588,9 @@ class App(RatingMixin):
                          on_subtitle_style=lambda f, s: self.set_subtitle_style(f, s, from_dialog=True),
                          lyrics_mode=self.lyrics_mode,
                          on_lyrics_mode=lambda mode: self.set_lyrics_mode(mode, from_dialog=True),
-                         supports_lyrics=getattr(dev, "supports_lyrics", True) if dev else True)
+                         supports_lyrics=getattr(dev, "supports_lyrics", True) if dev else True,
+                         cover_region=self.cover_region,
+                         on_cover_region=self.set_cover_region)
         except Exception:
             system.WINDOWS and self.window.attributes("-disabled", False)
             raise
@@ -1874,7 +1896,8 @@ class App(RatingMixin):
             self._commit_online_covers(custom, desired=desired, album_count=1)
 
         CoverSearchDialog(self.window, artist=artist, album=album, title=title,
-                          on_apply=apply_online, missing_meta=missing_meta)
+                          on_apply=apply_online, missing_meta=missing_meta,
+                          region=self.cover_region, on_region_change=self.set_cover_region)
 
     def fetch_missing_device_covers(self):
         dev = self.device
@@ -1923,7 +1946,8 @@ class App(RatingMixin):
             self._commit_online_covers(custom, desired=desired, album_count=len(selections))
 
         BatchCoverDialog(self.window, targets=targets, on_apply=apply_batch,
-                         heading="批量在线补齐 iPod 缺失封面")
+                         heading="批量在线补齐 iPod 缺失封面",
+                         region=self.cover_region, on_region_change=self.set_cover_region)
 
     def delete_music(self, *, all_music=False):
         self._flush_ratings(lambda: self._delete_music(all_music=all_music))
@@ -2489,6 +2513,21 @@ class App(RatingMixin):
                                    parent=self.window)
             return False
         return True
+
+    def open_support(self):
+        """Show the centered voluntary support dialog with the 3-tier WeChat QR code."""
+        if self.support_dialog and self.support_dialog.winfo_exists():
+            return
+        self.support_dialog = dialogs.open_support_dialog(
+            self.window, self.px,
+            qr_path=_asset_path("assets", "support_qr.png"),
+            on_close=self.close_support,
+        )
+
+    def close_support(self):
+        if self.support_dialog and self.support_dialog.winfo_exists():
+            self.support_dialog.destroy()
+        self.support_dialog = None
 
     def open_feedback(self):
         """Prepare the diagnostics for an Issue: environment, the last error and the recent log."""

@@ -22,7 +22,7 @@ from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_FILETYPES, LYRICS_MODES, clean_l
 from media_player import AudioPlayer, VideoFrameStreamer, VideoPreviewDialog, decode_audio_wav, format_clock
 from music_import import Cover, FIELDS, cover_size, scan_inputs
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, square_cover
-from online_covers import AlbumTarget
+from online_covers import AlbumTarget, DEFAULT_COVER_REGION, normalize_region
 import system
 import theme
 from video_convert import (CLASSIC_VIDEO, DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, SUBTITLE_SIZES,
@@ -82,7 +82,8 @@ class ImportDialog(tk.Toplevel):
                  on_lossless_mode=None, allow_podcasts=True, allow_video=True, video_profile=None,
                  default_kind="music", subtitle_font=DEFAULT_SUBTITLE_FONT,
                  subtitle_size=DEFAULT_SUBTITLE_SIZE, on_subtitle_style=None,
-                 lyrics_mode=DEFAULT_LYRICS_MODE, on_lyrics_mode=None, supports_lyrics=True):
+                 lyrics_mode=DEFAULT_LYRICS_MODE, on_lyrics_mode=None, supports_lyrics=True,
+                 cover_region=DEFAULT_COVER_REGION, on_cover_region=None):
         super().__init__(parent)
         self.withdraw()
         self.title("导入预览")
@@ -104,6 +105,8 @@ class ImportDialog(tk.Toplevel):
         self.lyrics_mode = lyrics_mode if lyrics_mode in LYRICS_MODES else DEFAULT_LYRICS_MODE
         self.on_lyrics_mode = on_lyrics_mode
         self.supports_lyrics = supports_lyrics
+        self.cover_region = normalize_region(cover_region)
+        self.on_cover_region = on_cover_region
         self.subtitle_font = subtitle_font or DEFAULT_SUBTITLE_FONT
         self.subtitle_size = subtitle_size if subtitle_size in SUBTITLE_SIZES else DEFAULT_SUBTITLE_SIZE
         self.on_subtitle_style = on_subtitle_style
@@ -1398,7 +1401,13 @@ class ImportDialog(tk.Toplevel):
             self._ready()
 
         CoverSearchDialog(self, artist=artist, album=album, title=title,
-                          on_apply=apply_online, missing_meta=missing_meta)
+                          on_apply=apply_online, missing_meta=missing_meta,
+                          region=self.cover_region, on_region_change=self._set_cover_region)
+
+    def _set_cover_region(self, region):
+        self.cover_region = normalize_region(region)
+        if self.on_cover_region is not None:
+            self.on_cover_region(self.cover_region)
 
     def fetch_missing_covers(self):
         if self.scanning or not self.supports_covers:
@@ -1450,7 +1459,8 @@ class ImportDialog(tk.Toplevel):
             if applied_songs:
                 self.status.set(f"已为 {applied_albums} 张专辑（{applied_songs} 首歌曲）应用在线封面。")
 
-        BatchCoverDialog(self, targets=targets, on_apply=apply_batch, heading="批量抓取缺失封面")
+        BatchCoverDialog(self, targets=targets, on_apply=apply_batch, heading="批量抓取缺失封面",
+                         region=self.cover_region, on_region_change=self._set_cover_region)
 
     def select_all(self, _=None):
         self.tree.selection_set(self.tree.get_children())

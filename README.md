@@ -1,12 +1,12 @@
-# ClassicDrop 1.9.8
+# ClassicDrop 1.9.9
 
 Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classic（已在 2009 年末 160 GB 薄款上真机验证）、iPod video（5/5.5 代）、iPod 1–4 代、iPod mini（1/2 代）、iPod nano（1–7 代）与 iPod shuffle（1–4 代），所有日常操作都在本地完成，见「支持的机型」。支持 Windows 10/11 x64、macOS 12+（Apple 芯片）与 macOS 10.13+（Intel 芯片，10.13–11 为二进制兼容、尚未实机测试）；在 Windows 11 ARM64 电脑上以模拟方式运行 x64 版（Windows 10 ARM64 不能运行 x64 程序，不支持）。
 
 ## 安装与更新
 
-从 [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) 或中国大陆镜像 [CNB 发行版](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)（免登录直下）下载 `ClassicDropSetup-v1.9.8.exe` 并运行。程序装在 `%LOCALAPPDATA%\Programs\ClassicDrop`，安装和卸载都不需要管理员权限。同一页面的 `ClassicDrop-Windows-x64.zip` 是免安装版，解压后运行其中的 ClassicDrop.exe。
+从 [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) 或中国大陆镜像 [CNB 发行版](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)（免登录直下）下载 `ClassicDropSetup-v1.9.9.exe` 并运行。程序装在 `%LOCALAPPDATA%\Programs\ClassicDrop`，安装和卸载都不需要管理员权限。同一页面的 `ClassicDrop-Windows-x64.zip` 是免安装版，解压后运行其中的 ClassicDrop.exe。
 
-启动后程序会查询最新的正式版本（优先 GitHub，无法访问时自动切换至 CNB 国内镜像）。窗口右下角有 GitHub 链接、「反馈」和当前版本号。点「反馈」会打开一个小窗口，列出诊断信息（软件版本、Windows 版本、iPod 机型、最近一次报错和最近的运行日志）供先过目，再复制到剪贴板并打开 GitHub 的新建 Issue 页面。运行日志存在 `%LOCALAPPDATA%\ClassicDrop\Logs`，最多 3 个文件、每个 1 MB，会自动轮替。日志里会记录歌曲文件名；设备序列号、FireWire GUID 和设备名称一律不写入，写日志和诊断信息前会被替换成「[已隐藏]」，你的用户文件夹显示为 `~`。点版本号可以查看各个版本的更新记录。有新版本时，版本号旁边会出现一个红点，更新记录里会多出「下载并安装」按钮。点它之后程序下载安装包（GitHub 连接失败或中断时会自动切换至 CNB 镜像下载），核对 SHA-256 校验值，再自动安装并重新打开。正在传歌，或待传列表里还有歌曲时，需要先处理完再更新。也可以随时点「工具与备份 → 检查更新」。下载失败时可以重试，或打开发布页手动下载。查询只访问发布接口，不上传任何曲库或设备信息。
+启动后程序会查询最新的正式版本（优先 GitHub，无法访问时自动切换至 CNB 国内镜像）。窗口右下角有「请我喝一杯」（自愿支持作者的独立二维码弹窗）、GitHub 链接、「反馈」和当前版本号。点「反馈」会打开一个小窗口，列出诊断信息（软件版本、Windows 版本、iPod 机型、最近一次报错和最近的运行日志）供先过目，再复制到剪贴板并打开 GitHub 的新建 Issue 页面。运行日志存在 `%LOCALAPPDATA%\ClassicDrop\Logs`，最多 3 个文件、每个 1 MB，会自动轮替。日志里会记录歌曲文件名；设备序列号、FireWire GUID 和设备名称一律不写入，写日志和诊断信息前会被替换成「[已隐藏]」，你的用户文件夹显示为 `~`。点版本号可以查看各个版本的更新记录。有新版本时，版本号旁边会出现一个红点，更新记录里会多出「下载并安装」按钮。点它之后程序下载安装包（GitHub 连接失败或中断时会自动切换至 CNB 镜像下载），核对 SHA-256 校验值，再自动安装并重新打开。正在传歌，或待传列表里还有歌曲时，需要先处理完再更新。也可以随时点「工具与备份 → 检查更新」。下载失败时可以重试，或打开发布页手动下载。查询只访问发布接口，不上传任何曲库或设备信息。
 
 ## macOS
 
@@ -59,7 +59,7 @@ Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classi
 
 带内嵌封面的歌曲传入时，ClassicDrop 会为 iPod 原厂播放界面生成缩略图，并把封面关联到对应的歌曲。FLAC、WAV、DSF 或 DFF 内嵌的 JPEG、PNG 封面也会随转码保存在 M4A 中，有多张时优先使用标记为正面的图片。非正方形封面默认使用白底居中留白补齐（融入 iPod 白色播放界面，同时正确合成带透明通道的 PNG），也可以在「导入预览」右侧直接切换为黑底留白、居中裁剪填满或保留原图比例（按 iTunes 原生 `MHNI` 方式记录真实宽高与边距）并实时预览效果，所选行为会自动记住为默认（也可在「工具与备份 → 非正方形封面」中随时调整）。
 
-如果旧版传入的歌在 iPod 上缺封面，连接设备后点「工具与备份 → 补齐设备封面」会从机内音频提取内嵌图；若机内音频本身没有内嵌封面，可点「工具与备份 → 在线补齐缺失封面…」批量从 Apple Music / Deezer / MusicBrainz 抓取候选封面，确认后直接写入原厂封面库（也可右键任意专辑或歌曲选择「在线抓取封面与信息…」单张搜索并可选补全专辑/歌手信息）。操作完成后即可安全弹出，在 iPod 上打开歌曲查看。
+如果旧版传入的歌在 iPod 上缺封面，连接设备后点「工具与备份 → 补齐设备封面」会从机内音频提取内嵌图；若机内音频本身没有内嵌封面，可点「工具与备份 → 在线补齐缺失封面…」批量从 Apple Music（支持自动智能选区或手动切换 HK / TW / CN / JP / US / UK 地区）/ Deezer / MusicBrainz 抓取候选封面，确认后直接写入原厂封面库（也可右键任意专辑或歌曲选择「在线抓取封面与信息…」单张搜索并可选补全专辑/歌手信息）。操作完成后即可安全弹出，在 iPod 上打开歌曲查看。
 
 **原厂歌词支持与时间戳精简**：支持所有具备原厂歌词界面的 iPod（iPod classic 6/6.5/7 代、iPod video 5/5.5 代与 iPod nano 1–7 代；nano 5–7 代自动同步写入 SQLite `Extras.itdb` 歌词表）。导入歌曲或 CUE 分轨时，会自动配对同目录同名 `.lrc` / `.txt` 外挂歌词（兼容 UTF-8 / UTF-16 / GBK / Big5 / Shift-JIS）或读取音频内嵌歌词；默认自动按时间轴展开多时间戳副歌并精简剥离 LRC / 逐字时间戳与控制头（保留作词/作曲正文与双语排列），再以 iPod 兼容格式写入音频（MP3 为 ID3v2.3 UTF-16 `USLT`，M4A 为 `©lyr`）并置位 `lyrics_flag`。在「导入预览」和曲库右键菜单均可打开 **「查看 / 编辑歌词…」** 实时导入、预览、精简或修改；也可以点 **「工具与备份 → 整理机内歌词…」** 一键批量清理老曲库的时间戳并修复缺失的歌词显示标志，或在 **「工具与备份 → 歌词处理」** 切换默认策略（自动清理时间戳 / 保留原样 / 不导入歌词）。
 

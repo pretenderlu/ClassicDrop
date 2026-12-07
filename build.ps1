@@ -21,6 +21,7 @@ $argsList = @(
     "--workpath", $BuildDirectory, "--specpath", $BuildDirectory, "--distpath", $Destination,
     "--icon", (Join-Path $projectPath "ClassicDrop.ico"),
     "--add-data", ((Join-Path $projectPath "ClassicDrop.ico") + ";."),
+    "--add-data", ((Join-Path $projectPath "assets\support_qr.png") + ";assets"),
     "--add-data", ((Join-Path $projectPath "LICENSE") + ";licenses"),
     "--add-data", ((Join-Path $projectPath "vendor/COPYING.md") + ";licenses"),
     "--add-data", ((Join-Path $projectPath "vendor/iPodDB/iTunesDB/writer/calcHashAB.wasm.b64") + ";iPodDB/iTunesDB/writer"),

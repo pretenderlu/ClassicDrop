@@ -530,6 +530,202 @@ class OnlineCoverUITests(unittest.TestCase):
         self.assertEqual(len(applied), 1)
         self.assertEqual((applied[0][1].artist, applied[0][1].album, applied[0][2]), ("周杰伦", "叶惠美", True))
 
+    def test_search_albums_six_regions_uk_alias_badges_and_regional_dedup(self):
+        self.assertEqual(oc.normalize_region("uk"), "gb")
+        self.assertEqual(oc.normalize_region("UK"), "gb")
+        self.assertEqual(oc.normalize_region("JP"), "jp")
+        self.assertEqual(oc.normalize_region("unknown"), "auto")
+
+        # 1) Auto routing: CJK -> hk/cn/tw, Kana -> jp/hk, Latin -> us/gb.
+        for query, expected_countries in (
+            ("周杰伦 范特西", ("country=hk", "country=cn", "country=tw")),
+            ("宇多田ヒカル First Love", ("country=jp", "country=hk")),
+            ("Oasis Definitely Maybe", ("country=us", "country=gb")),
+        ):
+            calls = []
+            def fake_auto(req, timeout=None, context=None, _calls=calls):
+                _calls.append(req.full_url)
+                return _FakeResponse({"results": [], "data": [], "releases": []}, req.full_url)
+            with patch.object(oc, "urlopen", side_effect=fake_auto):
+                oc.search_albums(query)
+            for token in expected_countries:
+                self.assertTrue(any(token in u for u in calls), f"{query} missing {token} in {calls}")
+
+        # 2) Explicit region="uk" queries country=gb and labels summary as Apple Music · UK.
+        for region_in, country_param, badge in (
+            ("hk", "country=hk", "Apple Music · HK"),
+            ("tw", "country=tw", "Apple Music · TW"),
+            ("cn", "country=cn", "Apple Music · CN"),
+            ("jp", "country=jp", "Apple Music · JP"),
+            ("us", "country=us", "Apple Music · US"),
+            ("uk", "country=gb", "Apple Music · UK"),
+        ):
+            calls = []
+            def fake_explicit(req, timeout=None, context=None, _calls=calls, _cp=country_param):
+                url = req.full_url
+                _calls.append(url)
+                if "itunes.apple.com/search" in url and _cp in url:
+                    return _FakeResponse({
+                        "results": [{
+                            "artistName": "Test Artist",
+                            "collectionName": "Regional Album",
+                            "releaseDate": "2020-01-01T00:00:00Z",
+                            "trackCount": 10,
+                            "artworkUrl100": f"https://is1-ssl.mzstatic.com/image/thumb/{region_in}/100x100bb.jpg",
+                        }]
+                    }, url)
+                return _FakeResponse({"results": [], "data": []}, url)
+            with patch.object(oc, "urlopen", side_effect=fake_explicit):
+                hits = oc.search_albums("Test Artist Regional Album", artist="Test Artist",
+                                        album="Regional Album", region=region_in)
+            self.assertTrue(any(country_param in u for u in calls))
+            self.assertEqual(hits[0].source, "Apple Music")
+            self.assertIn(badge, hits[0].summary)
+
+        # 3) Distinct regional covers for same album are both kept, while identical artwork paths on different CDN shards dedup.
+        def fake_regional(req, timeout=None, context=None):
+            url = req.full_url
+            if "country=hk" in url:
+                return _FakeResponse({"results": [{
+                    "artistName": "宇多田ヒカル", "collectionName": "First Love",
+                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/shared-art/100x100bb.jpg",
+                }]}, url)
+            if "country=jp" in url:
+                return _FakeResponse({"results": [
+                    {
+                        "artistName": "宇多田ヒカル", "collectionName": "First Love",
+                        "artworkUrl100": "https://is5-ssl.mzstatic.com/image/thumb/shared-art/100x100bb.jpg",
+                    },
+                    {
+                        "artistName": "宇多田ヒカル", "collectionName": "First Love",
+                        "artworkUrl100": "https://is2-ssl.mzstatic.com/image/thumb/jp-edition/100x100bb.jpg",
+                    },
+                ]}, url)
+            return _FakeResponse({"results": [], "data": []}, url)
+
+        with patch.object(oc, "urlopen", side_effect=fake_regional):
+            hits = oc.search_albums("宇多田ヒカル First Love", artist="宇多田ヒカル", album="First Love")
+        self.assertEqual(len(hits), 2)
+        self.assertEqual({h.country for h in hits}, {"jp", "hk"})
+        self.assertEqual(len({h.cover_url for h in hits}), 2)
+
+    def test_cover_dialog_region_selector_persists_and_re_searches(self):
+        seen = []
+        cover_bytes = _png_bytes((200, 200), (80, 120, 200))
+
+        def fake_search(query, **kwargs):
+            reg = kwargs.get("region", "auto")
+            seen.append((query, reg))
+            return [oc.AlbumCandidate("Apple Music", f"Album-{reg}", "Artist", "2022", 8,
+                                      f"https://is1-ssl.mzstatic.com/{reg}/200x200bb.jpg",
+                                      f"https://is1-ssl.mzstatic.com/{reg}/600x600bb.jpg", 90.0,
+                                      country="gb" if reg == "gb" else reg)]
+
+        window = self.make_window()
+        window.geometry("640x480+28000+28000")
+        window.update()
+
+        changed = []
+        with patch.object(oc, "search_albums", side_effect=fake_search), \
+             patch.object(oc, "download_image", return_value=cover_bytes):
+            dlg = CoverSearchDialog(
+                window, artist="Artist", album="Album",
+                on_apply=lambda *_: None, region="hk",
+                on_region_change=changed.append,
+            )
+            try:
+                self.wait_until(window, lambda: not dlg.searching and len(seen) == 1)
+                self.assertEqual(seen[0][1], "hk")
+                dlg.region_var.set(oc.COVER_REGIONS["jp"])
+                dlg._region_selected()
+                self.wait_until(window, lambda: not dlg.searching and len(seen) == 2)
+                self.assertEqual(seen[1][1], "jp")
+                self.assertEqual(changed, ["jp"])
+            finally:
+                if dlg.winfo_exists():
+                    dlg.cancel()
+
+            batch = BatchCoverDialog(
+                window, targets=[oc.AlbumTarget("k1", "Artist", "Album", "Song", 1)],
+                on_apply=lambda *_: None, region="jp",
+                on_region_change=changed.append,
+            )
+            try:
+                self.wait_until(window, lambda: not batch.fetching and batch.rows[0]["chosen"] is not None)
+                self.assertEqual(batch.rows[0]["chosen"].album, "Album-jp")
+                batch.region_var.set(oc.COVER_REGIONS["gb"])
+                batch._region_selected()
+                self.wait_until(window, lambda: not batch.fetching and batch.rows[0]["chosen"] is not None
+                                and batch.rows[0]["chosen"].album == "Album-gb")
+                self.assertEqual(changed, ["jp", "gb"])
+            finally:
+                if batch.winfo_exists():
+                    batch.cancel()
+
+    def test_support_footer_link_dialog_qr_and_cover_region_settings(self):
+        with TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            window = self.make_window()
+            ui = app.App(window, settings=settings_path)
+            window.update()
+
+            # Footer support entry exists and opens a centered single-instance modal with the bundled QR.
+            self.assertEqual(ui.support_link.cget("text"), "请我喝一杯")
+            ui.open_support()
+            window.update()
+            dlg = ui.support_dialog
+            self.assertIsNotNone(dlg)
+            self.assertTrue(dlg.winfo_exists())
+            self.assertIsNotNone(dlg._qr_photo)
+            # Re-opening while visible keeps the existing instance.
+            ui.open_support()
+            self.assertIs(ui.support_dialog, dlg)
+
+            # Collect all text labels and verify tier copy + white QR quiet zone.
+            texts = []
+            white_cards = 0
+            def walk(widget):
+                nonlocal white_cards
+                if isinstance(widget, app.tk.Frame) and widget.cget("bg").lower() == "#ffffff":
+                    white_cards += 1
+                if isinstance(widget, app.tk.Label):
+                    texts.append(widget.cget("text"))
+                for child in widget.winfo_children():
+                    walk(child)
+            walk(dlg)
+            joined = " ".join(texts)
+            for token in ("中杯", "¥3", "大杯", "¥6", "超大杯", "¥12", "微信"):
+                self.assertIn(token, joined)
+            self.assertGreaterEqual(white_cards, 1)
+            ui.close_support()
+            window.update()
+            self.assertIsNone(ui.support_dialog)
+
+            # Cover region persists across App reloads (normalizing uk -> gb).
+            ui.set_cover_region("uk")
+            self.assertEqual(ui.cover_region, "gb")
+            saved = app.json.loads(settings_path.read_text(encoding="utf8"))
+            self.assertEqual(saved["cover_region"], "gb")
+
+            window2 = self.make_window()
+            ui2 = app.App(window2, settings=settings_path)
+            self.assertEqual(ui2.cover_region, "gb")
+            # Dark mode still renders a pure-white QR card behind the QR code.
+            ui2.set_theme("dark")
+            ui2.open_support()
+            window2.update()
+            dark_white_cards = 0
+            def walk_dark(widget):
+                nonlocal dark_white_cards
+                if isinstance(widget, app.tk.Frame) and widget.cget("bg").lower() == "#ffffff":
+                    dark_white_cards += 1
+                for child in widget.winfo_children():
+                    walk_dark(child)
+            walk_dark(ui2.support_dialog)
+            self.assertGreaterEqual(dark_white_cards, 1)
+            self.assertIsNotNone(ui2.support_dialog._qr_photo)
+            ui2.close_support()
+
 
 if __name__ == "__main__":
     unittest.main()
