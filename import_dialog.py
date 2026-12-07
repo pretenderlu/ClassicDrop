@@ -156,9 +156,7 @@ class ImportDialog(tk.Toplevel):
         self._ready()
         self.bind("<Escape>", lambda _: self.cancel())
         self.bind(f"<{system.MOD}-Return>", lambda _: self.finish(bool(self.device_name)))
-        for widget in (self, self.tree):
-            widget.drop_target_register(DND_FILES)
-            widget.dnd_bind("<<Drop>>", self._drop)
+        theme.enable_file_drop((self, self.tree), self._drop)
         self.update_idletasks()
         width = self._target_width
         height = self._target_height

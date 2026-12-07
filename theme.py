@@ -355,3 +355,43 @@ def release_tk_vars(owner):
 
     for v in list(getattr(owner, "__dict__", {}).values()):
         _walk(v)
+
+
+def create_root_window():
+    """Create a TkinterDnD root window, cleanly falling back to plain tk.Tk if tkdnd fails to load."""
+    try:
+        from tkinterdnd2 import TkinterDnD
+        return TkinterDnD.Tk()
+    except (ImportError, RuntimeError, OSError, tk.TclError) as exc:
+        import diagnostics
+        diagnostics.log.warning("拖拽插件 tkdnd 加载失败，已回退标准窗口模式（可正常使用添加按钮）：%s", exc)
+        # Clean up any half-initialized root left behind when TkinterDnD._require() raises.
+        stale = getattr(tk, "_default_root", None)
+        if stale is not None:
+            try:
+                stale.destroy()
+            except tk.TclError:
+                pass
+        return tk.Tk()
+
+
+def enable_file_drop(widgets, callback):
+    """Register file drag-and-drop on widgets when tkdnd is active; safely no-op on fallback windows."""
+    try:
+        from tkinterdnd2 import DND_FILES
+    except ImportError:
+        return False
+    ok = True
+    for widget in widgets:
+        try:
+            root = widget._root()
+        except Exception:
+            return False
+        if not getattr(root, "TkdndVersion", None) or not hasattr(widget, "drop_target_register"):
+            return False
+        try:
+            widget.drop_target_register(DND_FILES)
+            widget.dnd_bind("<<Drop>>", callback)
+        except (RuntimeError, tk.TclError):
+            ok = False
+    return ok

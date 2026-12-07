@@ -276,7 +276,7 @@ def friendly_error(exc):
     if name == "UnidentifiedImageError":
         return "无法识别这张图片，请选择有效的 JPG、PNG 等常见图片文件。"
     if name == "DecompressionBombError":
-        return "这张图片分辨率过大，已停止读取以保护内存。请换一张较小的封面图片。"
+        return "这张图片分辨率过大，已停止读取以保护内存。请换一张较小的图片。"
     if isinstance(exc, zipfile.BadZipFile):
         return "压缩包损坏或格式无效，无法读取。"
     if isinstance(exc, (json.JSONDecodeError, plistlib.InvalidFileException)):
@@ -289,7 +289,11 @@ def friendly_error(exc):
         translated = _friendly_os_error(exc)
         if translated:
             return translated
-        return str(exc) or "系统读写操作失败，请重试。"
+        raw_os = str(exc)
+        low_os = raw_os.lower()
+        if "image file is truncated" in low_os or "broken data stream" in low_os or "decoder" in low_os:
+            return "图片文件数据不完整或已损坏，无法读取。"
+        return raw_os or "系统读写操作失败，请重试。"
     if isinstance(exc, MemoryError):
         return "电脑可用内存不足，操作无法完成。请关闭部分程序或分批导入后再试。"
 

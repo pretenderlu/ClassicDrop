@@ -355,9 +355,7 @@ class App(RatingMixin):
         w.bind(f"<{MOD}-Return>", lambda _: self.send())
         w.bind("<F5>", lambda _: self.refresh())
         w.bind("<F2>", lambda _: self.change_device_name())
-        for item in (w, self.tree, self.empty):
-            item.drop_target_register(DND_FILES)
-            item.dnd_bind("<<Drop>>", self.drop_files)
+        theme.enable_file_drop((w, self.tree, self.empty), self.drop_files)
         self.player_bar = tk.Frame(body, bg=theme.BAR, highlightthickness=1, highlightbackground=theme.LINE,
                                    padx=px(10), pady=px(6))
         self.player_bar.grid(row=3, sticky="ew", pady=px(8, 0))
@@ -1412,11 +1410,25 @@ class App(RatingMixin):
             return
         if not self._confirm_unverified_write(dev):
             return
-        self._work(
-            f"正在准备导入 {len(images)} 张照片…",
-            lambda report: native_photos.add_photos(dev, images, BACKUPS, report, album_id=album_id),
-            lambda count: self._reload_photos(f"已传入 {count} 张照片到 iPod。可以安全弹出设备。"),
-        )
+
+        def run_photo_import(report):
+            failed = []
+            count = native_photos.add_photos(dev, images, BACKUPS, report, album_id=album_id, failed_out=failed)
+            return count, failed
+
+        def photos_done(result):
+            count, failed = result
+            if count == 0 and failed:
+                self.status.set(f"未能导入所选照片（共 {len(failed)} 张文件异常），未改动设备。")
+                self._show_partial_failures(failed, succeeded=0)
+                return
+            if failed:
+                self._reload_photos(f"已传入 {count} 张照片到 iPod，另有 {len(failed)} 张因文件异常已跳过。可以安全弹出设备。")
+                self._show_partial_failures(failed, succeeded=count)
+            else:
+                self._reload_photos(f"已传入 {count} 张照片到 iPod。可以安全弹出设备。")
+
+        self._work(f"正在准备导入 {len(images)} 张照片…", run_photo_import, photos_done)
 
     def new_photo_album(self, photo_ids=()):
         dev = self.device
@@ -1619,23 +1631,54 @@ class App(RatingMixin):
 
         self._work("正在检查重复曲目…", lambda report: find_duplicates(dev, reviewed, report), on_checked)
 
+    def _show_partial_failures(self, failed, *, succeeded=0):
+        """Show a concise summary of source files skipped due to corruption or read/encode errors."""
+        if not failed:
+            return
+        max_shown = 8
+        lines = [f"· {name}：{reason.splitlines()[0]}" for _, name, reason in failed[:max_shown]]
+        if len(failed) > max_shown:
+            lines.append(f"…其余 {len(failed) - max_shown} 项原因已记入运行日志，点右下角「反馈」可查看。")
+        body = "\n".join(lines)
+        if succeeded > 0:
+            messagebox.showwarning(
+                "部分文件未能传入",
+                f"以下 {len(failed)} 个文件因源文件异常已自动跳过，其余正常文件已成功写入 iPod（无需重新传输）：\n\n{body}",
+                parent=self.window,
+            )
+        else:
+            messagebox.showerror(
+                "未能传入文件",
+                f"以下 {len(failed)} 个文件因源文件异常未能传入（设备未改动）：\n\n{body}\n\n如需反馈，点窗口右下角的「反馈」，报错信息会自动附上。",
+                parent=self.window,
+            )
+
     def _execute_send(self, dev, reviewed, target, *, previous_target=None, decisions=None, match_existing=None):
         new_name = target.name if isinstance(target, NewPlaylist) else None
         bkind = _media_batch_kind(reviewed.values())
+        unit = {"video": "部", "podcast": "期", "mixed": "项"}.get(bkind, "首")
 
         def done(result):
-            added, skipped, replaced, backup = result
+            added, skipped, replaced, backup, failed = result
+            failed_keys = {k for k, _, _ in failed}
             for path in reviewed:
-                self.pending.pop(path, None)
+                if path not in failed_keys:
+                    self.pending.pop(path, None)
             self.search.set("")
             if added == 0 and replaced == 0 and backup is None:
                 unit_dup = {"video": "部重复视频", "podcast": "期重复播客", "mixed": "项重复内容"}.get(bkind, "首重复歌曲")
                 self.queue_target = previous_target if self.pending and previous_target != target else None
                 self.render()
-                self.status.set(f"已跳过 {skipped} {unit_dup}，未改动设备。")
+                if failed and skipped == 0:
+                    self.status.set(f"本次未能传入（共 {len(failed)} {unit}源文件异常），未改动设备。")
+                    self._show_partial_failures(failed, succeeded=0)
+                elif failed:
+                    self.status.set(f"已跳过 {skipped} {unit_dup}，另有 {len(failed)} {unit}因源文件异常未能传入，未改动设备。")
+                    self._show_partial_failures(failed, succeeded=skipped)
+                else:
+                    self.status.set(f"已跳过 {skipped} {unit_dup}，未改动设备。")
                 return
             if replaced:
-                unit = {"video": "部", "podcast": "期", "mixed": "项"}.get(bkind, "首")
                 dup_name = {"video": "重复视频", "podcast": "重复播客", "mixed": "重复内容"}.get(bkind, "重复歌曲")
                 parts = []
                 if added:
@@ -1650,6 +1693,8 @@ class App(RatingMixin):
                     "podcast": f"已传入 {added} 期播客，跳过 {skipped} 期重复播客。",
                     "mixed": f"已传入 {added} 项，跳过 {skipped} 项重复内容。",
                 }.get(bkind, f"已传入 {added} 首，跳过 {skipped} 首重复歌曲。")
+            if failed:
+                message += f"另有 {len(failed)} {unit}因源文件异常已跳过。"
             if new_name is not None:
                 message += f"已新建播放列表「{new_name}」。"
             elif target is not None:
@@ -1663,6 +1708,8 @@ class App(RatingMixin):
                 default_view = "videos" if bkind == "video" else "podcasts" if bkind == "podcast" else "library"
                 self.view = saved if saved is not None else default_view
                 self.render()
+                if failed:
+                    self._show_partial_failures(failed, succeeded=added + replaced)
 
             self.load(dev.root, _guid_hex(dev), message + "可以安全弹出设备。", show_target)
 
@@ -1672,16 +1719,19 @@ class App(RatingMixin):
             "podcast": "正在准备导入播客…",
             "mixed": "正在准备导入媒体…",
         }.get(bkind, "准备传歌…")
-        self._work(
-            start_msg,
-            lambda report: transfer_with_duplicates(
+
+        def run_send(report):
+            failed = []
+            added, skipped, replaced, backup = transfer_with_duplicates(
                 dev, reviewed, BACKUPS, report,
                 decisions=decisions, match_existing=match_existing,
                 playlist_id=target if new_name is None else None,
                 new_playlist_name=new_name, cover_mode=cover_mode,
-            ),
-            done,
-        )
+                failed_out=failed,
+            )
+            return added, skipped, replaced, backup, failed
+
+        self._work(start_msg, run_send, done)
 
     def _save(self, desired, message, after_load=None):
         dev = self.device
@@ -2705,7 +2755,7 @@ def main():
         ctypes.windll.user32.SetProcessDPIAware()
     diagnostics.setup()
     diagnostics.log.info("ClassicDrop %s 启动 · %s · 架构 %s", __version__, system.os_label(), cpuarch.describe())
-    window = TkinterDnD.Tk()
+    window = theme.create_root_window()
     app = App(window, browse="album", settings=SETTINGS, check_updates=True)
     if system.MAC:
         window.createcommand("tk::mac::Quit", app.close)

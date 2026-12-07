@@ -816,7 +816,8 @@ def video_track(source, track_id, destination, size, *, song=None):
     return track, info.has_audio, VideoPlaybackMetadata(subtitle=subtitle, has_closed_captions=False)
 
 
-def select_additions(device, files, report, *, reviewed_items=(), allow_duplicate_indices=frozenset()):
+def select_additions(device, files, report, *, reviewed_items=(), allow_duplicate_indices=frozenset(),
+                     failed_out=None, orig_keys=(), surviving_indices_out=None):
     music = inside(device.root, MUSIC)
     folders = sorted(p.name for p in music.iterdir() if re.fullmatch(r"F\d\d", p.name, re.I) and p.is_dir()) if music.is_dir() else []
     folders = folders or ["F00"]
@@ -826,14 +827,17 @@ def select_additions(device, files, report, *, reviewed_items=(), allow_duplicat
         if location.lower().startswith(MUSIC.lower() + "/"):
             by_size[track.size_bytes].append((track.track_id, location))
     seen = {}
-    additions, track_ids = [], []
+    additions, track_ids, kept_indices = [], [], []
     skipped = 0
     for idx, file in enumerate(files, 1):
-        source = Path(file).resolve(strict=True)
         song = reviewed_items[idx - 1] if idx - 1 < len(reviewed_items) else None
+        orig_key = orig_keys[idx - 1] if idx - 1 < len(orig_keys) else file
         allow_dup = (idx - 1) in allow_duplicate_indices
-        report(f"检查媒体 {idx}/{len(files)} · {source.name}")
+        fallback_name = Path(file).name
+        label = song.display_name if song else fallback_name
+        report(f"检查媒体 {idx}/{len(files)} · {label}")
         try:
+            source = Path(file).resolve(strict=True)
             if source.suffix.lower() not in FORMATS or not source.is_file():
                 raise ValueError("请选择受支持的音频（MP3/M4A/WAV）或已转码的 iPod 视频（M4V）文件。")
             size = source.stat().st_size
@@ -846,6 +850,7 @@ def select_additions(device, files, report, *, reviewed_items=(), allow_duplicat
             if digest in seen and not allow_dup:
                 skipped += 1
                 track_ids.append(seen[digest])
+                kept_indices.append(idx - 1)
                 continue
             folder = folders[(len(device.library.snapshot.tracks) + len(additions)) % len(folders)]
             dest = f"{MUSIC}/{folder}/CD{uuid4().hex[:12].upper()}{source.suffix.lower()}"
@@ -864,8 +869,15 @@ def select_additions(device, files, report, *, reviewed_items=(), allow_duplicat
                 additions.append(Addition(source, track, FileDependency(dest, size, digest), enc))
             seen.setdefault(digest, track.track_id)
             track_ids.append(track.track_id)
+            kept_indices.append(idx - 1)
         except Exception as exc:
-            raise ValueError(f"{source.name}\n{diagnostics.friendly_error(exc)}") from exc
+            reason = diagnostics.friendly_error(exc)
+            if failed_out is None:
+                raise ValueError(f"{fallback_name}\n{reason}") from exc
+            diagnostics.log.warning("跳过校验失败的媒体「%s」：%s", label, exc)
+            failed_out.append((orig_key, label, reason))
+    if surviving_indices_out is not None:
+        surviving_indices_out[:] = kept_indices
     return additions, skipped, track_ids
 
 

@@ -810,7 +810,8 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True)
 
 
 @contextmanager
-def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_alac=True, video_profile=None):
+def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_alac=True, video_profile=None,
+                   failed_out=None, surviving_indices_out=None):
     files = tuple(p if isinstance(p, CueKey) else Path(p) for p in files)
     formats = dict(formats or {})
     reviewed = reviewed or {}
@@ -821,19 +822,21 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
         raise ValueError("预览的歌曲或传输格式与本批文件不一致。")
     if formats.keys() - set(files):
         raise ValueError("所选传输格式与待传文件不一致。")
-    for item in files:
-        if reviewed:
-            song = reviewed[item]
-            song.check_source()
-            mode = formats.setdefault(item, song.mode)
-            if not allow_alac and mode in ALAC_MODES:
-                formats[item] = "aac"
-        elif isinstance(item, CueKey):
-            raise ValueError("CUE 分轨需要通过导入预览确认后传入。")
-        elif is_video_file(item):
-            formats.setdefault(item, "video-fit")
-        elif item.suffix.lower() in READERS:
-            try:
+    live_pairs = []
+    for idx, item in enumerate(files):
+        song = reviewed.get(item)
+        err_name = song.display_name if song else (item.name if isinstance(item, Path) else str(item))
+        try:
+            if reviewed:
+                song.check_source()
+                mode = formats.setdefault(item, song.mode)
+                if not allow_alac and mode in ALAC_MODES:
+                    formats[item] = "aac"
+            elif isinstance(item, CueKey):
+                raise ValueError("CUE 分轨需要通过导入预览确认后传入。")
+            elif is_video_file(item):
+                formats.setdefault(item, "video-fit")
+            elif item.suffix.lower() in READERS:
                 audio = source_audio(item)
                 if not allow_alac and (
                         formats.get(item) in ALAC_MODES
@@ -842,25 +845,44 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                     formats[item] = "aac"
                 elif needs_48k_alac(audio) and formats.get(item) != "alac-cd":
                     formats[item] = "alac-48"
-            except Exception as exc:
-                raise ValueError(f"{item.name}\n{diagnostics.friendly_error(exc)}") from exc
-    if not any(formats.get(p, "copy") != "copy" for p in files) and not any(s.needs_copy for s in reviewed.values()):
-        yield files
+            live_pairs.append((idx, item))
+        except Exception as exc:
+            reason = diagnostics.friendly_error(exc)
+            if failed_out is None:
+                if reviewed or isinstance(item, CueKey):
+                    raise
+                raise ValueError(f"{err_name}\n{reason}") from exc
+            diagnostics.log.warning("跳过异常源文件「%s」：%s", err_name, exc)
+            failed_out.append((item, err_name, reason))
+    if not live_pairs:
+        if surviving_indices_out is not None:
+            surviving_indices_out[:] = []
+        yield []
+        return
+    if (not any(formats.get(p, "copy") != "copy" for _, p in live_pairs)
+            and not any(reviewed[p].needs_copy for _, p in live_pairs if p in reviewed)):
+        if surviving_indices_out is not None:
+            surviving_indices_out[:] = [idx for idx, _ in live_pairs]
+        yield [p for _, p in live_pairs]
         return
     temp_root = Path(tempfile.gettempdir()).resolve()
     if temp_root.is_relative_to(device_root):
         raise ValueError("转码需要电脑上的临时目录。")
     with tempfile.TemporaryDirectory(prefix="ClassicDrop-audio-", dir=temp_root) as folder:
         output = []
-        for index, item in enumerate(files, 1):
+        kept_indices = []
+        total = len(live_pairs)
+        for index, (orig_idx, item) in enumerate(live_pairs, 1):
             mode = formats.get(item, "copy")
             song = reviewed.get(item)
             cue = song.cue if song else None
             if mode == "copy" and not (song and song.needs_copy):
                 output.append(item)
+                kept_indices.append(orig_idx)
                 continue
             source = song.path if song else item
             label_name = song.title if (song and cue is not None) else source.name
+            dest = None
             try:
                 source = source.resolve(strict=True)
                 stamp = source.stat()
@@ -870,11 +892,11 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                     sub_font = getattr(song, "subtitle_font", "auto") if song else "auto"
                     sub_size = getattr(song, "subtitle_size", "medium") if song else "medium"
                     if mode == "video-copy" and not subtitle:
-                        prefix = f"正在准备视频 {index}/{len(files)} · {label_name}"
+                        prefix = f"正在准备视频 {index}/{total} · {label_name}"
                     elif subtitle:
-                        prefix = f"正在转码并烧录字幕 {index}/{len(files)} · {label_name}"
+                        prefix = f"正在转码并烧录字幕 {index}/{total} · {label_name}"
                     else:
-                        prefix = f"正在转码视频 {index}/{len(files)} · {label_name}"
+                        prefix = f"正在转码视频 {index}/{total} · {label_name}"
                     report(prefix)
                     convert_video(source, dest, video_profile,
                                   mode=mode if mode in ("video-fit", "video-copy") else "video-fit",
@@ -886,13 +908,13 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                         raise ValueError("CUE 分轨必须转换后传入。")
                     dest = Path(folder) / f"{index}{source.suffix}"
                     info_verb = "播客信息" if (song and song.is_podcast) else "歌曲信息"
-                    report(f"正在写入{info_verb} {index}/{len(files)} · {label_name}")
+                    report(f"正在写入{info_verb} {index}/{total} · {label_name}")
                     shutil.copyfile(source, dest)
                     if song:
                         song.write_tags(dest, False)
                 else:
                     dest = Path(folder) / f"{index}.m4a"
-                    report(f"正在转换 {index}/{len(files)} · {label_name} → {LABELS.get(mode, mode)}")
+                    report(f"正在转换 {index}/{total} · {label_name} → {LABELS.get(mode, mode)}")
                     _convert(source, mode, dest, song=song, cue=cue, allow_alac=allow_alac)
                 if song:
                     song.check_source()
@@ -901,7 +923,16 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                     raise ValueError("转换期间源文件发生变化，请重试。")
                 os.utime(dest, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
                 output.append(dest)
+                kept_indices.append(orig_idx)
             except Exception as exc:
+                if dest is not None:
+                    dest.unlink(missing_ok=True)
                 err_name = song.display_name if song else source.name
-                raise ValueError(f"{err_name}\n{diagnostics.friendly_error(exc)}") from exc
+                reason = diagnostics.friendly_error(exc)
+                if failed_out is None:
+                    raise ValueError(f"{err_name}\n{reason}") from exc
+                diagnostics.log.warning("跳过准备失败的源文件「%s」：%s", err_name, exc)
+                failed_out.append((item, err_name, reason))
+        if surviving_indices_out is not None:
+            surviving_indices_out[:] = kept_indices
         yield output

@@ -178,9 +178,7 @@ class PhotoPanel(tk.Frame):
         self.empty_lbl = tk.Label(self.canvas, bg=theme.SURFACE, fg=theme.MUTED, justify="center",
                                   font=(theme.FONT, 11))
 
-        for target in (self, self.canvas, self.grid_frame, self.empty_lbl):
-            target.drop_target_register(DND_FILES)
-            target.dnd_bind("<<Drop>>", self._drop)
+        theme.enable_file_drop((self, self.canvas, self.grid_frame, self.empty_lbl), self._drop)
 
     def _drop(self, event):
         if self.busy or not self.writable:

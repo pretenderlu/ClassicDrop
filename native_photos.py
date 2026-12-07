@@ -389,19 +389,43 @@ def _publish_photo_files(device, backups, old_db_bytes, new_db_bytes, file_write
         diagnostics.log.warning("自动清理旧照片库备份失败（不影响本次写入）：%s", exc)
 
 
-def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, new_album_name=None):
-    """Import local image files into the iPod's native Photo Database + Thumbs + Full Resolution."""
+def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, new_album_name=None,
+               failed_out=None):
+    """Import local image files into the iPod's native Photo Database + Thumbs + Full Resolution.
+
+    When `failed_out` is a list, unreadable/invalid photos are recorded as `(path, name, reason)` and skipped
+    instead of aborting the entire batch.
+    """
     artwork = photo_layout(device)
     if artwork is None:
         raise ValueError("当前连接的 iPod 机型不支持照片功能。")
     formats = photo_formats(artwork)
     if not formats:
         raise ValueError("当前机型未声明受支持的照片缩略图格式。")
-    source_paths = [Path(p).resolve(strict=True) for p in paths]
-    if not source_paths:
+    raw_paths = list(paths)
+    if not raw_paths:
         return 0
     if album_id is not None and new_album_name is not None:
         raise ValueError("请只选择一个目标相册或新建一个相册。")
+
+    # Decode and validate all source images before locking or touching the device.
+    decoded = []
+    for idx, raw_path in enumerate(raw_paths, 1):
+        p_raw = Path(raw_path)
+        report(f"处理照片 {idx}/{len(raw_paths)} · {p_raw.name}")
+        try:
+            path = p_raw.resolve(strict=True)
+            rgb, jpeg = _prepare_rgb_and_jpeg(path)
+            mtime = int(path.stat().st_mtime)
+            decoded.append((path, rgb, jpeg, mtime))
+        except Exception as exc:
+            if failed_out is None:
+                raise
+            reason = diagnostics.friendly_error(exc)
+            diagnostics.log.warning("跳过异常照片「%s」：%s", p_raw.name, exc)
+            failed_out.append((p_raw, p_raw.name, reason))
+    if not decoded:
+        return 0
 
     with device_lock(device):
         recover_photos(device, backups)
@@ -432,62 +456,79 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
         declared_formats = {f.format_id: f for f in existing.formats}
         pending_records = []  # (photo, orig_rel, used_shard_rels)
 
-        for idx, path in enumerate(source_paths, 1):
-            report(f"处理照片 {idx}/{len(source_paths)} · {path.name}")
-            rgb, jpeg = _prepare_rgb_and_jpeg(path)
+        for idx, (path, rgb, jpeg, mtime) in enumerate(decoded, 1):
+            report(f"生成照片缩略图 {idx}/{len(decoded)} · {path.name}")
+            shard_snapshot = {fid: (st[0], st[1], len(st[2]), st[3]) for fid, st in shards.items()}
             orig_rel = f"{PHOTO_ORIGINALS}/CD{uuid4().hex[:12].upper()}.jpg"
-            raw_originals[orig_rel] = jpeg
-            reps = [
-                PhotoRepresentation(
-                    kind=PhotoRepresentationKind.FULL_RESOLUTION,
-                    format_id=1,
-                    relative_path=orig_rel,
-                    offset=0,
-                    size_bytes=len(jpeg),
-                    width=rgb.width,
-                    height=rgb.height,
-                )
-            ]
-            used_shard_fids = []
-            for fmt in formats:
-                pixels, hp, vp = _fit_thumbnail_pixels(rgb, fmt)
-                encoded = encode_photo_thumbnail(pixels, fmt, horizontal_padding=hp, vertical_padding=vp)
-                state = shards[fmt.format_id]
-                if len(state[2]) + len(encoded) > _MAX_PHOTO_SHARD and len(state[2]) > 0:
-                    # Roll to a new shard if current shard would exceed limit.
-                    next_num = state[1] + 1
-                    new_rel = f"{PHOTO_THUMBS}/F{fmt.format_id}_{next_num}.ithmb"
-                    shards[fmt.format_id] = state = [new_rel, next_num, bytearray(), None]
-                offset = len(state[2])
-                state[2].extend(encoded)
-                used_shard_fids.append((fmt.format_id, state[0]))
-                reps.append(
+            try:
+                reps = [
                     PhotoRepresentation(
-                        kind=PhotoRepresentationKind.THUMBNAIL,
-                        format_id=fmt.format_id,
-                        relative_path=state[0],
-                        offset=offset,
-                        size_bytes=len(encoded),
-                        width=fmt.width - hp,
-                        height=fmt.height - vp,
-                        horizontal_padding=hp,
-                        vertical_padding=vp,
+                        kind=PhotoRepresentationKind.FULL_RESOLUTION,
+                        format_id=1,
+                        relative_path=orig_rel,
+                        offset=0,
+                        size_bytes=len(jpeg),
+                        width=rgb.width,
+                        height=rgb.height,
                     )
+                ]
+                used_shard_fids = []
+                new_format_entries = {}
+                for fmt in formats:
+                    pixels, hp, vp = _fit_thumbnail_pixels(rgb, fmt)
+                    encoded = encode_photo_thumbnail(pixels, fmt, horizontal_padding=hp, vertical_padding=vp)
+                    state = shards[fmt.format_id]
+                    if len(state[2]) + len(encoded) > _MAX_PHOTO_SHARD and len(state[2]) > 0:
+                        # Roll to a new shard if current shard would exceed limit.
+                        next_num = state[1] + 1
+                        new_rel = f"{PHOTO_THUMBS}/F{fmt.format_id}_{next_num}.ithmb"
+                        shards[fmt.format_id] = state = [new_rel, next_num, bytearray(), None]
+                    offset = len(state[2])
+                    state[2].extend(encoded)
+                    used_shard_fids.append((fmt.format_id, state[0]))
+                    reps.append(
+                        PhotoRepresentation(
+                            kind=PhotoRepresentationKind.THUMBNAIL,
+                            format_id=fmt.format_id,
+                            relative_path=state[0],
+                            offset=offset,
+                            size_bytes=len(encoded),
+                            width=fmt.width - hp,
+                            height=fmt.height - vp,
+                            horizontal_padding=hp,
+                            vertical_padding=vp,
+                        )
+                    )
+                    if fmt.format_id not in declared_formats:
+                        new_format_entries[fmt.format_id] = PhotoFileFormat(fmt.format_id, len(encoded))
+                photo_id = _next_u32_id(used_photo_ids, 100)
+                used_photo_ids.add(photo_id)
+                declared_formats.update(new_format_entries)
+                raw_originals[orig_rel] = jpeg
+                photo = Photo(
+                    photo_id=photo_id,
+                    original_date=mtime or now,
+                    taken_date=mtime or now,
+                    source_size_bytes=len(jpeg),
+                    representations=tuple(reps),
                 )
-                if fmt.format_id not in declared_formats:
-                    declared_formats[fmt.format_id] = PhotoFileFormat(fmt.format_id, len(encoded))
-            mtime = int(path.stat().st_mtime)
-            photo_id = _next_u32_id(used_photo_ids, 100)
-            used_photo_ids.add(photo_id)
-            photo = Photo(
-                photo_id=photo_id,
-                original_date=mtime or now,
-                taken_date=mtime or now,
-                source_size_bytes=len(jpeg),
-                representations=tuple(reps),
-            )
-            new_photos.append(photo)
-            pending_records.append((photo, orig_rel, used_shard_fids))
+                new_photos.append(photo)
+                pending_records.append((photo, orig_rel, used_shard_fids))
+            except Exception as exc:
+                for fid, (s_rel, s_num, s_len, s_pref) in shard_snapshot.items():
+                    if shards[fid][0] == s_rel:
+                        del shards[fid][2][s_len:]
+                    else:
+                        # Rolled to a brand-new shard during this failed photo; revert to previous shard snapshot.
+                        _, _, prev_raw = _existing_shard(device.root, fid)
+                        shards[fid] = [s_rel, s_num, bytearray(prev_raw[:s_len]) if s_len else bytearray(), s_pref]
+                if failed_out is None:
+                    raise
+                reason = diagnostics.friendly_error(exc)
+                diagnostics.log.warning("跳过缩略图生成失败的照片「%s」：%s", path.name, exc)
+                failed_out.append((path, path.name, reason))
+        if not new_photos:
+            return 0
 
         # Build shared SourceFile objects for final thumbnail shard contents.
         shard_sources = {}  # rel_path -> (SourceFile, prefix_dep_or_None)

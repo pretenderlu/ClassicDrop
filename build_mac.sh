@@ -54,16 +54,18 @@ done
 
 APP="$ROOT/dist/ClassicDrop.app"
 PLIST="$APP/Contents/Info.plist"
-"$PYTHON" - "$PLIST" "$VERSION" <<'PY'
+MIN_MACOS="12.0"
+if [ "$ARCH" = "x64" ]; then MIN_MACOS="10.13"; fi
+"$PYTHON" - "$PLIST" "$VERSION" "$MIN_MACOS" <<'PY'
 import plistlib, sys
-path, version = sys.argv[1], sys.argv[2]
+path, version, min_macos = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(path, "rb") as f:
     info = plistlib.load(f)
 volumes = "ClassicDrop 需要读写 iPod 上的曲库和歌曲。"
 folders = "用于选择要传入 iPod 的音乐文件。"
 info.update(CFBundleIdentifier="io.github.pretenderlu.classicdrop", CFBundleShortVersionString=version,
             CFBundleVersion=version, CFBundleDisplayName="ClassicDrop", NSHighResolutionCapable=True,
-            LSMinimumSystemVersion="12.0", NSRemovableVolumesUsageDescription=volumes,
+            LSMinimumSystemVersion=min_macos, NSRemovableVolumesUsageDescription=volumes,
             NSDocumentsFolderUsageDescription=folders, NSDownloadsFolderUsageDescription=folders,
             NSDesktopFolderUsageDescription=folders)
 with open(path, "wb") as f:

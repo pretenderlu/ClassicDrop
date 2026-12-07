@@ -174,7 +174,7 @@ def embedded_pixels(path, cover_mode=DEFAULT_COVER_MODE):
                 return ArtworkPixels(rgb.width, rgb.height, rgb.tobytes())
             except (OSError, ValueError, Image.DecompressionBombError):
                 continue
-    except (MutagenError, FileNotFoundError):
+    except (MutagenError, OSError, ValueError):
         pass
     return None
 

@@ -458,7 +458,7 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
                     new_playlist_name, repair_covers, reviewed, ratings, cover_mode=DEFAULT_COVER_MODE,
                     custom_covers=None, reviewed_items=(), remove_music_only=True,
                     allow_duplicate_indices=frozenset(), extra_playlist_track_ids=(),
-                    ordered_files=(), added_locations_out=None):
+                    ordered_files=(), added_locations_out=None, failed_out=None):
     """Build the target library snapshot, optional artwork/Genius/SQLite/iTunesSD updates and final DB."""
     counts = None
     if ratings:
@@ -483,26 +483,73 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
         desired = without_tracks(before, removed, music_only=remove_music_only)
     if delete_playlist_id is not None:
         desired = delete_playlist(before, delete_playlist_id)
+    sel_kept = []
     additions, skipped, track_ids = (
         select_additions(device, ready, report, reviewed_items=reviewed_items,
-                         allow_duplicate_indices=allow_duplicate_indices)
+                         allow_duplicate_indices=allow_duplicate_indices,
+                         failed_out=failed_out, orig_keys=ordered_files,
+                         surviving_indices_out=sel_kept)
         if ready else ([], 0, ())
     )
+    if ready:
+        ready = [ready[i] for i in sel_kept]
+        ordered_files = tuple(ordered_files[i] for i in sel_kept) if ordered_files else ()
+        reviewed_items = tuple(reviewed_items[i] for i in sel_kept) if reviewed_items else ()
+    if failed_out is not None and additions:
+        # Filter individual source changes or podcast/music album-name conflicts instead of aborting the batch.
+        add_by_tid = {a.track.track_id: a for a in additions}
+        non_pod_albums = {(t.album, t.album_artist or t.artist) for t in before.tracks if not is_podcast(t)}
+        non_pod_albums.update(
+            (a.track.album, a.track.album_artist or a.track.artist) for a in additions if not is_podcast(a.track)
+        )
+        dropped_tids = set()
+        kept_pos = []
+        for idx, tid in enumerate(track_ids):
+            song = reviewed_items[idx] if idx < len(reviewed_items) else None
+            orig_key = ordered_files[idx] if idx < len(ordered_files) else ready[idx]
+            label = song.display_name if song else Path(ready[idx]).name
+            err = None
+            if song is not None:
+                try:
+                    song.check_source()
+                except Exception as exc:
+                    err = diagnostics.friendly_error(exc)
+            if err is None and tid in add_by_tid and device.supports_podcasts and is_podcast(add_by_tid[tid].track):
+                tr = add_by_tid[tid].track
+                if (tr.album, tr.album_artist or tr.artist) in non_pod_albums:
+                    err = f"播客节目「{tr.album or '未命名'}」与同作者的音乐专辑同名，请区分播客节目名称后再传入。"
+            if err is not None:
+                diagnostics.log.warning("跳过冲突或变动的媒体「%s」：%s", label, err)
+                failed_out.append((orig_key, label, err))
+                if tid in add_by_tid:
+                    dropped_tids.add(tid)
+                continue
+            kept_pos.append(idx)
+        if dropped_tids or len(kept_pos) != len(track_ids):
+            additions = [a for a in additions if a.track.track_id not in dropped_tids]
+            track_ids = [track_ids[i] for i in kept_pos]
+            ready = [ready[i] for i in kept_pos]
+            ordered_files = tuple(ordered_files[i] for i in kept_pos) if ordered_files else ()
+            reviewed_items = tuple(reviewed_items[i] for i in kept_pos) if reviewed_items else ()
+    elif reviewed_items:
+        for song in reviewed_items:
+            song.check_source()
     if added_locations_out is not None and additions:
         by_draft = {a.track.track_id: a.dependency.relative_path for a in additions}
         for orig_key, tid in zip(ordered_files, track_ids):
             if tid in by_draft:
                 added_locations_out[orig_key] = by_draft[tid]
-    if reviewed:
-        for song in reviewed.values():
-            song.check_source()
+    if (failed_out is not None and not additions and not track_ids and not extra_playlist_track_ids
+            and desired is None and not repair_covers and not custom_covers):
+        return None, (0, skipped, None)
     if ready or repair_covers:
         desired = replace(before, tracks=before.tracks + tuple(a.track for a in additions))
     elif (custom_covers or extra_playlist_track_ids) and desired is None:
         desired = before
     if playlist_id is not None or new_playlist_name is not None:
         playlist_targets = tuple(track_ids) + tuple(extra_playlist_track_ids)
-        desired = playlist_edit(desired, playlist_targets, playlist_id=playlist_id, name=new_playlist_name)
+        if playlist_targets:
+            desired = playlist_edit(desired, playlist_targets, playlist_id=playlist_id, name=new_playlist_name)
     paths = ({t.track_id: inside(device.root, t.metadata.location) for t in before.tracks
               if is_managed_media(t) and t.metadata.location} if repair_covers
              else dict(zip(track_ids, ready, strict=True)))
@@ -684,7 +731,8 @@ def _commit_stage(device, backups, database, new_hash, backup, plan, receipt, ad
 def transfer(device, files, backups, report=lambda _: None, *, desired=None, remove_ids=(),
              formats=None, playlist_id=None, new_playlist_name=None, delete_playlist_id=None, repair_covers=False, reviewed=None,
              ratings=None, cover_mode=DEFAULT_COVER_MODE, custom_covers=None, remove_music_only=True,
-             allow_duplicate_files=frozenset(), extra_playlist_track_ids=(), added_locations_out=None):
+             allow_duplicate_files=frozenset(), extra_playlist_track_ids=(), added_locations_out=None,
+             failed_out=None):
     """ratings maps track ids to a new rating from 0 to 100, in steps of 20 for whole stars."""
     if cover_mode not in COVER_MODES:
         raise ValueError("不支持的封面填充方式。")
@@ -705,41 +753,49 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
     reviewed_items = tuple(reviewed[item] for item in ordered_files) if reviewed else ()
     allow_set = frozenset(allow_duplicate_files)
     allow_duplicate_indices = frozenset(i for i, item in enumerate(ordered_files) if item in allow_set)
+    prep_kept = []
     with prepared_files(ordered_files, formats, device.root, report, reviewed=reviewed,
-                        allow_alac=device.supports_alac, video_profile=device.video_profile) as ready, \
-            device_lock(device) as release_database, ExitStack() as stack:
-        recover(device, backups)
-        prepared, noop = _prepare_commit(
-            device, ready, stack, report, desired=desired, removed=removed,
-            delete_playlist_id=delete_playlist_id, playlist_id=playlist_id,
-            new_playlist_name=new_playlist_name, repair_covers=repair_covers,
-            reviewed=reviewed, ratings=ratings, cover_mode=cover_mode,
-            custom_covers=custom_covers, reviewed_items=reviewed_items,
-            remove_music_only=remove_music_only,
-            allow_duplicate_indices=allow_duplicate_indices,
-            extra_playlist_track_ids=extra_playlist_track_ids,
-            ordered_files=ordered_files,
-            added_locations_out=added_locations_out,
-        )
-        if noop is not None:
-            return noop
-        device, counts, additions, skipped, covers, missing, database, genius, desired, extra_bytes = prepared
-        new_hash = hashlib.sha256(database).hexdigest()
-        backup, plan, receipt, extra_records = _write_backups_and_plan(
-            device, backups, database, new_hash, additions=additions, covers=covers,
-            counts=counts, removed=removed, ratings=ratings, desired=desired,
-            genius=genius, extra_bytes=extra_bytes, report=report,
-        )
-        _commit_stage(device, backups, database, new_hash, backup, plan, receipt,
-                      additions, covers, extra_records, extra_bytes, release_database, removed, report)
-        try:
-            prune_backups(backups, device=device, keep=DEFAULT_BACKUP_KEEP,
-                          protected_keys=frozenset({backup.parent.name}))
-        except OSError as exc:
-            diagnostics.log.warning("自动清理旧曲库备份失败（不影响本次写入）：%s", exc)
-        if repair_covers or custom_covers:
-            return (covers.count if covers else 0), missing, backup
-        return len(additions), skipped, backup
+                        allow_alac=device.supports_alac, video_profile=device.video_profile,
+                        failed_out=failed_out, surviving_indices_out=prep_kept) as ready:
+        if ordered_files and not ready and not extra_playlist_track_ids:
+            return 0, 0, None
+        kept_files = tuple(ordered_files[i] for i in prep_kept) if ordered_files else ()
+        kept_reviewed_items = tuple(reviewed_items[i] for i in prep_kept) if reviewed_items else ()
+        kept_allow_dup = frozenset(new_i for new_i, old_i in enumerate(prep_kept) if old_i in allow_duplicate_indices)
+        with device_lock(device) as release_database, ExitStack() as stack:
+            recover(device, backups)
+            prepared, noop = _prepare_commit(
+                device, ready, stack, report, desired=desired, removed=removed,
+                delete_playlist_id=delete_playlist_id, playlist_id=playlist_id,
+                new_playlist_name=new_playlist_name, repair_covers=repair_covers,
+                reviewed=reviewed, ratings=ratings, cover_mode=cover_mode,
+                custom_covers=custom_covers, reviewed_items=kept_reviewed_items,
+                remove_music_only=remove_music_only,
+                allow_duplicate_indices=kept_allow_dup,
+                extra_playlist_track_ids=extra_playlist_track_ids,
+                ordered_files=kept_files,
+                added_locations_out=added_locations_out,
+                failed_out=failed_out,
+            )
+            if noop is not None:
+                return noop
+            device, counts, additions, skipped, covers, missing, database, genius, desired, extra_bytes = prepared
+            new_hash = hashlib.sha256(database).hexdigest()
+            backup, plan, receipt, extra_records = _write_backups_and_plan(
+                device, backups, database, new_hash, additions=additions, covers=covers,
+                counts=counts, removed=removed, ratings=ratings, desired=desired,
+                genius=genius, extra_bytes=extra_bytes, report=report,
+            )
+            _commit_stage(device, backups, database, new_hash, backup, plan, receipt,
+                          additions, covers, extra_records, extra_bytes, release_database, removed, report)
+            try:
+                prune_backups(backups, device=device, keep=DEFAULT_BACKUP_KEEP,
+                              protected_keys=frozenset({backup.parent.name}))
+            except OSError as exc:
+                diagnostics.log.warning("自动清理旧曲库备份失败（不影响本次写入）：%s", exc)
+            if repair_covers or custom_covers:
+                return (covers.count if covers else 0), missing, backup
+            return len(additions), skipped, backup
 
 
 def _write_replace_journal(device, payload):
@@ -830,7 +886,7 @@ def _settle_replace_journal(device, backups, report=lambda _: None):
 
 def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *,
                              decisions=None, match_existing=None, playlist_id=None, new_playlist_name=None,
-                             cover_mode=DEFAULT_COVER_MODE):
+                             cover_mode=DEFAULT_COVER_MODE, failed_out=None):
     """Execute a reviewed import batch honoring per-item skip / replace / keep_both duplicate resolutions.
 
     Replacing writes a resumable batch journal (ClassicDrop.replace.json) after Phase 1 commits the new track,
@@ -900,6 +956,7 @@ def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *
         cover_mode=cover_mode, allow_duplicate_files=frozenset(allow_dup_keys),
         extra_playlist_track_ids=tuple(skipped_existing_ids),
         added_locations_out=added_locations,
+        failed_out=failed_out,
     )
 
     replaced_count = 0

@@ -1,0 +1,324 @@
+import gc
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from imageio_ffmpeg import get_ffmpeg_exe
+from PIL import Image
+
+from test_classicdrop import FIXTURES, ROOT, mock_device
+from test_formats_playlists import write_wave
+
+sys.path.insert(0, str(ROOT))
+import app
+from import_dialog import ImportDialog
+from library import DB, Device, is_podcast, is_video
+from music_import import scan_inputs
+import native_photos
+import theme
+import transfer as tr
+
+
+def _make_window(testcase):
+    window = app.TkinterDnD.Tk()
+
+    def cleanup():
+        try:
+            for timer in window.tk.call("after", "info"):
+                try:
+                    window.after_cancel(timer)
+                except (TypeError, app.tk.TclError):
+                    window.tk.call("after", "cancel", timer)
+        except Exception:
+            pass
+        if window.winfo_exists():
+            window.destroy()
+        gc.collect()
+
+    testcase.addCleanup(cleanup)
+    window.geometry("1100x700+28000+28000")
+    return window
+
+
+def _settle(testcase, window, ui, timeout=25):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        window.update()
+        if not ui.busy:
+            window.update()
+            return
+        time.sleep(0.01)
+    testcase.fail("GUI operation timed out")
+
+
+def _make_video(path):
+    subprocess.run([
+        get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=1:sample_rate=44100",
+        "-c:v", "libx264", "-c:a", "aac", str(path),
+    ], check=True)
+    return path
+
+
+def _make_corrupt_midstream_flac(src_wav, dst_flac):
+    """Create a FLAC with valid headers/tags (passes scan_inputs) but corrupted audio frames."""
+    subprocess.run([
+        get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(src_wav), "-c:a", "flac", str(dst_flac),
+    ], check=True)
+    raw = bytearray(dst_flac.read_bytes())
+    # Corrupt the last 64 bytes of the compressed audio stream so header reads fine but decode/MD5 fails.
+    for i in range(max(len(raw) - 64, len(raw) // 2), len(raw)):
+        raw[i] ^= 0xFF
+    dst_flac.write_bytes(bytes(raw))
+    return dst_flac
+
+
+class PartialTransferFaultIsolationTests(unittest.TestCase):
+    def test_music_batch_skips_bad_sources_preserves_replace_target_and_commits_good_tracks(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "ipod"
+            backups = site / "backups"
+            dev = mock_device(root, model="MC293")
+
+            # Seed one existing track that we'll try to "replace" with a corrupted file.
+            existing_mp3 = site / "existing.mp3"
+            shutil.copyfile(FIXTURES / "tone.mp3", existing_mp3)
+            tr.transfer(dev, [existing_mp3], backups)
+            dev = Device.open(root)
+            old_track = dev.library.snapshot.tracks[0]
+
+            # Build batch: valid AAC + corrupt mid-stream FLAC (marked replace) + corrupt raw MP3 + valid WAV.
+            good_aac = site / "good_aac.m4a"
+            shutil.copyfile(FIXTURES / "aac.m4a", good_aac)
+            good_wav = site / "good_wav.wav"
+            write_wave(good_wav)
+            bad_flac = _make_corrupt_midstream_flac(good_wav, site / "bad_midstream.flac")
+            bad_copy_mp3 = site / "bad_copy.mp3"
+            bad_copy_mp3.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00not_valid_mp3_frames")
+
+            # 1) Unreviewed direct transfer with failed_out skips corrupt files and commits valid ones.
+            failed = []
+            added, skipped, backup = tr.transfer(
+                dev, [good_aac, bad_flac, bad_copy_mp3, good_wav], backups,
+                new_playlist_name="容错歌单", failed_out=failed,
+            )
+            self.assertEqual((added, skipped), (2, 0))
+            self.assertIsNotNone(backup)
+            self.assertEqual({name for _, name, _ in failed}, {bad_flac.name, bad_copy_mp3.name})
+            dev = Device.open(root)
+            self.assertEqual(len(dev.library.snapshot.tracks), 3)
+            pl = next(p for p in dev.library.snapshot.playlists if p.name == "容错歌单")
+            self.assertEqual(len(pl.track_ids), 2)
+
+            # 2) Reviewed transfer_with_duplicates: failed "replace" item keeps original track intact!
+            good_lossless = site / "good_alac.m4a"
+            shutil.copyfile(FIXTURES / "lossless.m4a", good_lossless)
+            songs, errs = scan_inputs([bad_flac, good_lossless], {}, lambda _: None, lambda: False)
+            self.assertEqual(errs, [])
+            reviewed = {s.key: s for s in songs}
+            failed2 = []
+            added2, skipped2, replaced2, backup2 = tr.transfer_with_duplicates(
+                dev, reviewed, backups,
+                decisions={bad_flac.resolve(): "replace"},
+                match_existing={bad_flac.resolve(): old_track.track_id},
+                failed_out=failed2,
+            )
+            self.assertEqual((added2, skipped2, replaced2), (1, 0, 0))
+            self.assertIsNotNone(backup2)
+            self.assertEqual(len(failed2), 1)
+            self.assertIn(bad_flac.name, failed2[0][1])
+            dev_after = Device.open(root)
+            # Original track targeted by failed replace MUST still be present!
+            self.assertIn(old_track.track_id, {t.track_id for t in dev_after.library.snapshot.tracks})
+            self.assertEqual(len(dev_after.library.snapshot.tracks), 4)
+
+            # 3) All-failed batch does not touch iPod or create an empty playlist.
+            before_db = (root / DB).read_bytes()
+            failed3 = []
+            res3 = tr.transfer(dev_after, [bad_flac, bad_copy_mp3], backups, new_playlist_name="不应创建", failed_out=failed3)
+            self.assertEqual(res3, (0, 0, None))
+            self.assertEqual(len(failed3), 2)
+            self.assertEqual((root / DB).read_bytes(), before_db)
+
+    def test_video_and_podcast_batches_skip_bad_or_conflicting_items(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "ipod"
+            backups = site / "backups"
+            dev = mock_device(root, model="MC293")
+
+            # Seed one music track with album="同名冲突", artist="作者甲".
+            seed = site / "seed.mp3"
+            shutil.copyfile(FIXTURES / "tone.mp3", seed)
+            tr.transfer(dev, [seed], backups)
+            dev = Device.open(root)
+            t0 = replace(dev.library.snapshot.tracks[0], title="音乐曲", artist="作者甲", album="同名冲突")
+            tr.transfer(dev, (), backups, desired=replace(dev.library.snapshot, tracks=(t0,)))
+            dev = Device.open(root)
+
+            # Video batch: 1 valid MP4 + 1 corrupt MP4.
+            good_vid = _make_video(site / "good_clip.mp4")
+            bad_vid = site / "bad_clip.mp4"
+            bad_vid.write_bytes(b"\x00\x00\x00\x18ftypmp42broken_video_data")
+            v_failed = []
+            v_added, _, _ = tr.transfer(dev, [good_vid, bad_vid], backups, failed_out=v_failed)
+            self.assertEqual(v_added, 1)
+            self.assertEqual([n for _, n, _ in v_failed], [bad_vid.name])
+            dev = Device.open(root)
+            self.assertEqual(len([t for t in dev.library.snapshot.tracks if is_video(t)]), 1)
+
+            # Podcast batch: 1 valid podcast + 1 corrupt FLAC podcast + 1 album-name-conflicting podcast.
+            good_pod = site / "good_pod.m4a"
+            shutil.copyfile(FIXTURES / "aac.m4a", good_pod)
+            conflict_pod = site / "conflict_pod.m4a"
+            shutil.copyfile(FIXTURES / "lossless.m4a", conflict_pod)
+            src_wav = site / "tmp.wav"
+            write_wave(src_wav)
+            bad_pod = _make_corrupt_midstream_flac(src_wav, site / "bad_pod.flac")
+            songs, errs = scan_inputs([good_pod, conflict_pod, bad_pod], {}, lambda _: None, lambda: False)
+            self.assertEqual(errs, [])
+            s_good = replace(songs[0], title="正常节目", artist="主播乙", album="技术播客", media_kind="podcast")
+            s_conf = replace(songs[1], title="冲突节目", artist="作者甲", album="同名冲突", media_kind="podcast")
+            s_bad = replace(songs[2], title="损坏节目", artist="主播乙", album="技术播客", media_kind="podcast")
+            reviewed = {s.key: s for s in (s_good, s_conf, s_bad)}
+            p_failed = []
+            p_added, _, _, _ = tr.transfer_with_duplicates(dev, reviewed, backups, failed_out=p_failed)
+            self.assertEqual(p_added, 1)
+            self.assertEqual(len(p_failed), 2)
+            self.assertTrue(any("同名" in reason for _, _, reason in p_failed))
+            dev2 = Device.open(root)
+            self.assertEqual([t.title for t in dev2.library.snapshot.tracks if is_podcast(t)], ["正常节目"])
+
+    def test_photo_batch_skips_corrupt_and_missing_files_without_aborting_good_photos(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "ipod"
+            backups = site / "backups"
+            dev = mock_device(root, model="MC293")
+
+            good1 = site / "good1.jpg"
+            good2 = site / "good2.png"
+            Image.new("RGB", (160, 120), (220, 60, 60)).save(good1)
+            Image.new("RGB", (120, 160), (60, 180, 90)).save(good2)
+            bad_jpg = site / "corrupt.jpg"
+            bad_jpg.write_bytes(b"\xff\xd8\xffcorrupt_not_jpeg")
+            missing = site / "gone.jpg"
+
+            # All-bad batch returns 0 without touching the device.
+            failed_all = []
+            with patch("native_photos.device_lock") as lock:
+                count_all = native_photos.add_photos(dev, [bad_jpg, missing], backups, failed_out=failed_all)
+            lock.assert_not_called()
+            self.assertEqual(count_all, 0)
+            self.assertEqual(len(failed_all), 2)
+            self.assertIn("无法识别这张图片", failed_all[0][2])
+
+            # Mixed batch commits both good photos and reports the 2 bad ones.
+            failed = []
+            count = native_photos.add_photos(dev, [good1, bad_jpg, good2, missing], backups, failed_out=failed)
+            self.assertEqual(count, 2)
+            self.assertEqual([n for _, n, _ in failed], [bad_jpg.name, missing.name])
+            _, plib = native_photos.load_photo_library(dev)
+            self.assertEqual(len(plib.photos), 2)
+
+    def test_ui_keeps_only_failed_items_in_pending_and_shows_summary_for_music_and_photos(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "ipod"
+            backups = site / "backups"
+            mock_device(root, model="MC293")
+
+            good_mp3 = site / "ok.mp3"
+            shutil.copyfile(FIXTURES / "tone.mp3", good_mp3)
+            good_wav = site / "ok.wav"
+            write_wave(good_wav)
+            bad_flac = _make_corrupt_midstream_flac(good_wav, site / "broken.flac")
+
+            songs, errs = scan_inputs([good_mp3, bad_flac, good_wav], {}, lambda _: None, lambda: False)
+            self.assertEqual(errs, [])
+
+            good_img = site / "ok.jpg"
+            Image.new("RGB", (100, 100), (80, 120, 220)).save(good_img)
+            bad_img = site / "broken.jpg"
+            bad_img.write_bytes(b"\xff\xd8\xffinvalid")
+
+            window = _make_window(self)
+            ui = app.App(window)
+            with patch.object(app, "BACKUPS", backups):
+                ui.load(root)
+                _settle(self, window, ui)
+
+                # Music queue with 2 good + 1 bad track: 2 written, only bad stays in pending!
+                ui.pending = {s.key: s for s in songs}
+                with patch.object(app.messagebox, "showwarning") as warn:
+                    ui.send()
+                    _settle(self, window, ui)
+                    warn.assert_called_once()
+                    self.assertEqual(warn.call_args.args[0], "部分文件未能传入")
+                    self.assertIn("broken.flac", warn.call_args.args[1])
+                self.assertEqual(list(ui.pending.keys()), [bad_flac.resolve()])
+                self.assertIn("另有 1 首因源文件异常已跳过", ui.status.get())
+                self.assertEqual(len(Device.open(root).library.snapshot.tracks), 2)
+
+                # Photo mixed batch: good photo imported, bad photo reported in warning.
+                with patch.object(app.messagebox, "showwarning") as warn:
+                    ui.import_photo_paths([good_img, bad_img])
+                    _settle(self, window, ui)
+                    warn.assert_called_once()
+                    self.assertIn("broken.jpg", warn.call_args.args[1])
+                self.assertIn("已传入 1 张照片", ui.status.get())
+                self.assertIn("另有 1 张因文件异常已跳过", ui.status.get())
+
+                # Photo all-bad batch: error dialog shown, device untouched.
+                with patch.object(app.messagebox, "showerror") as err_box:
+                    ui.import_photo_paths([bad_img])
+                    _settle(self, window, ui)
+                    err_box.assert_called_once()
+                    self.assertEqual(err_box.call_args.args[0], "未能传入文件")
+                _, plib = native_photos.load_photo_library(Device.open(root))
+                self.assertEqual(len(plib.photos), 1)
+
+    def test_tkdnd_load_failure_falls_back_to_plain_tk_for_app_and_import_dialog(self):
+        from tkinterdnd2 import TkinterDnD
+
+        def broken_tk(*args, **kwargs):
+            # Simulate TkinterDnD.Tk.__init__ creating a root and then _require() failing on older macOS.
+            stale = app.tk.Tk()
+            stale.withdraw()
+            raise RuntimeError("Unable to load tkdnd library.")
+
+        with patch.object(TkinterDnD, "Tk", side_effect=broken_tk):
+            window = theme.create_root_window()
+        def cleanup():
+            try:
+                for timer in window.tk.call("after", "info"):
+                    try:
+                        window.after_cancel(timer)
+                    except (TypeError, app.tk.TclError):
+                        window.tk.call("after", "cancel", timer)
+            except Exception:
+                pass
+            if window.winfo_exists():
+                window.destroy()
+            gc.collect()
+        self.addCleanup(cleanup)
+        window.geometry("1100x700+28000+28000")
+        self.assertIsNone(getattr(window, "TkdndVersion", None))
+        ui = app.App(window)
+        self.assertFalse(theme.enable_file_drop((window, ui.tree), lambda _: None))
+        dlg = ImportDialog(window, on_close=lambda _: None, paths=(), initial=(), known={})
+        window.update_idletasks()
+        dlg.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()
