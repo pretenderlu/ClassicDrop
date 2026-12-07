@@ -218,7 +218,7 @@ def _resolve(evidence):
     return Player(first.family, generations.pop() if len(generations) == 1 else "", "", first.capabilities)
 
 
-def identify(root, usb=None, *, files=None):
+def identify(root, usb=None, *, files=None, scsi_data=None):
     """What this iPod is, or None when that cannot be told or it is an unsupported device.
 
     usb is the Windows/macOS instance name of the Apple USB device the volume belongs to, or any true value for
@@ -230,7 +230,10 @@ def identify(root, usb=None, *, files=None):
             generation, sd_version = shuf
             return Player("iPod Shuffle", generation, "", _shuffle_capabilities(sd_version))
         hardware = DeviceEvidence()
-        if usb and system.WINDOWS and system.is_volume_root(root):
+        if scsi_data:
+            hardware = parse_sysinfo_extended(scsi_data, source="SCSI",
+                                              authority=EvidenceAuthority.CURRENT_HARDWARE)
+        elif scsi_data is None and usb and system.WINDOWS and system.is_volume_root(root):
             try:
                 hardware = parse_sysinfo_extended(system.scsi_sysinfo(root.drive), source="SCSI",
                                                   authority=EvidenceAuthority.CURRENT_HARDWARE)

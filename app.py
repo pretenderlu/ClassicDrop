@@ -233,7 +233,8 @@ class App(RatingMixin):
         tk.Label(side, text="资料库", font=(theme.FONT, 9), bg=theme.SIDE, fg=theme.MUTED).grid(row=2, sticky="w", padx=px(20), pady=px(16, 0))
         self.nav = ttk.Treeview(side, style="Nav.Treeview", show="tree", selectmode="browse", columns=("count",))
         self.nav.column("#0", stretch=True, minwidth=px(60))
-        self.nav.column("count", width=px(38), stretch=False, anchor="e")
+        self.nav.column("count", width=px(54), stretch=False, anchor="e")
+        self._nav_count_font = tkfont.Font(root=w, font=(theme.FONT, 10))
         self.nav.tag_configure("group", foreground=theme.MUTED, font=(theme.FONT, 9))
         self.nav.grid(row=3, sticky="nsew", padx=px(10), pady=px(5, 10))
         self.nav.bind("<<TreeviewSelect>>", self.navigate)
@@ -1153,6 +1154,9 @@ class App(RatingMixin):
         if sidebar != self.nav_shown or not self.nav.get_children():
             self.nav_shown = sidebar
             top = self.nav.yview()[0]
+            all_counts = [str(cnt) for _, _, cnt in sidebar[0] if cnt != ""] + [str(cnt) for _, cnt in sidebar[1]]
+            widest = max((self._nav_count_font.measure(txt) for txt in all_counts), default=0)
+            self.nav.column("count", width=max(self.px(54), widest + self.px(18)))
             self.nav.delete(*self.nav.get_children())
             for i, (_, lbl, cnt) in enumerate(sidebar[0]):
                 self.nav.insert("", "end", iid=str(i), text=lbl, values=(cnt,))
@@ -2864,6 +2868,7 @@ class App(RatingMixin):
                 self._search_trace = None
             self.window.__dict__.pop("report_callback_exception", None)
             self.stop_playback()
+            self._nav_count_font = None
             theme.release_tk_vars(self)
 
     def close(self):

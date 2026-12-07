@@ -1,5 +1,6 @@
 """Read and edit a signed stock music database of an iPod classic, or a third or fourth generation nano."""
 
+import base64
 import hashlib
 import os
 import plistlib
@@ -12,6 +13,7 @@ from uuid import uuid4
 from xml.parsers.expat import ExpatError
 
 from device_identity import device_secrets, identify, read_device_files
+from device_registry.metadata import _extract_plist_bytes, _load_plist_mapping
 from audio_convert import MAX_ALAC_RATE, lossless_profile, needs_48k_alac, source_audio, source_tags, tag_text
 
 import cpuarch
@@ -86,7 +88,11 @@ def write_file(path, data):
 
 
 def _guid(value):
-    if isinstance(value, int) and -(1 << 63) <= value < (1 << 64):
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) == 8 and int.from_bytes(value, "big"):
+            return bytes(value)
+        return None
+    if isinstance(value, int) and not isinstance(value, bool) and -(1 << 63) <= value < (1 << 64):
         value = f"{value & ((1 << 64) - 1):016x}"
     if isinstance(value, str):
         match = re.fullmatch(r"(?:0x)?([0-9a-f]{16})", value.strip(), re.I)
@@ -95,20 +101,70 @@ def _guid(value):
     return None
 
 
+def _guid_candidates(value, *, allow_short_hex=False):
+    """Yield candidate 8-byte GUIDs from int, bytes, or hex strings (optionally padding short hex)."""
+    exact = _guid(value)
+    if exact is not None:
+        yield exact
+        return
+    if not allow_short_hex:
+        return
+    if isinstance(value, (bytes, bytearray)):
+        if 1 <= len(value) < 8 and int.from_bytes(value, "big"):
+            yield bytes(value).rjust(8, b"\x00")
+            yield bytes(value).ljust(8, b"\x00")
+        return
+    if isinstance(value, str):
+        cleaned = re.sub(r"[\s:\-]", "", value.strip())
+        cleaned = cleaned.removeprefix("0x").removeprefix("0X")
+        if 1 <= len(cleaned) < 16 and re.fullmatch(r"[0-9a-f]+", cleaned, re.I) and int(cleaned, 16):
+            left = bytes.fromhex(cleaned.zfill(16))
+            right = bytes.fromhex(cleaned.ljust(16, "0"))
+            yield left
+            if right != left:
+                yield right
+
+
+_PLIST_GUID_KEYS = frozenset({"firewireguid", "firewireid", "guid", "usb_serial"})
+_PLIST_DATA_GUID_RE = re.compile(
+    r"<key>\s*(?:FireWireGUID|FirewireGuid|FireWireGuid|FireWireID|GUID)\s*</key>\s*<data>(.*?)</data>",
+    re.I | re.DOTALL,
+)
+
+
+def _walk_plist_guids(mapping):
+    for key, value in mapping.items():
+        if isinstance(value, dict):
+            yield from _walk_plist_guids(value)
+        elif str(key).strip().lower() in _PLIST_GUID_KEYS:
+            yield from _guid_candidates(value, allow_short_hex=True)
+
+
 def _plist_guids(data):
+    """Extract candidate 8-byte FireWire GUIDs from XML/binary plists, tolerating SCSI transport wrappers."""
     if not data:
         return
-    if not data.startswith(b"bplist"):
-        data = data.strip(b"\x00\r\n ")
-    try:
-        parsed = plistlib.loads(data)
-    except (ValueError, TypeError, ExpatError, plistlib.InvalidFileException):
-        return
-    if not isinstance(parsed, dict):
-        return
-    for key, value in parsed.items():
-        if str(key).strip().lower() in ("firewireguid", "firewireid"):
-            yield _guid(value)
+    extracted = _extract_plist_bytes(data)
+    parsed = _load_plist_mapping(extracted)
+    if parsed:
+        yield from _walk_plist_guids(parsed)
+    # Regex fallback for <data> GUID blocks inside truncated/non-strict SCSI XML payloads.
+    if b"<data>" in extracted:
+        text = extracted.decode("utf-8", errors="replace")
+        for match in _PLIST_DATA_GUID_RE.finditer(text):
+            try:
+                raw = base64.b64decode(match.group(1), validate=False)
+            except ValueError:
+                continue
+            yield from _guid_candidates(raw, allow_short_hex=True)
+
+
+def _short_disk_guids(disk_ids):
+    """Yield zero-padded 8-byte candidates for devices reporting a truncated 8..15-hex USB serial."""
+    for value in disk_ids:
+        tail = value.split("\\")[-1].split("&")[0].strip()
+        if 8 <= len(tail) < 16 and re.fullmatch(r"[0-9a-f]+", tail, re.I) and int(tail, 16):
+            yield from _guid_candidates(tail, allow_short_hex=True)
 
 
 def _mac_ipod_plist_path():
@@ -344,6 +400,8 @@ class Device:
     hash72_material: object = None
     shuffle_version: int = 0
     synthesized_db: bool = False
+    scsi_bytes: int = 0
+    scsi_guids: int = 0
 
     @property
     def writable(self):
@@ -448,18 +506,27 @@ class Device:
         usb_instance = _ipod_usb_instance(disk_ids)
         files = read_device_files(root, inside)
         shuf = shuffle_db.detect_shuffle(root, usb_instance)
-        profile = identify(root, usb_instance, files=files)
+        scsi_data = b""
+        scsi_bytes = 0
+        if system.WINDOWS and usb_instance and system.is_volume_root(root):
+            try:
+                scsi_data = system.scsi_sysinfo(root.drive) or b""
+                scsi_bytes = len(scsi_data)
+            except OSError:
+                scsi_bytes = -1
+        profile = identify(root, usb_instance, files=files, scsi_data=scsi_data)
         db_relative, original, library, is_cdb, synthesized_db = _open_database_file(root, shuf)
         scheme = int.from_bytes(original[48:50], "little")
         direct_raw = (_guid(manual_guid),) if manual_guid else _device_guids(root, disk_ids, files)
         direct_candidates = tuple(dict.fromkeys(g for g in direct_raw if g))
+        scsi_candidates = tuple(dict.fromkeys(g for g in _plist_guids(scsi_data) if g)) if scsi_data else ()
 
         def all_candidates():
             yield from direct_candidates
             if manual_guid:
                 return
             seen = set(direct_candidates)
-            for source in (_scsi_guids(root, usb_instance), _mac_ipod_plist_guids()):
+            for source in (scsi_candidates, _mac_ipod_plist_guids(), _short_disk_guids(disk_ids)):
                 for candidate in source:
                     if candidate and candidate not in seen:
                         seen.add(candidate)
@@ -536,7 +603,7 @@ class Device:
         return cls(
             root, original, version, library, guid, usb_instance, profile, disk_ids, device_secrets(files),
             reason, scheme, len(direct_candidates), len(files), db_relative, checksum, is_cdb, uses_sqlite,
-            hash72_material, shuffle_version, synthesized_db,
+            hash72_material, shuffle_version, synthesized_db, scsi_bytes, len(scsi_candidates),
         )
 
     def reload(self):
@@ -644,7 +711,8 @@ def readonly_log_detail(device):
     return (f"原因={reason}，scheme={getattr(device, 'signature_scheme', '?')}，"
             f"cdb={getattr(device, 'is_cdb', False)}，volume={system.is_volume_root(device.root)}，"
             f"sysinfo={getattr(device, 'sysinfo_files', 0)}，disk_ids={len(getattr(device, 'disk_ids', ()))}，"
-            f"apple_usb={bool(getattr(device, 'usb_instance', None))}，candidates={getattr(device, 'guid_candidates', 0)}")
+            f"apple_usb={bool(getattr(device, 'usb_instance', None))}，candidates={getattr(device, 'guid_candidates', 0)}，"
+            f"scsi_bytes={getattr(device, 'scsi_bytes', 0)}，scsi_guids={getattr(device, 'scsi_guids', 0)}")
 
 
 def _merge_play_counts(device, *, strict):

@@ -5,7 +5,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
 import tkinter as tk
-from tkinter import ttk
+from tkinter import font as tkfont, ttk
 
 from PIL import Image, ImageOps, ImageTk
 from tkinterdnd2 import DND_FILES
@@ -119,6 +119,7 @@ class PhotoPanel(tk.Frame):
             self.on_add_files = self.on_add_folder = self.on_drop_paths = None
             self.on_new_album = self.on_rename_album = self.on_delete_album = None
             self.on_export = self.on_delete = None
+            self._count_font = None
 
     def _layout(self):
         px = self.px
@@ -151,8 +152,9 @@ class PhotoPanel(tk.Frame):
         alb_pane.columnconfigure(0, weight=1)
         alb_pane.rowconfigure(0, weight=1)
         self.albums_tree = ttk.Treeview(alb_pane, style="Nav.Treeview", columns=("count",), show="tree", selectmode="browse")
-        self.albums_tree.column("#0", width=px(148), stretch=True)
-        self.albums_tree.column("count", width=px(44), anchor="e", stretch=False)
+        self.albums_tree.column("#0", width=px(138), stretch=True, minwidth=px(60))
+        self.albums_tree.column("count", width=px(54), anchor="e", stretch=False)
+        self._count_font = tkfont.Font(root=self, font=(theme.FONT, 10))
         alb_scroll = ttk.Scrollbar(alb_pane, orient="vertical", command=self.albums_tree.yview)
         self.albums_tree.configure(yscrollcommand=alb_scroll.set)
         self.albums_tree.grid(row=0, column=0, sticky="nsew")
@@ -212,6 +214,10 @@ class PhotoPanel(tk.Frame):
         self.album_keys = [None] + [a.album_id for a in user_albums]
         self.albums_tree.delete(*self.albums_tree.get_children())
         total = len(photo_lib.photos) if photo_lib else 0
+        count_texts = [str(total)] if total else []
+        count_texts.extend(str(len(alb.photo_ids)) for alb in user_albums if alb.photo_ids)
+        widest = max((self._count_font.measure(txt) for txt in count_texts), default=0)
+        self.albums_tree.column("count", width=max(self.px(54), widest + self.px(18)))
         self.albums_tree.insert("", "end", iid="0", text="所有照片", values=(total or "",))
         for i, alb in enumerate(user_albums, 1):
             self.albums_tree.insert("", "end", iid=str(i), text=alb.name or "未命名相册", values=(len(alb.photo_ids) or "",))

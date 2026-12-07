@@ -516,6 +516,100 @@ class BackupRetentionAndUnverifiedGateTests(unittest.TestCase):
         self.assertIn("照片相册编号或机型相册类型校验未通过", pmsg)
         self.assertIn("请先添加至少一张照片", pmsg)
 
+    def test_tolerant_scsi_xml_data_and_short_hex_guid_extraction(self):
+        import base64
+        import library
+        import system
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "ipod"
+            dev = mock_device(root, model="MC293")
+            (root / "iPod_Control/Device/SysInfoExtended").unlink()
+            short_usb = ("DISK:disk4", r"USB\VID_05AC&PID_1261\000000BC614E")
+
+            # 1) Wrapped & truncated SCSI XML (missing </dict></plist>) still unlocks writable in 1 SCSI call!
+            truncated_scsi = (
+                b"\x00\x01junk<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                b"<plist version=\"1.0\"><dict>"
+                b"<key>ModelNumStr</key><string>MC293</string>"
+                b"<key>FireWireGUID</key><string>" + GUID.hex().upper().encode() + b"</string>"
+            )
+            with patch.object(system, "is_volume_root", return_value=True), \
+                    patch.object(system, "volume_ids", return_value=short_usb), \
+                    patch.object(system, "WINDOWS", True), \
+                    patch.object(system, "MAC", False), \
+                    patch.object(system, "scsi_sysinfo", return_value=truncated_scsi) as scsi_mock:
+                opened = Device.open(root)
+            self.assertTrue(opened.writable)
+            self.assertEqual(opened.guid, GUID)
+            self.assertEqual(scsi_mock.call_count, 1)
+            self.assertEqual(opened.scsi_bytes, len(truncated_scsi))
+            self.assertEqual(opened.scsi_guids, 1)
+
+            # 2) <data> base64 GUID in truncated SCSI XML also unlocks cleanly.
+            b64 = base64.b64encode(GUID)
+            data_scsi = (
+                b"<plist><dict><key>ModelNumStr</key><string>MC293</string>"
+                b"<key>FireWireGUID</key><data>" + b64 + b"</data>"
+            )
+            with patch.object(system, "is_volume_root", return_value=True), \
+                    patch.object(system, "volume_ids", return_value=short_usb), \
+                    patch.object(system, "WINDOWS", True), \
+                    patch.object(system, "MAC", False), \
+                    patch.object(system, "scsi_sysinfo", return_value=data_scsi):
+                opened_data = Device.open(root)
+            self.assertTrue(opened_data.writable)
+            self.assertEqual(opened_data.guid, GUID)
+
+            # 3) 12-char short hex USB serial left-padded to 16 hex unlocks when iTunesDB is signed with it.
+            short_guid = bytes.fromhex("0000000000BC614E")
+            (root / DB).write_bytes(sign_hash58(dev.original, short_guid))
+            with patch.object(system, "is_volume_root", return_value=True), \
+                    patch.object(system, "volume_ids", return_value=short_usb), \
+                    patch.object(system, "WINDOWS", True), \
+                    patch.object(system, "MAC", False), \
+                    patch.object(system, "scsi_sysinfo", side_effect=OSError("denied")):
+                opened_short = Device.open(root)
+            self.assertTrue(opened_short.writable)
+            self.assertEqual(opened_short.guid, short_guid)
+            self.assertEqual(opened_short.scsi_bytes, -1)
+
+            # 4) Privacy-safe readonly_log_detail reports scsi_bytes and scsi_guids without leaking GUID.
+            (root / DB).write_bytes(dev.original)
+            with patch.object(system, "is_volume_root", return_value=True), \
+                    patch.object(system, "volume_ids", return_value=short_usb), \
+                    patch.object(system, "WINDOWS", True), \
+                    patch.object(system, "MAC", False), \
+                    patch.object(system, "scsi_sysinfo", return_value=b"<plist><dict><key>ModelNumStr</key><string>MC293</string></dict></plist>"):
+                ro_dev = Device.open(root)
+            detail = library.readonly_log_detail(ro_dev)
+            self.assertIn("scsi_bytes=", detail)
+            self.assertIn("scsi_guids=0", detail)
+            self.assertNotIn(GUID.hex(), detail)
+
+    def test_sidebar_nav_count_column_fits_five_digit_library_counts(self):
+        from types import SimpleNamespace
+        from iPodDB.library import MediaType, Track, TrackMetadata
+        window = _make_window(self)
+        ui = app.App(window)
+        tracks = tuple(
+            Track(i, f"Song {i}", "Artist", "Album", 1000, media_types=(MediaType.AUDIO,),
+                  metadata=TrackMetadata(location="iPod_Control/Music/F00/CD000000000001.mp3"))
+            for i in range(1, 12778)
+        )
+        snap = SimpleNamespace(tracks=tracks, playlists=(), device_name="测试 iPod")
+        ui.device = SimpleNamespace(
+            root=Path("C:/mock"), writable=True, profile=None, library=SimpleNamespace(snapshot=snap),
+            supports_covers=True, supports_photos=False, supports_podcasts=True, supports_video=False,
+            supports_lyrics=True, supports_alac=True, video_profile=None, guid=None, usb_instance=None,
+        )
+        ui.render()
+        window.update_idletasks()
+        col_w = int(ui.nav.column("count", "width"))
+        needed_w = ui._nav_count_font.measure("12777") + ui.px(12)
+        self.assertGreaterEqual(col_w, needed_w)
+        self.assertEqual(str(ui.nav.item("0", "values")[0]), "12777")
+
 
 if __name__ == "__main__":
     unittest.main()
