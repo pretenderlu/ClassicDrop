@@ -29,7 +29,7 @@ from native_covers import COVER_MODES, DEFAULT_COVER_MODE, prepare_covers, publi
 from removal import (GENIUS, checked_receipt, genius_source, merge_receipt, quarantine, removal_receipt,
                      settle_removal)
 
-NEW_FILE = re.compile(r"iPod_Control/Music/F\d{2}/CD[0-9A-F]{12}\.(?:mp3|m4a|wav|m4v)", re.I)
+NEW_FILE = re.compile(r"iPod_Control/Music/F\d{2}/CD[0-9A-F]{12}\.(?:mp3|m4a|m4b|wav|m4v)", re.I)
 ALLOWED_EXTRAS = {SD, *(f"{SQLITE_DIR}/{name}" for name in SQLITE_NAMES)}
 REPLACE_JOURNAL = "iPod_Control/iTunes/ClassicDrop.replace.json"
 LYRICS_STAGE = "iPod_Control/iTunes/ClassicDrop.lyrics-stage"
@@ -1092,6 +1092,11 @@ def repair_device_covers(device, backups, report=lambda _: None, *, cover_mode=D
 def apply_device_covers(device, custom_covers, backups, report=lambda _: None, *, desired=None,
                         cover_mode=DEFAULT_COVER_MODE):
     return transfer(device, (), backups, report, desired=desired, custom_covers=custom_covers, cover_mode=cover_mode)
+
+
+def clear_device_covers(device, track_ids, backups, report=lambda _: None):
+    custom = {tid: None for tid in dict.fromkeys(track_ids)}
+    return transfer(device, (), backups, report, custom_covers=custom)
 
 
 def save_ratings(device, ratings, backups, report=lambda _: None):

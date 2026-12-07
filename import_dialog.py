@@ -32,7 +32,7 @@ from video_convert import (CLASSIC_VIDEO, DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITL
 MODE_NAMES = {"copy": "保留原格式", "alac": "Apple Lossless（ALAC）", "alac-fit": "ALAC 兼容转换", "alac-48": LABELS["alac-48"],
               "alac-cd": "ALAC 16 位 / 44.1 kHz（CD 品质）", "aac": "AAC-LC（有损）",
               "video-fit": "转为 iPod 视频（M4V）", "video-copy": "保留原视频（M4V）"}
-MEDIA_KIND_NAMES = {"music": "音乐", "podcast": "播客", **VIDEO_KINDS}
+MEDIA_KIND_NAMES = {"music": "音乐", "audiobook": "有声书", "podcast": "播客", **VIDEO_KINDS}
 AUDIO_TYPES = [("音频与 CUE", " ".join("*" + suffix for suffix in (*READERS, ".cue")))]
 VIDEO_TYPES = [("视频文件", " ".join("*" + suffix for suffix in sorted(VIDEO_EXTENSIONS)))]
 ALL_MEDIA_TYPES = [("音频、视频与 CUE", " ".join("*" + suffix for suffix in (*READERS, ".cue", *sorted(VIDEO_EXTENSIONS)))),
@@ -52,7 +52,9 @@ def _batch_kind(songs):
         return "video"
     if all(s.is_podcast and not s.is_video for s in items):
         return "podcast"
-    if any(s.is_video or s.is_podcast for s in items):
+    if all(s.is_audiobook for s in items):
+        return "audiobook"
+    if any(s.is_video or s.is_podcast or s.is_audiobook for s in items):
         return "mixed"
     return "music"
 
@@ -61,8 +63,10 @@ def _paths_hint_kind(paths, default_kind="music"):
     items = [Path(p) for p in paths]
     if items and all(p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS for p in items):
         return "video"
-    if default_kind == "podcast":
-        return "podcast"
+    if items and all(p.is_file() and p.suffix.lower() == ".m4b" for p in items):
+        return "audiobook"
+    if default_kind in ("podcast", "audiobook"):
+        return default_kind
     return "music"
 
 
@@ -96,7 +100,7 @@ class ImportDialog(tk.Toplevel):
         self.allow_podcasts = allow_podcasts
         self.allow_video = allow_video
         self.video_profile = video_profile or (CLASSIC_VIDEO if allow_video else None)
-        self.default_kind = default_kind if default_kind in ("music", "podcast") else "music"
+        self.default_kind = default_kind if default_kind in ("music", "audiobook", "podcast") else "music"
         self.cover_mode = cover_mode if cover_mode in COVER_MODES else DEFAULT_COVER_MODE
         self.on_cover_mode = on_cover_mode
         self.supports_covers = supports_covers
@@ -424,7 +428,8 @@ class ImportDialog(tk.Toplevel):
         labels = {
             "video": ("视频标题", "作者", "专辑/剧集", "格式"),
             "podcast": ("单集标题", "主播", "播客节目", "格式"),
-            "mixed": ("标题", "作者/歌手", "专辑/节目", "格式"),
+            "audiobook": ("章节标题", "作者", "书名", "格式"),
+            "mixed": ("标题", "作者/歌手", "专辑/书名/节目", "格式"),
         }.get(kind, ("歌名", "歌手", "专辑", "格式"))
         for col, text in zip((*FIELDS, "mode"), labels):
             self.tree.heading(col, text=text, anchor="w")
@@ -471,7 +476,7 @@ class ImportDialog(tk.Toplevel):
 
     def pick_files(self):
         types = ALL_MEDIA_TYPES if self.allow_video else AUDIO_TYPES
-        title = "选择音乐、播客或视频文件" if self.allow_video else "选择音乐或播客文件"
+        title = "选择音乐、有声书、播客或视频文件" if self.allow_video else "选择音乐、有声书或播客文件"
         self.scan(filedialog.askopenfilenames(parent=self, title=title, filetypes=types))
 
     def pick_folder(self):
@@ -497,7 +502,7 @@ class ImportDialog(tk.Toplevel):
         self.status.set("正在读取视频信息…" if scan_hint == "video" else "正在扫描文件夹和媒体信息…")
         known = {**self.known, **self.rows}
         messages, cancelled = self.messages, self.cancelled
-        default_kind = self.default_kind if self.allow_podcasts else "music"
+        default_kind = "music" if (self.default_kind == "podcast" and not self.allow_podcasts) else self.default_kind
         allow_video, video_profile = self.allow_video, self.video_profile
         def worker():
             try:
@@ -591,6 +596,7 @@ class ImportDialog(tk.Toplevel):
         count_label = {
             "video": f"本次共 {len(self.rows)} 部视频",
             "podcast": f"本次共 {len(self.rows)} 期播客",
+            "audiobook": f"本次共 {len(self.rows)} 条有声书",
             "mixed": f"本次共 {len(self.rows)} 个项目",
         }.get(kind, f"本次共 {len(self.rows)} 首")
         self.status.set(f"{count_label}　·　" +
@@ -632,7 +638,7 @@ class ImportDialog(tk.Toplevel):
             if all_video:
                 kind_keys = [k for k in VIDEO_KINDS if self.allow_podcasts or k != "video_podcast"]
             elif all_audio:
-                kind_keys = ["music", "podcast"] if self.allow_podcasts else ["music"]
+                kind_keys = ["music", "audiobook", "podcast"] if self.allow_podcasts else ["music", "audiobook"]
             else:
                 kind_keys = []
             kinds = {s.media_kind for s in songs}
@@ -647,6 +653,8 @@ class ImportDialog(tk.Toplevel):
                 labels = ("剧集标题", "作者/导演", "剧集名称") if is_tv else ("视频标题", "作者/艺人", "专辑/合集")
             elif kinds == {"podcast"}:
                 labels = ("单集标题", "主播/作者", "播客节目")
+            elif kinds == {"audiobook"}:
+                labels = ("章节标题", "作者/朗读者", "书名")
             else:
                 labels = ("歌名", "歌手", "专辑")
             for key, text in zip(FIELDS, labels):
@@ -739,6 +747,8 @@ class ImportDialog(tk.Toplevel):
                 lines.append(f"视频将适配屏幕 {self.video_profile.screen_width}×{self.video_profile.screen_height} M4V{sub_note}。")
         if any(s.is_podcast for s in songs):
             lines.append("作为播客导入：开启断点续播、随机播歌自动跳过，并进入原厂「播客」菜单。")
+        if any(s.is_audiobook for s in songs):
+            lines.append("作为有声书导入：开启断点续播、随机播歌自动跳过，并进入原厂「有声书」菜单。")
         if not self.supports_covers and any(s.cover for s in songs):
             lines.append("当前机型不支持显示封面。")
         elif self.supports_covers and self._cover_size and self._cover_size[0] != self._cover_size[1]:
@@ -805,7 +815,7 @@ class ImportDialog(tk.Toplevel):
             song = self.rows[p]
             if song.is_video and selected not in VIDEO_KINDS:
                 continue
-            if not song.is_video and selected not in ("music", "podcast"):
+            if not song.is_video and selected not in ("music", "audiobook", "podcast"):
                 continue
             updates = {"media_kind": selected}
             if selected in ("podcast", "video_podcast") and not song.release_date:

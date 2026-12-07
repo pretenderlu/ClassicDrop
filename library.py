@@ -49,8 +49,8 @@ HASH_INFO = "iPod_Control/Device/HashInfo"
 MUSIC = "iPod_Control/Music"
 STAGE = "iPod_Control/iTunes/ClassicDrop.transfer"
 PLAY_COUNTS = "iPod_Control/iTunes/Play Counts"
-FORMATS = (".mp3", ".m4a", ".wav", ".m4v")
-MUSIC_SUFFIXES = {".mp3", ".m4a", ".m4p", ".aac", ".mp4", ".wav", ".wave", ".aif", ".aiff", ".aifc"}
+FORMATS = (".mp3", ".m4a", ".m4b", ".wav", ".m4v")
+MUSIC_SUFFIXES = {".mp3", ".m4a", ".m4b", ".m4p", ".aac", ".mp4", ".wav", ".wave", ".aif", ".aiff", ".aifc"}
 MEDIA_SUFFIXES = MUSIC_SUFFIXES | {".m4v"}
 MAX_DB = 256 * 1024 * 1024
 # Known Apple USB product IDs for non-iOS mass-storage iPods (1G-7G, mini, nano 1-7G, shuffle 1-4G).
@@ -278,7 +278,10 @@ def _synthesize_shuffle_library(root, sd_bytes):
     desired = replace(snap, tracks=tuple(a.track for a in additions))
     draft = lib.begin_draft(desired)
     plan = lib.analyze(draft, target)
-    media = tuple(prepared_audio(a.track.track_id, a.dependency, a.encoding) for a in additions)
+    media = tuple(
+        prepared_audio(a.track.track_id, a.dependency, a.encoding, audiobook=is_audiobook(a.track))
+        for a in additions
+    )
     result = lib.prepare(plan, WriteResources(media=media, pending_playback_sidecars=False))
     if result.prepared is None:
         return empty, lib
@@ -790,7 +793,7 @@ def audio_track(source, track_id, destination, size, *, allow_alac=True, song=No
         if audio.info.layer != 3:
             raise ValueError("需要 MPEG Layer III 音频。")
         encoding, label = AudioEncoding.MP3, "MPEG audio file"
-    elif suffix == ".m4a":
+    elif suffix in (".m4a", ".m4b"):
         codec = audio.info.codec.lower()
         if codec == "alac":
             if not allow_alac:
@@ -799,7 +802,7 @@ def audio_track(source, track_id, destination, size, *, allow_alac=True, song=No
         elif codec == "mp4a.40.2":
             encoding, label = AudioEncoding.AAC, "AAC audio file"
         else:
-            raise ValueError(f"不支持的 M4A 编码：{codec or '未知'}，请使用 AAC-LC 或 ALAC。")
+            raise ValueError(f"不支持的 M4A/M4B 编码：{codec or '未知'}，请使用 AAC-LC 或 ALAC。")
     elif suffix == ".wav" and lossless_profile(source, audio):
         encoding, label = AudioEncoding.WAV, "WAV audio file"
     else:
@@ -814,8 +817,10 @@ def audio_track(source, track_id, destination, size, *, allow_alac=True, song=No
     disc, discs = _numbers(tag_text(tags, "discnumber"))
     year = re.match(r"\d{4}", tag_text(tags, "date"))
     now = int(time.time())
-    is_pod = bool(song and getattr(song, "media_kind", "music") == "podcast")
-    media_types = (MediaType.PODCAST,) if is_pod else (MediaType.AUDIO,)
+    kind = getattr(song, "media_kind", "music") if song is not None else ("audiobook" if suffix == ".m4b" else "music")
+    is_pod = kind == "podcast"
+    is_book = kind == "audiobook"
+    media_types = (MediaType.PODCAST,) if is_pod else (MediaType.AUDIOBOOK,) if is_book else (MediaType.AUDIO,)
     release_date = (getattr(song, "release_date", 0) or now) if is_pod else 0
     embedded_lyrics = (read_embedded_lyrics(source).strip("\n")
                        if (supports_lyrics and supports_embedded_lyrics(source)) else "")
@@ -824,8 +829,8 @@ def audio_track(source, track_id, destination, size, *, allow_alac=True, song=No
         total_tracks=total, disc_number=disc, total_discs=discs,
         date_added=now, last_modified=int(source.stat().st_mtime),
         podcast=is_pod,
-        remember_position=is_pod,
-        skip_shuffle=is_pod,
+        remember_position=is_pod or is_book,
+        skip_shuffle=is_pod or is_book,
         release_date=release_date,
         podcast_rss_url=getattr(song, "podcast_rss_url", "") if is_pod else "",
         podcast_guid=getattr(song, "podcast_guid", "") if is_pod else "",
@@ -835,8 +840,12 @@ def audio_track(source, track_id, destination, size, *, allow_alac=True, song=No
     title = (song.title if song and song.title else tag_text(tags, "title")) or source.stem
     artist = song.artist if song is not None else tag_text(tags, "artist")
     album = song.album if song is not None else tag_text(tags, "album")
+    raw_genre = tag_text(tags, "genre")
+    genre = ("Podcast" if is_pod and not raw_genre
+             else "Audiobook" if is_book and not raw_genre
+             else raw_genre)
     track = Track(track_id, title, artist, album, max(1, round(info.length * 1000)),
-                  genre=("Podcast" if is_pod and not tag_text(tags, "genre") else tag_text(tags, "genre")),
+                  genre=genre,
                   year=int(year[0]) if year else 0,
                   album_artist=tag_text(tags, "albumartist"), track_number=number, size_bytes=size,
                   bitrate_kbps=round(getattr(info, "bitrate", 0) / 1000),
@@ -921,7 +930,7 @@ def select_additions(device, files, report, *, reviewed_items=(), allow_duplicat
         try:
             source = Path(file).resolve(strict=True)
             if source.suffix.lower() not in FORMATS or not source.is_file():
-                raise ValueError("请选择受支持的音频（MP3/M4A/WAV）或已转码的 iPod 视频（M4V）文件。")
+                raise ValueError("请选择受支持的音频（MP3/M4A/M4B/WAV）或已转码的 iPod 视频（M4V）文件。")
             size = source.stat().st_size
             digest = fingerprint(source)
             # Read each matching-size device file at most once, even in large batches.
@@ -949,6 +958,17 @@ def select_additions(device, files, report, *, reviewed_items=(), allow_duplicat
                     raise ValueError("当前连接的 iPod 机型不支持播客。")
                 track, enc = audio_track(source, -1 - len(additions), dest, size, allow_alac=device.supports_alac,
                                          song=song, supports_lyrics=device.supports_lyrics)
+                cur_suffix = source.suffix.lower()
+                if is_audiobook(track) and enc is AudioEncoding.AAC and cur_suffix != ".m4b":
+                    dest = f"{MUSIC}/{folder}/CD{uuid4().hex[:12].upper()}.m4b"
+                    if inside(device.root, dest).exists():
+                        raise ValueError("文件名冲突，请重试。")
+                    track = replace(track, metadata=replace(track.metadata, location=dest))
+                elif not is_audiobook(track) and cur_suffix == ".m4b":
+                    dest = f"{MUSIC}/{folder}/CD{uuid4().hex[:12].upper()}.m4a"
+                    if inside(device.root, dest).exists():
+                        raise ValueError("文件名冲突，请重试。")
+                    track = replace(track, metadata=replace(track.metadata, location=dest))
                 additions.append(Addition(source, track, FileDependency(dest, size, digest), enc))
             seen.setdefault(digest, track.track_id)
             track_ids.append(track.track_id)
@@ -1051,18 +1071,55 @@ def is_podcast(track):
             or bool(track.metadata.podcast))
 
 
+def is_audiobook(track):
+    return MediaType.AUDIOBOOK in track.media_types
+
+
 def is_video(track):
     return is_video_track(track) or bool(track.ipod and track.ipod.movie_flag)
 
 
 def is_managed_media(track):
-    return is_music(track) or is_podcast(track) or is_video(track)
+    return is_music(track) or is_podcast(track) or is_audiobook(track) or is_video(track)
+
+
+def reclassify_tracks(snapshot, track_ids, target_kind, *, now=None):
+    """Switch existing non-video audio tracks between 'music', 'audiobook' and 'podcast'."""
+    if target_kind not in ("music", "audiobook", "podcast"):
+        raise ValueError("不支持的目标内容分类。")
+    ids = set(track_ids)
+    if not ids:
+        return snapshot
+    ts = int(time.time()) if now is None else int(now)
+    edited = []
+    changed = False
+    for track in snapshot.tracks:
+        if track.track_id not in ids:
+            edited.append(track)
+            continue
+        if is_video(track):
+            raise ValueError("视频曲目不能切换为纯音频分类。")
+        is_pod = target_kind == "podcast"
+        is_book = target_kind == "audiobook"
+        new_types = (MediaType.PODCAST,) if is_pod else (MediaType.AUDIOBOOK,) if is_book else (MediaType.AUDIO,)
+        new_meta = replace(
+            track.metadata,
+            podcast=is_pod,
+            remember_position=is_pod or is_book,
+            skip_shuffle=is_pod or is_book,
+            release_date=(track.metadata.release_date or ts) if is_pod else 0,
+        )
+        updated = replace(track, media_types=new_types, metadata=new_meta)
+        if updated != track:
+            changed = True
+        edited.append(updated)
+    return replace(snapshot, tracks=tuple(edited)) if changed else snapshot
 
 
 def without_tracks(snapshot, removed, *, music_only=True):
     allowed = {t.track_id for t in snapshot.tracks if (is_music(t) if music_only else is_managed_media(t))}
     if not removed or not removed <= allowed:
-        msg = "只能删除当前曲库中的音乐曲目。请刷新后重新选择。" if music_only else "只能删除当前曲库中的音乐、播客或视频。请刷新后重新选择。"
+        msg = "只能删除当前曲库中的音乐曲目。请刷新后重新选择。" if music_only else "只能删除当前曲库中的音乐、播客、有声书或视频。请刷新后重新选择。"
         raise ValueError(msg)
     tracks = tuple(t for t in snapshot.tracks if t.track_id not in removed)
     playlists = []
@@ -1153,7 +1210,7 @@ def prepared_database(device, additions, desired=None, *, removed=frozenset(), d
     plan = device.library.analyze(draft, target)
     media = tuple(
         prepared_video(a.track.track_id, a.dependency, has_audio=a.has_audio)
-        if a.is_video else prepared_audio(a.track.track_id, a.dependency, a.encoding)
+        if a.is_video else prepared_audio(a.track.track_id, a.dependency, a.encoding, audiobook=is_audiobook(a.track))
         for a in additions
     )
     res_updates = {"media": media, "pending_playback_sidecars": False}

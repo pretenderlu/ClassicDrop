@@ -37,14 +37,14 @@ from podcast_dialog import PodcastFeedDialog
 from ratings import RatingMixin
 import theme
 from library import (CDB, DB, SD, UNSIGNABLE_REASONS, Device, MediaType, PlaylistKind, editable_playlist,
-                     inside, is_managed_media, is_music, is_podcast, is_video, listening, move_playlist_entries,
-                     playlist_edit, readonly_explanation, readonly_log_detail, readonly_message, rename_device,
-                     rename_playlist)
+                     inside, is_audiobook, is_managed_media, is_music, is_podcast, is_video, listening,
+                     move_playlist_entries, playlist_edit, readonly_explanation, readonly_log_detail, readonly_message,
+                     reclassify_tracks, rename_device, rename_playlist)
 from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_MODES, read_embedded_lyrics, supports_embedded_lyrics)
-from native_covers import COVER_MODES, DEFAULT_COVER_MODE, device_covers, load_cover
-from transfer import (MANUAL_BACKUP_KEEP, STAGE, apply_device_covers, backup_summary, export_tracks,
-                      format_bytes, has_pending_recovery, prune_backups, recover_interrupted, scan_device_lyrics,
-                      transfer, transfer_with_duplicates, update_device_lyrics)
+from native_covers import COVER_MODES, DEFAULT_COVER_MODE, device_covers, load_cover, square_cover
+from transfer import (MANUAL_BACKUP_KEEP, STAGE, apply_device_covers, backup_summary, clear_device_covers,
+                      export_tracks, format_bytes, has_pending_recovery, prune_backups, recover_interrupted,
+                      scan_device_lyrics, transfer, transfer_with_duplicates, update_device_lyrics)
 from updates import PROJECT_URL, Release, check_for_updates, download_update, issue_url, plain_notes, release_history, version_key
 from version import __version__
 from video_convert import CLASSIC_VIDEO, DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, SUBTITLE_SIZES
@@ -89,7 +89,9 @@ def _media_batch_kind(songs):
         return "video"
     if all(s.is_podcast and not s.is_video for s in items):
         return "podcast"
-    if any(s.is_video or s.is_podcast for s in items):
+    if all(s.is_audiobook for s in items):
+        return "audiobook"
+    if any(s.is_video or s.is_podcast or s.is_audiobook for s in items):
         return "mixed"
     return "music"
 
@@ -1134,9 +1136,11 @@ class App(RatingMixin):
         else:
             self.capacity.grid_remove()
         all_tracks = snap.tracks if snap else ()
-        music_tracks = tuple(t for t in all_tracks if not is_podcast(t) and not is_video(t))
+        music_tracks = tuple(t for t in all_tracks if not is_podcast(t) and not is_audiobook(t) and not is_video(t))
+        audiobook_tracks = tuple(t for t in all_tracks if is_audiobook(t))
         podcast_tracks = tuple(t for t in all_tracks if is_podcast(t))
         video_tracks = tuple(t for t in all_tracks if is_video(t) and not is_podcast(t))
+        show_audiobooks = bool(dev)
         show_podcasts = bool(dev and (getattr(dev, "supports_podcasts", True) or podcast_tracks))
         show_videos = bool(dev and (getattr(dev, "supports_video", False) or video_tracks))
         if dev and self.photo_lib is None and (getattr(dev, "supports_photos", False) or (dev.root / native_photos.PHOTO_DB).is_file()):
@@ -1155,6 +1159,8 @@ class App(RatingMixin):
             self.queue_target = None
         self.target.current(self.target_keys.index(self.queue_target) if self.queue_target in self.target_keys else 0)
         fixed_items = [("library", "所有歌曲", len(music_tracks) if snap else "")]
+        if show_audiobooks:
+            fixed_items.append(("audiobooks", "有声书", len(audiobook_tracks) or ""))
         if show_podcasts:
             fixed_items.append(("podcasts", "播客", len(podcast_tracks) or ""))
         if show_videos:
@@ -1189,6 +1195,7 @@ class App(RatingMixin):
         if self.nav.selection() != chosen:
             self.nav.selection_set(chosen)
         queue_view = self.view == "queue"
+        audiobook_view = self.view == "audiobooks"
         podcast_view = self.view == "podcasts"
         video_view = self.view == "videos"
         photo_view = self.view == "photos"
@@ -1220,8 +1227,11 @@ class App(RatingMixin):
             columns = {
                 "video": (("视频标题", 210), ("作者", 130), ("专辑/剧集", 140), ("传输格式", 160)),
                 "podcast": (("单集标题", 210), ("主播", 130), ("播客节目", 140), ("传输格式", 160)),
-                "mixed": (("标题", 210), ("作者/歌手", 130), ("专辑/节目", 140), ("传输格式", 160)),
+                "audiobook": (("章节标题", 210), ("作者", 130), ("书名", 140), ("传输格式", 160)),
+                "mixed": (("标题", 210), ("作者/歌手", 130), ("专辑/书名/节目", 140), ("传输格式", 160)),
             }.get(qkind, (("歌名", 210), ("歌手", 130), ("专辑", 140), ("传输格式", 160)))
+        elif audiobook_view:
+            columns = (("章节标题", 230), ("作者", 130), ("书名", 155), ("评级", 84), ("播放", 46), ("时长", 60))
         elif podcast_view:
             columns = (("单集标题", 230), ("主播", 130), ("播客节目", 155), ("评级", 84), ("播放", 46), ("时长", 60))
         elif video_view:
@@ -1230,7 +1240,7 @@ class App(RatingMixin):
             columns = (("歌名", 225), ("歌手", 132), ("专辑", 160), ("评级", 84), ("播放", 46), ("时长", 60))
         if numbered:
             # Every row belongs to the album/show named above the table, so its column makes room for the others.
-            drop_col = "播客节目" if podcast_view else "专辑"
+            drop_col = "播客节目" if podcast_view else "书名" if audiobook_view else "专辑"
             columns = (("#", 46), *(c for c in columns if c[0] != drop_col))
         if columns != self.columns_shown:
             self.columns_shown = columns
@@ -1252,7 +1262,7 @@ class App(RatingMixin):
                 return "音乐视频"
             return "电影"
         if queue_view:
-            heading = {"video": "待传视频", "podcast": "待传播客", "mixed": "待传列表"}.get(qkind, "待传歌曲")
+            heading = {"video": "待传视频", "podcast": "待传播客", "audiobook": "待传有声书", "mixed": "待传列表"}.get(qkind, "待传歌曲")
             data = [
                 (p, (song.title, song.artist, song.album,
                      (f"{MEDIA_KIND_NAMES.get(song.media_kind, song.media_kind)} · {LABELS[song.mode]}"
@@ -1260,11 +1270,13 @@ class App(RatingMixin):
                 for p, song in self.pending.items()
             ]
         else:
-            heading = playlist.name if playlist else ("播客" if podcast_view else "视频" if video_view else "所有歌曲")
+            heading = playlist.name if playlist else ("有声书" if audiobook_view else "播客" if podcast_view else "视频" if video_view else "所有歌曲")
             tracks = all_tracks
             if playlist:
                 by_id = {t.track_id: t for t in tracks}
                 ordered = ((by_id[e.track_id], e.entry_id) for e in playlist.entries if e.track_id in by_id)
+            elif audiobook_view:
+                ordered = ((t, None) for t in audiobook_tracks)
             elif podcast_view:
                 ordered = ((t, None) for t in sorted(podcast_tracks, key=lambda x: -(x.metadata.release_date or x.metadata.date_added or 0)))
             elif video_view:
@@ -1323,9 +1335,9 @@ class App(RatingMixin):
             self.group_pane.grid_remove()
             self.flow.grid_remove()
         if queue_view:
-            unit = {"video": "部视频", "podcast": "期播客", "mixed": "项"}.get(qkind, "首")
+            unit = {"video": "部视频", "podcast": "期播客", "audiobook": "条有声书", "mixed": "项"}.get(qkind, "首")
         else:
-            unit = "期" if podcast_view else "部" if video_view else "首"
+            unit = "条" if audiobook_view else "期" if podcast_view else "部" if video_view else "首"
         self.counter.configure(text=f"{len(data)} / {count} {unit}" if len(data) != count else f"{count} {unit}")
         self.rows = {str(i): (record, entry) for i, (record, _, entry) in enumerate(data)}
         def fill(start):
@@ -1338,7 +1350,8 @@ class App(RatingMixin):
                 self.window.after_idle(lambda: fill(end))
         fill(0)
         if not data:
-            empty = ("没有匹配的条目" if query else "把音乐、播客或视频文件拖到这里" if queue_view else
+            empty = ("没有匹配的条目" if query else "把音乐、有声书、播客或视频文件拖到这里" if queue_view else
+                     "这里还没有有声书\n可直接拖入 M4B、MP3 或其他音频，在导入预览中选择「有声书」" if audiobook_view else
                      "这里还没有播客\n可点下方「播客 RSS」订阅下载，或直接拖入音频" if podcast_view else
                      "这里还没有视频\n可直接把 MP4 / MKV / MOV 视频拖到这里" if video_view else
                      "连接 iPod 以查看曲库\n也可以先拖入音乐文件或文件夹" if not dev else "这里还没有歌曲")
@@ -1357,7 +1370,7 @@ class App(RatingMixin):
         if not self.busy:
             allow_video = getattr(self.device, "supports_video", False) if self.device else True
             types = ALL_MEDIA_TYPES if allow_video else AUDIO_TYPES
-            title = "选择音乐、播客或视频文件" if allow_video else "选择音乐或播客文件"
+            title = "选择音乐、有声书、播客或视频文件" if allow_video else "选择音乐、有声书或播客文件"
             self.add_files(filedialog.askopenfilenames(parent=self.window, title=title, filetypes=types))
 
     def pick_folder(self):
@@ -1582,7 +1595,9 @@ class App(RatingMixin):
                          allow_podcasts=getattr(dev, "supports_podcasts", True) if dev else True,
                          allow_video=getattr(dev, "supports_video", False) if dev else True,
                          video_profile=getattr(dev, "video_profile", None) if dev else None,
-                         default_kind="podcast" if self.view == "podcasts" else "music",
+                         default_kind=("audiobook" if self.view == "audiobooks"
+                                       else "podcast" if self.view == "podcasts"
+                                       else "music"),
                          subtitle_font=self.subtitle_font,
                          subtitle_size=self.subtitle_size,
                          on_subtitle_style=lambda f, s: self.set_subtitle_style(f, s, from_dialog=True),
@@ -1824,43 +1839,92 @@ class App(RatingMixin):
         self._work("正在检查原厂封面…", lambda report: transfer(dev, (), BACKUPS, report, repair_covers=True,
                                                               cover_mode=cover_mode), done)
 
-    def _commit_online_covers(self, custom_covers, desired=None, album_count=0):
+    def _cover_targets(self, tracks=None):
+        if tracks is not None:
+            return [t for t in tracks if is_managed_media(t)]
+        selected = [t for t in self.selected() if is_managed_media(t)]
+        if selected:
+            return selected
+        if self.browse != "all":
+            return [row[0] for row in self.rows.values() if is_managed_media(row[0])]
+        return []
+
+    def _commit_device_covers(self, custom_covers, *, desired=None, album_count=0,
+                              work_label="正在写入设备封面…", kind_label="封面"):
         dev = self.device
         if self.busy or not dev or not dev.writable or not dev.supports_covers or not custom_covers:
             return
         cover_mode = self.cover_mode
+        removing = all(v is None for v in custom_covers.values())
         def run():
             if not self._confirm_unverified_write(dev):
                 return
             def done(result):
                 count, missing, _ = result
-                if album_count > 1:
-                    message = f"已为 {album_count} 张专辑（{count} 首歌曲）写入在线封面。"
+                if removing:
+                    message = f"已移除 {count} 项内容的设备封面。" if count else "选中内容没有设备封面。"
+                elif album_count > 1:
+                    message = f"已为 {album_count} 张专辑（{count} 首歌曲）写入{kind_label}。"
                 else:
-                    message = f"已为 {count} 首歌曲写入在线封面。" if count else "未写入新封面。"
+                    message = f"已为 {count} 项内容写入{kind_label}。" if count else "未写入新封面。"
                 if missing:
-                    message += f"另有 {missing} 首封面未能处理。"
+                    message += f"另有 {missing} 项封面未能处理。"
                 self.load(dev.root, _guid_hex(dev), message + "可以安全弹出设备。")
-            self._work("正在写入在线封面…",
+            self._work(work_label,
                        lambda report: apply_device_covers(dev, custom_covers, BACKUPS, report,
                                                           desired=desired, cover_mode=cover_mode),
                        done)
         self._flush_ratings(run)
 
+    def _commit_online_covers(self, custom_covers, desired=None, album_count=0):
+        self._commit_device_covers(custom_covers, desired=desired, album_count=album_count,
+                                   work_label="正在写入在线封面…", kind_label="在线封面")
+
+    def replace_device_cover_from_file(self, tracks=None):
+        dev = self.device
+        if self.busy or not dev or not dev.writable or not dev.supports_covers or self.view == "queue":
+            return
+        targets = self._cover_targets(tracks)
+        if not targets:
+            return
+        path = filedialog.askopenfilename(
+            parent=self.window,
+            title="选择本地封面图片",
+            filetypes=[("图片", "*.jpg *.jpeg *.png *.webp *.bmp")],
+        )
+        if not path:
+            return
+        try:
+            data = Path(path).read_bytes()
+            square_cover(data, 320, self.cover_mode)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            messagebox.showerror("无法读取图片", f"所选封面图片无效或无法解析：\n{exc}", parent=self.window)
+            return
+        custom = {t.track_id: data for t in targets}
+        self._commit_device_covers(custom, work_label="正在写入本地封面…", kind_label="本地封面")
+
+    def remove_device_cover(self, tracks=None):
+        dev = self.device
+        if self.busy or not dev or not dev.writable or not dev.supports_covers or self.view == "queue":
+            return
+        targets = [t for t in self._cover_targets(tracks) if t.artwork_id]
+        if not targets:
+            return
+        ids = tuple(dict.fromkeys(t.track_id for t in targets))
+        preview = "、".join(dict.fromkeys(t.title or "未命名" for t in targets[:3]))
+        text = (f"从 iPod 原厂封面库删除选中的 {len(ids)} 项设备封面？\n\n{preview}"
+                f"{'…' if len(ids) > 3 else ''}\n\n"
+                "此操作只移除 iPod 封面库中的显示封面，不会修改机内原始音频文件。")
+        if not messagebox.askyesno("删除设备封面", text, icon="warning", default="no", parent=self.window):
+            return
+        custom = {tid: None for tid in ids}
+        self._commit_device_covers(custom, work_label="正在移除设备封面…")
+
     def search_device_cover(self, tracks=None):
         dev = self.device
         if self.busy or not dev or not dev.writable or not dev.supports_covers or self.view == "queue":
             return
-        if tracks is None:
-            selected = [t for t in self.selected() if is_managed_media(t)]
-            if selected:
-                tracks = selected
-            elif self.browse != "all":
-                tracks = [row[0] for row in self.rows.values() if is_managed_media(row[0])]
-            else:
-                tracks = []
-        else:
-            tracks = [t for t in tracks if is_managed_media(t)]
+        tracks = self._cover_targets(tracks)
         if not tracks:
             return
         track_ids = tuple(dict.fromkeys(t.track_id for t in tracks))
@@ -1973,7 +2037,9 @@ class App(RatingMixin):
                 return
             message = f"音乐库已清空，共删除 {len(ids)} 首音乐。"
         else:
-            kind_name = "播客" if self.view == "podcasts" else "视频" if self.view == "videos" else "歌曲"
+            kind_name = ("有声书" if self.view == "audiobooks"
+                         else "播客" if self.view == "podcasts"
+                         else "视频" if self.view == "videos" else "歌曲")
             preview = "、".join(dict.fromkeys(t.title or "未命名" for t in tracks[:3]))
             text = (f"从 {device} 删除选中的 {len(ids)} 项{kind_name}？\n\n{preview}"
                     f"{'…' if len(ids) > 3 else ''}\n\n会从所有歌单移除，并清理机内文件。"
@@ -2029,7 +2095,7 @@ class App(RatingMixin):
     def delete_key(self, _):
         if self.view == "queue":
             self.remove_pending()
-        elif self.view in ("library", "podcasts", "videos"):
+        elif self.view in ("library", "audiobooks", "podcasts", "videos"):
             self.delete_music()
         elif self.view in self.target_keys:
             self.change_playlist(self.view, True)
@@ -2092,12 +2158,36 @@ class App(RatingMixin):
             snapshot = self.device.library.snapshot
             changed = replace(track, title=title, artist=artist, album=album)
             desired = replace(snapshot, tracks=tuple(changed if t.track_id == track.track_id else t for t in snapshot.tracks))
-            kind_done = "视频信息" if is_video(track) else "播客信息" if is_podcast(track) else "歌曲信息"
+            kind_done = ("视频信息" if is_video(track)
+                         else "有声书信息" if is_audiobook(track)
+                         else "播客信息" if is_podcast(track) else "歌曲信息")
             self._save(desired, f"{kind_done}已保存到 iPod 曲库。")
         edit_labels = (("视频标题", "作者", "专辑/剧集") if is_video(track)
+                       else ("章节标题", "作者", "书名") if is_audiobook(track)
                        else ("单集标题", "主播", "播客节目") if is_podcast(track)
                        else ("歌名", "歌手", "专辑"))
         dialogs.open_edit_track_dialog(self.window, self.px, track, save, labels=edit_labels)
+
+    def reclassify_selected(self, target_kind):
+        self._flush_ratings(lambda: self._reclassify_selected(target_kind))
+
+    def _reclassify_selected(self, target_kind):
+        dev = self.device
+        tracks = [t for t in self.selected() if not is_video(t)]
+        if self.busy or not dev or not dev.writable or self.view == "queue" or not tracks:
+            return
+        if target_kind == "podcast" and not getattr(dev, "supports_podcasts", True):
+            return
+        ids = tuple(dict.fromkeys(t.track_id for t in tracks))
+        try:
+            desired = reclassify_tracks(dev.library.snapshot, ids, target_kind)
+        except ValueError as exc:
+            self._fail("切换内容分类", str(exc), exc)
+            return
+        if desired == dev.library.snapshot:
+            return
+        label = MEDIA_KIND_NAMES.get(target_kind, target_kind)
+        self._save(desired, f"已将 {len(ids)} 项内容切换为「{label}」。")
 
     def export(self):
         dev, tracks = self.device, tuple(self.selected())
@@ -2105,8 +2195,9 @@ class App(RatingMixin):
             return
         all_vid = all(is_video(t) for t in tracks)
         all_pod = all(is_podcast(t) and not is_video(t) for t in tracks)
-        exp_kind = "视频" if all_vid else "播客" if all_pod else "歌曲"
-        exp_unit = "部" if all_vid else "期" if all_pod else "首"
+        all_book = all(is_audiobook(t) for t in tracks)
+        exp_kind = "视频" if all_vid else "有声书" if all_book else "播客" if all_pod else "歌曲"
+        exp_unit = "部" if all_vid else "条" if all_book else "期" if all_pod else "首"
         folder = filedialog.askdirectory(parent=self.window, title=f"将{exp_kind}导出到电脑上的文件夹")
         if folder:
             self._work(f"正在导出{exp_kind}…", lambda report: export_tracks(dev, tracks, folder, report),
@@ -2135,11 +2226,19 @@ class App(RatingMixin):
         self.choose_group(None)
         dev = self.device
         can_cover = bool(dev and dev.writable and dev.supports_covers)
-        tracks = [item[0] for item in self.rows.values() if is_music(item[0])]
+        tracks = [item[0] for item in self.rows.values() if is_managed_media(item[0])]
+        has_album_cover = any(t.artwork_id for t in tracks)
         menu = tk.Menu(self.window, tearoff=False)
+        menu.add_command(label="从本地图片更换该专辑封面…",
+                         state="normal" if can_cover and tracks else "disabled",
+                         command=lambda: self.replace_device_cover_from_file(tracks))
         menu.add_command(label="在线抓取该专辑封面与信息…",
                          state="normal" if can_cover and tracks else "disabled",
                          command=lambda: self.search_device_cover(tracks))
+        menu.add_command(label="删除该专辑设备封面",
+                         state="normal" if can_cover and has_album_cover else "disabled",
+                         command=lambda: self.remove_device_cover(tracks))
+        menu.add_separator()
         menu.add_command(label="批量在线补齐缺失封面…",
                          state="normal" if can_cover else "disabled",
                          command=self.fetch_missing_device_covers)
@@ -2177,11 +2276,20 @@ class App(RatingMixin):
             menu.add_separator()
             menu.add_command(label="导出到电脑", state="normal" if selected else "disabled", command=self.export)
             edit_single = ("编辑视频信息" if self.view == "videos"
+                           else "编辑有声书信息" if self.view == "audiobooks"
                            else "编辑播客信息" if self.view == "podcasts"
                            else "编辑歌曲信息")
             menu.add_command(label="批量修改歌手" if len(selected) > 1 else edit_single,
                              state="normal" if writable and selected else "disabled",
                              command=self.edit_tags)
+            audio_sel = bool(selected) and all(not is_video(t) for t in selected)
+            kind_menu = tk.Menu(menu, tearoff=False)
+            kind_menu.add_command(label="音乐", command=lambda: self.reclassify_selected("music"))
+            kind_menu.add_command(label="有声书", command=lambda: self.reclassify_selected("audiobook"))
+            if not self.device or getattr(self.device, "supports_podcasts", True):
+                kind_menu.add_command(label="播客", command=lambda: self.reclassify_selected("podcast"))
+            menu.add_cascade(label="切换内容分类", menu=kind_menu,
+                             state="normal" if writable and audio_sel else "disabled")
             can_lyrics = bool(
                 len(selected) == 1 and self.device and not is_video(selected[0])
                 and selected[0].metadata.location and supports_embedded_lyrics(selected[0].metadata.location)
@@ -2189,11 +2297,20 @@ class App(RatingMixin):
             menu.add_command(label="查看 / 编辑歌词…" if (writable and getattr(self.device, "supports_lyrics", True)) else "查看歌词…",
                              state="normal" if can_lyrics else "disabled",
                              command=self.edit_device_lyrics)
-            has_cover_target = any(is_managed_media(t) for t in selected) or (
-                self.browse != "all" and any(is_managed_media(r[0]) for r in self.rows.values()))
-            menu.add_command(label="在线抓取封面与信息…",
-                             state="normal" if writable and self.device.supports_covers and has_cover_target else "disabled",
-                             command=self.search_device_cover)
+            cover_targets = self._cover_targets()
+            can_cover = bool(writable and self.device.supports_covers and cover_targets)
+            cover_menu = tk.Menu(menu, tearoff=False)
+            cover_menu.add_command(label="从本地图片更换封面…",
+                                   state="normal" if can_cover else "disabled",
+                                   command=self.replace_device_cover_from_file)
+            cover_menu.add_command(label="在线抓取封面与信息…",
+                                   state="normal" if can_cover else "disabled",
+                                   command=self.search_device_cover)
+            cover_menu.add_separator()
+            cover_menu.add_command(label="删除设备封面",
+                                   state="normal" if can_cover and any(t.artwork_id for t in cover_targets) else "disabled",
+                                   command=self.remove_device_cover)
+            menu.add_cascade(label="封面", menu=cover_menu, state="normal" if can_cover else "disabled")
             stars = tk.Menu(menu, tearoff=False)
             for count in (5, 4, 3, 2, 1):
                 stars.add_command(label="★" * count, command=lambda count=count: self.rate(count * 20))
@@ -2211,8 +2328,11 @@ class App(RatingMixin):
                 menu.add_command(label="从当前歌单移除", command=lambda: self.change_playlist(self.view, True),
                                  state="normal" if writable and selected else "disabled")
             menu.add_separator()
-            del_label = "从 iPod 删除播客" if self.view == "podcasts" else ("从 iPod 删除视频" if self.view == "videos" else "从 iPod 删除歌曲")
-            menu.add_command(label=del_label, accelerator="Delete" if self.view in ("library", "podcasts", "videos") else "",
+            del_label = ("从 iPod 删除有声书" if self.view == "audiobooks"
+                         else "从 iPod 删除播客" if self.view == "podcasts"
+                         else "从 iPod 删除视频" if self.view == "videos"
+                         else "从 iPod 删除歌曲")
+            menu.add_command(label=del_label, accelerator="Delete" if self.view in ("library", "audiobooks", "podcasts", "videos") else "",
                              command=self.delete_music,
                              state="normal" if writable and selected and all(is_managed_media(t) for t in selected) else "disabled")
         if x is None:

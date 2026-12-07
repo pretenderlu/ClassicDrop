@@ -247,13 +247,19 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
         pixels = None
         should_set = False
         if custom_covers and track.track_id in custom_covers:
-            should_set = True
-            report(f"处理在线封面 · {track.title}")
-            try:
-                rgb = square_cover(custom_covers[track.track_id], 320, cover_mode)
-                pixels = ArtworkPixels(rgb.width, rgb.height, rgb.tobytes())
-            except (OSError, ValueError, Image.DecompressionBombError):
-                pixels = None
+            raw = custom_covers[track.track_id]
+            if raw is None:
+                if artwork_id:
+                    artwork_id = 0
+                    updated += 1
+            else:
+                should_set = True
+                report(f"处理封面 · {track.title}")
+                try:
+                    rgb = square_cover(raw, 320, cover_mode)
+                    pixels = ArtworkPixels(rgb.width, rgb.height, rgb.tobytes())
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    pixels = None
         elif track.track_id in paths and (original is None or not artwork_id):
             should_set = True
             report(f"读取内嵌封面 · {track.title}")
@@ -273,7 +279,7 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
     if not updated:
         return None, missing
 
-    report(f"生成 {updated} 首歌曲的原厂封面缩略图…")
+    report(f"正在更新 {updated} 项内容的原厂封面…" if assets else f"正在清除 {updated} 项内容的原厂封面…")
     declared = ({row.chunk.header.format_id for row in parse_ArtworkDB(original).find_chunks(MhifHeader)}
                 if original else set())
     layout = cover_layout(device, declared)
@@ -315,13 +321,15 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
                                sqlite_sources=tuple(sqlite_sources))
     result = prepared_database(replace(device, library=library), additions, replace(desired, tracks=tuple(tracks)),
                                target=target, resources=resources)
-    if result.artwork is None or any(t.artwork_id and out.artwork_id <= 0
-                                     for t, out in zip(tracks, result.snapshot.tracks, strict=True)):
+    if ((result.artwork is None and any(t.artwork_id for t in tracks))
+            or any(t.artwork_id and out.artwork_id <= 0
+                   for t, out in zip(tracks, result.snapshot.tracks, strict=True))):
         raise ValueError("设备曲库没有关联生成的封面。")
     files = {f.relative_path: f.data for f in result.artwork_files}
     if any(not SHARD.fullmatch(path) for path in files):
         raise ValueError("曲库引擎返回了无效的封面文件名。")
-    files[ART_DB] = result.artwork  # Publish the index after all of its thumbnails.
+    if result.artwork is not None:
+        files[ART_DB] = result.artwork  # Publish the index after all of its thumbnails.
     if original is not None:
         inventory[ART_DB.casefold()] = FileDependency(ART_DB, len(original), content_sha256(original))
     records = []

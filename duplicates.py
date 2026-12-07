@@ -10,7 +10,8 @@ import unicodedata
 
 from audio_convert import LABELS
 from cover_dialog import _bind_mousewheel, _fit_toplevel
-from library import (MUSIC, editable_playlist, fingerprint, inside, is_music, is_podcast, is_video, listening)
+from library import (MUSIC, editable_playlist, fingerprint, inside, is_audiobook, is_music, is_podcast, is_video,
+                     listening)
 import theme
 
 DUPLICATE_MODES = {
@@ -63,6 +64,8 @@ def _track_bucket(track):
         return "video"
     if is_podcast(track):
         return "podcast"
+    if is_audiobook(track):
+        return "audiobook"
     if is_music(track):
         return "music"
     return "other"
@@ -73,6 +76,8 @@ def _song_bucket(song):
         return "video"
     if getattr(song, "is_podcast", False):
         return "podcast"
+    if getattr(song, "is_audiobook", False):
+        return "audiobook"
     return "music"
 
 
@@ -268,7 +273,8 @@ class DuplicateResolutionDialog(tk.Toplevel):
 
         all_vid = self.matches and all(getattr(m.song, "is_video", False) for m in self.matches)
         all_pod = self.matches and all(getattr(m.song, "is_podcast", False) and not getattr(m.song, "is_video", False) for m in self.matches)
-        unit = "部视频" if all_vid else "期播客" if all_pod else "首歌曲"
+        all_book = self.matches and all(getattr(m.song, "is_audiobook", False) for m in self.matches)
+        unit = "部视频" if all_vid else "期播客" if all_pod else "条有声书" if all_book else "首歌曲"
 
         top = tk.Frame(self, bg=theme.BAR, padx=px(16), pady=px(10))
         top.grid(row=0, sticky="ew")

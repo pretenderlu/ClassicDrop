@@ -37,7 +37,7 @@ def _stamp(path):
 
 def picture_data(path, audio=None):
     suffix = path.suffix.lower()
-    if suffix in (".m4a", ".m4p", ".mp4", ".m4v"):
+    if suffix in (".m4a", ".m4b", ".m4p", ".mp4", ".m4v"):
         yield from MP4(path).get("covr", ())
     elif suffix == ".flac":
         pictures = (audio if audio is not None else source_audio(path)).pictures
@@ -239,6 +239,10 @@ class ImportSong:
         return self.media_kind in ("podcast", "video_podcast")
 
     @property
+    def is_audiobook(self):
+        return self.media_kind == "audiobook"
+
+    @property
     def key(self):
         return self.cue.key if self.cue is not None else self.path
 
@@ -289,7 +293,7 @@ class ImportSong:
         write_lyrics = (supports_lyrics and not self.is_video and supports_embedded_lyrics(dest)
                         and (converted or self.lyrics_need_write(lyrics_mode, supports_lyrics)))
         final_lyrics = self.effective_lyrics(lyrics_mode) if write_lyrics else None
-        if dest.suffix.lower() == ".m4a":
+        if dest.suffix.lower() in (".m4a", ".m4b"):
             audio = MP4(dest)
             if audio.tags is None:
                 audio.add_tags()
@@ -359,7 +363,7 @@ def _find_cover(path, embedded, album_folder, folder_covers):
 
 def _song_choices(path, audio, *, for_cue=False):
     suffix = path.suffix.lower()
-    alac_m4a = suffix == ".m4a" and (getattr(audio.info, "codec", "") or "").lower() == "alac"
+    alac_m4a = suffix in (".m4a", ".m4b") and (getattr(audio.info, "codec", "") or "").lower() == "alac"
     cd_option = ("alac-cd",) if exceeds_cd_alac(audio) else ()
     if needs_48k_alac(audio):
         return ("alac-48", "alac-cd")
@@ -392,7 +396,12 @@ def _read_song(path, folder_covers, *, default_kind="music"):
     embedded = _embedded(path, audio, stamp)
     cover = _find_cover(path, embedded, folder, folder_covers)
     choices = _song_choices(path, audio)
-    kind = "podcast" if default_kind == "podcast" else "music"
+    if path.suffix.lower() == ".m4b":
+        kind = "audiobook"
+    elif default_kind in ("podcast", "audiobook"):
+        kind = default_kind
+    else:
+        kind = "music"
     release_date = int(path.stat().st_mtime) if kind == "podcast" else 0
     emb_lyrics = read_embedded_lyrics(path)
     sidecar_lyrics, sidecar_name = find_sidecar_lyrics(path)
@@ -440,7 +449,7 @@ def _read_video(path, folder_covers, *, default_kind="movie", video_profile=None
     )
 
 
-def _read_cue(cue_path, known, folder_covers):
+def _read_cue(cue_path, known, folder_covers, *, default_kind="music"):
     slices = parse_cue(cue_path, READERS)
     audio_cache = {}
     songs = []
@@ -472,8 +481,10 @@ def _read_cue(cue_path, known, folder_covers):
             artist = item.artist or tag_text(tags, "artist") or tag_text(tags, "albumartist") or folder_artist
             album = item.album or tag_text(tags, "album") or folder_album
             sidecar_lyrics, sidecar_name = find_sidecar_lyrics(audio_path, cue=item)
+            cue_kind = default_kind if default_kind in ("podcast", "audiobook") else "music"
+            cue_release = int(audio_path.stat().st_mtime) if cue_kind == "podcast" else 0
             songs.append(ImportSong(audio_path, stamp, title, artist, album, cover, choices[0], choices,
-                                    original, embedded, cue=item,
+                                    original, embedded, cue=item, media_kind=cue_kind, release_date=cue_release,
                                     lyrics=sidecar_lyrics, original_lyrics="", lyrics_source=sidecar_name))
         consumed.add(audio_path)
     return songs, consumed
@@ -490,7 +501,7 @@ def scan_inputs(inputs, known, report, cancelled, *, default_kind="music", video
                 return
             seen.add(cue_path)
             report(f"正在解析 CUE · {cue_path.name}")
-            expanded, consumed = _read_cue(cue_path, known, folder_covers)
+            expanded, consumed = _read_cue(cue_path, known, folder_covers, default_kind=default_kind)
             songs.extend(expanded)
             seen.update(consumed)
         except (OSError, ValueError, MutagenError, Image.DecompressionBombError) as exc:

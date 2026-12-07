@@ -266,8 +266,9 @@ def _read_tta(path):
     return audio
 
 
+MP4_AUDIO_SUFFIXES = (".m4a", ".m4b")
 READERS = {
-    ".mp3": EasyMP3, ".m4a": mp4_audio, ".flac": _SourceFLAC, ".wav": _read_wave,
+    ".mp3": EasyMP3, ".m4a": mp4_audio, ".m4b": mp4_audio, ".flac": _SourceFLAC, ".wav": _read_wave,
     ".dsf": _read_dsf, ".dff": _read_dff, ".ape": MonkeysAudio, ".wv": WavPack,
     ".tta": _read_tta, ".aif": AIFF, ".aiff": AIFF,
 }
@@ -368,7 +369,7 @@ def lossless_profile(path, audio=None, *, allow_alac_m4a=False):
                 return pcm.getcomptype() == "NONE"
         except (wave.Error, EOFError):
             return False
-    if allow_alac_m4a and suffix == ".m4a":
+    if allow_alac_m4a and suffix in MP4_AUDIO_SUFFIXES:
         return (getattr(info, "codec", "") or "").lower() == "alac"
     return suffix in LOSSLESS_CODECS
 
@@ -466,7 +467,7 @@ def _metadata(source, audio, destination, *, song=None, cue=None,
             artist = _artist_folder(source)
             if artist:
                 result["©ART"] = [artist]
-        if suffix == ".m4a":
+        if suffix in MP4_AUDIO_SUFFIXES:
             covers = MP4(source).get("covr", [])
         elif suffix in (".ape", ".wv"):
             covers = []
@@ -578,7 +579,7 @@ def _verify_duration(source, info, destination, encoded, pcm=None):
         return
     lengths = f"源文件头标注 {info.length:.3f} 秒，转换后为 {encoded.length:.3f} 秒。"
     suffix = source.suffix.lower()
-    if suffix not in (".flac", ".m4a"):
+    if suffix not in (".flac", *MP4_AUDIO_SUFFIXES):
         raise ValueError("音频时长未通过校验。" + lengths)
     # FLAC headers can overstate duration and MP4 edit lists can trim encoder delay.
     bits = encoded.bits_per_sample
@@ -586,7 +587,7 @@ def _verify_duration(source, info, destination, encoded, pcm=None):
     pcm_md5 = _pcm_md5(pcm_path, rate, channels, codec, pcm_input)
     if pcm_md5 != _pcm_md5(destination, rate, channels, codec):
         raise ValueError("转换前后的音频采样不一致。" + lengths)
-    if suffix == ".m4a":
+    if suffix in MP4_AUDIO_SUFFIXES:
         return
     native_codec = FLAC_PCM.get(info.bits_per_sample, (None,))[0]
     if info.md5_signature and native_codec:
@@ -674,7 +675,7 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
             mode = "alac-48"
     elif not allow_alac and mode in ALAC_MODES:
         mode = "aac"
-    alac_m4a = suffix == ".m4a" and (getattr(info, "codec", "") or "").lower() == "alac"
+    alac_m4a = suffix in MP4_AUDIO_SUFFIXES and (getattr(info, "codec", "") or "").lower() == "alac"
     alac_m4a_cue = cue is not None and alac_m4a
     if mode in ("alac", "alac-fit") and suffix not in ASK_FORMAT and not alac_m4a_cue:
         raise ValueError("请选择无损音频作为 ALAC 转换源。")
@@ -865,7 +866,7 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                 audio = source_audio(item)
                 if not allow_alac and (
                         formats.get(item) in ALAC_MODES
-                        or (item.suffix.lower() == ".m4a" and (getattr(audio.info, "codec", "") or "").lower() == "alac")
+                        or (item.suffix.lower() in MP4_AUDIO_SUFFIXES and (getattr(audio.info, "codec", "") or "").lower() == "alac")
                         or needs_48k_alac(audio)):
                     formats[item] = "aac"
                 elif needs_48k_alac(audio) and formats.get(item) != "alac-cd":
@@ -943,7 +944,9 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                     if cue is not None:
                         raise ValueError("CUE 分轨必须转换后传入。")
                     dest = Path(folder) / f"{index}{source.suffix}"
-                    info_verb = "播客信息" if (song and song.is_podcast) else "歌词与歌曲信息"
+                    info_verb = ("播客信息" if (song and song.is_podcast)
+                                 else "有声书信息" if (song and song.is_audiobook)
+                                 else "歌词与歌曲信息")
                     report(f"正在写入{info_verb} {index}/{total} · {label_name}")
                     shutil.copyfile(source, dest)
                     if song:
