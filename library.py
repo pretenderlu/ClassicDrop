@@ -29,10 +29,12 @@ from iPodDB.library.signing import (
 )
 from iPodDB.sidecars import MAX_SIDECAR_BYTES, PlaybackSidecar
 from iPodDB.library import (
-    AudioEncoding, FileDependency, IPodLibrary, MediaType, Playlist, PlaylistKind, PreparedVideoMetadata,
-    SQLiteSource, SubtitleSelection, Track, TrackMetadata, PlaylistSortOrder, VideoPlaybackMetadata,
-    WriteChecksum, WriteResources, WriteTarget, is_video_track, playlist_entries, prepared_audio, prepared_video,
+    AudioEncoding, FileDependency, IPodLibrary, MediaType, Playlist, PlaylistKind, PreparedLyrics,
+    PreparedVideoMetadata, SQLiteSource, SubtitleSelection, Track, TrackMetadata, PlaylistSortOrder,
+    VideoPlaybackMetadata, WriteChecksum, WriteResources, WriteTarget, is_video_track, playlist_entries,
+    prepared_audio, prepared_video,
 )
+from lyrics import read_embedded_lyrics, supports_embedded_lyrics
 from video_convert import CLASSIC_VIDEO, pack_iso639_2, probe_video
 
 DB = "iPod_Control/iTunes/iTunesDB"
@@ -392,6 +394,14 @@ class Device:
         return not self.is_cdb
 
     @property
+    def supports_lyrics(self):
+        if self.shuffle_version:
+            return False
+        if self.profile is not None:
+            return bool(getattr(getattr(self.profile.capabilities, "audio", None), "supports_lyrics", True))
+        return True
+
+    @property
     def video_profile(self):
         if not self.supports_video:
             return None
@@ -427,6 +437,7 @@ class Device:
             artwork_root_value=artwork.artwork_root_value if artwork is not None else None,
             supports_sparse_artwork=artwork.supports_sparse_artwork if artwork is not None else True,
             preserve_artwork_aspect=preserve_artwork_aspect,
+            supports_lyrics=self.supports_lyrics,
             include_auxiliary_image_records=getattr(artwork, "include_auxiliary_image_records", True) if artwork is not None else True,
         )
 
@@ -702,7 +713,7 @@ def _numbers(value):
     return (int(result[1]), int(result[2] or 0)) if result else (0, 0)
 
 
-def audio_track(source, track_id, destination, size, *, allow_alac=True, song=None):
+def audio_track(source, track_id, destination, size, *, allow_alac=True, song=None, supports_lyrics=True):
     suffix = source.suffix.lower()
     audio = source_audio(source)
     if needs_48k_alac(audio):
@@ -738,6 +749,8 @@ def audio_track(source, track_id, destination, size, *, allow_alac=True, song=No
     is_pod = bool(song and getattr(song, "media_kind", "music") == "podcast")
     media_types = (MediaType.PODCAST,) if is_pod else (MediaType.AUDIO,)
     release_date = (getattr(song, "release_date", 0) or now) if is_pod else 0
+    embedded_lyrics = (read_embedded_lyrics(source).strip("\n")
+                       if (supports_lyrics and supports_embedded_lyrics(source)) else "")
     meta = TrackMetadata(
         location=destination, file_format=label, sample_rate_hz=info.sample_rate,
         total_tracks=total, disc_number=disc, total_discs=discs,
@@ -749,6 +762,7 @@ def audio_track(source, track_id, destination, size, *, allow_alac=True, song=No
         podcast_rss_url=getattr(song, "podcast_rss_url", "") if is_pod else "",
         podcast_guid=getattr(song, "podcast_guid", "") if is_pod else "",
         description=getattr(song, "description", "") if is_pod else "",
+        lyrics=embedded_lyrics,
     )
     title = (song.title if song and song.title else tag_text(tags, "title")) or source.stem
     artist = song.artist if song is not None else tag_text(tags, "artist")
@@ -865,7 +879,8 @@ def select_additions(device, files, report, *, reviewed_items=(), allow_duplicat
             else:
                 if song and getattr(song, "media_kind", "music") == "podcast" and not device.supports_podcasts:
                     raise ValueError("当前连接的 iPod 机型不支持播客。")
-                track, enc = audio_track(source, -1 - len(additions), dest, size, allow_alac=device.supports_alac, song=song)
+                track, enc = audio_track(source, -1 - len(additions), dest, size, allow_alac=device.supports_alac,
+                                         song=song, supports_lyrics=device.supports_lyrics)
                 additions.append(Addition(source, track, FileDependency(dest, size, digest), enc))
             seen.setdefault(digest, track.track_id)
             track_ids.append(track.track_id)
@@ -1045,7 +1060,7 @@ def _friendly_write_issues(issues):
 
 
 def prepared_database(device, additions, desired=None, *, removed=frozenset(), delete_playlist_id=None,
-                      target=None, resources=None):
+                      target=None, resources=None, lyrics_updates=()):
     before = device.library.snapshot
     if desired is None:
         desired = replace(before, tracks=before.tracks + tuple(item.track for item in additions))
@@ -1065,6 +1080,7 @@ def prepared_database(device, additions, desired=None, *, removed=frozenset(), d
         desired,
         delete_omissions=bool(removed) or delete_playlist_id is not None,
         normalize_podcasts=normalize_podcasts,
+        lyrics_updates=tuple(lyrics_updates),
     )
     plan = device.library.analyze(draft, target)
     media = tuple(
@@ -1073,6 +1089,13 @@ def prepared_database(device, additions, desired=None, *, removed=frozenset(), d
         for a in additions
     )
     res_updates = {"media": media, "pending_playback_sidecars": False}
+    existing_lyrics = tuple(resources.lyrics) if resources and resources.lyrics else ()
+    added_lyrics = tuple(
+        PreparedLyrics(a.track.track_id, a.track.metadata.lyrics, a.dependency)
+        for a in additions if target.supports_lyrics and not a.is_video and a.track.metadata.lyrics
+    )
+    if existing_lyrics or added_lyrics:
+        res_updates["lyrics"] = existing_lyrics + added_lyrics
     if target.sqlite_database:
         vmeta = tuple(
             PreparedVideoMetadata(a.track.track_id, a.dependency, a.video_metadata)

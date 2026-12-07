@@ -17,12 +17,14 @@ import diagnostics
 import shuffle_db
 import system
 cpuarch.import_wasmtime()
-from iPodDB.library import IPodLibrary, WriteResources
+from iPodDB.library import FileDependency, IPodLibrary, PreparedLyrics, WriteResources
 from library import (CDB, DB, MUSIC, PLAY_COUNTS, SD, SQLITE_DIR, SQLITE_NAMES, STAGE, Device, delete_playlist,
                      editable_playlist, fingerprint, inside, is_managed_media, is_music, is_podcast, is_video,
                      listening, playlist_edit, playlist_entries, prepared_database, read_sqlite_sources,
                      select_additions, validate_playlist_name, with_listening, without_music, without_tracks,
                      write_file)
+from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_MODES, clean_lyrics, has_timestamps, mp3_needs_v23_lyrics,
+                    normalize_newlines, read_embedded_lyrics, supports_embedded_lyrics, write_embedded_lyrics)
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, prepare_covers, publish_covers, settle_covers
 from removal import (GENIUS, checked_receipt, genius_source, merge_receipt, quarantine, removal_receipt,
                      settle_removal)
@@ -30,6 +32,8 @@ from removal import (GENIUS, checked_receipt, genius_source, merge_receipt, quar
 NEW_FILE = re.compile(r"iPod_Control/Music/F\d{2}/CD[0-9A-F]{12}\.(?:mp3|m4a|wav|m4v)", re.I)
 ALLOWED_EXTRAS = {SD, *(f"{SQLITE_DIR}/{name}" for name in SQLITE_NAMES)}
 REPLACE_JOURNAL = "iPod_Control/iTunes/ClassicDrop.replace.json"
+LYRICS_STAGE = "iPod_Control/iTunes/ClassicDrop.lyrics-stage"
+_LYRICS_ORIG_FILE = re.compile(r"old-\d+\.[a-z0-9]{1,5}", re.I)
 DEFAULT_BACKUP_KEEP = 30
 MANUAL_BACKUP_KEEP = 5
 
@@ -263,12 +267,13 @@ def prune_backups(backups_root, *, device=None, keep=DEFAULT_BACKUP_KEEP, all_de
 
 
 def has_pending_recovery(root):
-    """Return True if the device has any unfinished music, photo, or replacement journal."""
+    """Return True if the device has any unfinished music, photo, lyrics, or replacement journal."""
     from native_photos import PHOTO_STAGE
     root = Path(root)
     return (
         (root / STAGE).exists()
         or (root / PHOTO_STAGE).exists()
+        or (root / LYRICS_STAGE).exists()
         or (root / REPLACE_JOURNAL).exists()
     )
 
@@ -441,10 +446,75 @@ def recover(device, backups=None):
     folder.rmdir()
 
 
+def _lyrics_stage_file(device, name):
+    return inside(device.root, f"{LYRICS_STAGE}/{name}")
+
+
+def recover_lyrics(device, backups=None):
+    """Under the device lock, settle an interrupted in-place lyrics update against the live database."""
+    folder = inside(device.root, LYRICS_STAGE)
+    if not folder.exists():
+        return
+    base_allowed = {"plan.json", "plan.tmp", "new.db", "media.part", "extra.part", "committed.ok"}
+    for entry in folder.iterdir():
+        if system.junk_file(entry.name):
+            continue
+        if entry.name not in base_allowed and not _LYRICS_ORIG_FILE.fullmatch(entry.name):
+            raise ValueError(f"歌词暂存目录内含有无法识别的文件，请检查：{folder}")
+    journal = _lyrics_stage_file(device, "plan.json")
+    plan = None
+    if journal.exists():
+        if journal.stat().st_size > 16 * 1024 * 1024:
+            raise ValueError("歌词中断记录超出可读取范围。")
+        plan = json.loads(journal.read_text(encoding="utf8"))
+    if plan is not None:
+        if plan.get("version") != 1:
+            raise ValueError(f"无法识别的歌词中断记录版本。已保留暂存文件：{folder}")
+        db_rel = plan.get("db", DB)
+        if db_rel not in (DB, CDB):
+            raise ValueError("歌词中断记录中的曲库路径无效。")
+        current = fingerprint(inside(device.root, db_rel))
+        marker_done = _lyrics_stage_file(device, "committed.ok").is_file()
+        if plan["before"] == plan["after"]:
+            if current != plan["before"]:
+                raise ValueError(f"曲库与歌词中断记录不一致。已保留暂存文件：{folder}")
+            committed = marker_done
+            rolled_back = not marker_done
+        else:
+            committed = current == plan["after"]
+            rolled_back = current == plan["before"]
+            if not (committed or rolled_back):
+                raise ValueError(f"曲库与歌词中断记录不一致。已保留暂存文件：{folder}")
+        extras = plan.get("extras", ())
+        backup_dir = (Path(backups) / device.backup_key / plan["before"][:20]) if backups is not None else None
+        if extras:
+            _settle_extras(device, extras, backup_dir, committed=committed)
+        if rolled_back:
+            for rel, old_size, old_sha, new_size, new_sha, backup_name in plan.get("files", ()):
+                if not rel.casefold().startswith(MUSIC.casefold() + "/") or not _LYRICS_ORIG_FILE.fullmatch(backup_name):
+                    raise ValueError("歌词中断记录中的音频路径无效。")
+                live = inside(device.root, rel)
+                saved = _lyrics_stage_file(device, backup_name)
+                if live.is_file() and live.stat().st_size == old_size and fingerprint(live) == old_sha:
+                    continue
+                if not saved.is_file() or saved.stat().st_size != old_size or fingerprint(saved) != old_sha:
+                    raise ValueError(f"无法验证歌词回滚副本，已保留现场：{rel}")
+                os.replace(saved, live)
+                if fingerprint(live) != old_sha:
+                    raise OSError(f"回滚歌词修改的音频后校验失败：{rel}")
+    elif _lyrics_stage_file(device, "media.part").exists() or _lyrics_stage_file(device, "new.db").exists():
+        raise ValueError(f"缺少歌词中断记录，已保留暂存文件：{folder}")
+    for entry in list(folder.iterdir()):
+        if not system.junk_file(entry.name):
+            entry.unlink(missing_ok=True)
+    folder.rmdir()
+
+
 def recover_interrupted(device, backups=None, report=lambda _: None):
     from native_photos import recover_photos
     with device_lock(device):
         recover(device, backups)
+        recover_lyrics(device, backups)
         recover_photos(device, backups)
     # Resume any interrupted multi-phase duplicate replacement batch after low-level stages are settled.
     journal = inside(device.root, REPLACE_JOURNAL)
@@ -732,10 +802,12 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
              formats=None, playlist_id=None, new_playlist_name=None, delete_playlist_id=None, repair_covers=False, reviewed=None,
              ratings=None, cover_mode=DEFAULT_COVER_MODE, custom_covers=None, remove_music_only=True,
              allow_duplicate_files=frozenset(), extra_playlist_track_ids=(), added_locations_out=None,
-             failed_out=None):
+             failed_out=None, lyrics_mode=DEFAULT_LYRICS_MODE):
     """ratings maps track ids to a new rating from 0 to 100, in steps of 20 for whole stars."""
     if cover_mode not in COVER_MODES:
         raise ValueError("不支持的封面填充方式。")
+    if lyrics_mode not in LYRICS_MODES:
+        raise ValueError("不支持的歌词处理方式。")
     removed = frozenset(remove_ids)
     library_edit = desired is not None or bool(custom_covers)
     if sum((bool(files) or bool(extra_playlist_track_ids), library_edit, bool(removed),
@@ -756,7 +828,8 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
     prep_kept = []
     with prepared_files(ordered_files, formats, device.root, report, reviewed=reviewed,
                         allow_alac=device.supports_alac, video_profile=device.video_profile,
-                        failed_out=failed_out, surviving_indices_out=prep_kept) as ready:
+                        failed_out=failed_out, surviving_indices_out=prep_kept,
+                        lyrics_mode=lyrics_mode, supports_lyrics=getattr(device, "supports_lyrics", True)) as ready:
         if ordered_files and not ready and not extra_playlist_track_ids:
             return 0, 0, None
         kept_files = tuple(ordered_files[i] for i in prep_kept) if ordered_files else ()
@@ -764,6 +837,7 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
         kept_allow_dup = frozenset(new_i for new_i, old_i in enumerate(prep_kept) if old_i in allow_duplicate_indices)
         with device_lock(device) as release_database, ExitStack() as stack:
             recover(device, backups)
+            recover_lyrics(device, backups)
             prepared, noop = _prepare_commit(
                 device, ready, stack, report, desired=desired, removed=removed,
                 delete_playlist_id=delete_playlist_id, playlist_id=playlist_id,
@@ -886,7 +960,7 @@ def _settle_replace_journal(device, backups, report=lambda _: None):
 
 def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *,
                              decisions=None, match_existing=None, playlist_id=None, new_playlist_name=None,
-                             cover_mode=DEFAULT_COVER_MODE, failed_out=None):
+                             cover_mode=DEFAULT_COVER_MODE, failed_out=None, lyrics_mode=DEFAULT_LYRICS_MODE):
     """Execute a reviewed import batch honoring per-item skip / replace / keep_both duplicate resolutions.
 
     Replacing writes a resumable batch journal (ClassicDrop.replace.json) after Phase 1 commits the new track,
@@ -957,6 +1031,7 @@ def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *
         extra_playlist_track_ids=tuple(skipped_existing_ids),
         added_locations_out=added_locations,
         failed_out=failed_out,
+        lyrics_mode=lyrics_mode,
     )
 
     replaced_count = 0
@@ -1021,6 +1096,289 @@ def apply_device_covers(device, custom_covers, backups, report=lambda _: None, *
 
 def save_ratings(device, ratings, backups, report=lambda _: None):
     return transfer(device, (), backups, report, ratings=ratings)
+
+
+@dataclass(frozen=True)
+class LyricsScanSummary:
+    scanned_tracks: int
+    timestamp_updates: dict
+    flag_fixes: dict
+    v23_upgrades: dict
+    stale_flags: dict
+
+    @property
+    def merged_updates(self):
+        out = {}
+        out.update(self.stale_flags)
+        out.update(self.flag_fixes)
+        out.update(self.v23_upgrades)
+        out.update(self.timestamp_updates)
+        return out
+
+
+def scan_device_lyrics(device, report=lambda _: None):
+    """Read-only scan of all iPod MP3/M4A tracks for timestamped lyrics, missing flags, or ID3v2.4 USLT."""
+    tracks = [t for t in device.library.snapshot.tracks if not is_video(t) and t.metadata.location]
+    ts_updates = {}
+    flag_fixes = {}
+    v23_upgrades = {}
+    stale_flags = {}
+    scanned = 0
+    for idx, track in enumerate(tracks, 1):
+        loc = track.metadata.location
+        if not loc.casefold().startswith(MUSIC.casefold() + "/") or not supports_embedded_lyrics(loc):
+            continue
+        path = inside(device.root, loc)
+        if not path.is_file():
+            continue
+        scanned += 1
+        if idx == 1 or idx % 25 == 0 or idx == len(tracks):
+            report(f"正在检查机内歌词 {idx}/{len(tracks)} · {track.title}")
+        raw = read_embedded_lyrics(path)
+        norm = normalize_newlines(raw).strip("\n") if raw else ""
+        if norm:
+            if has_timestamps(norm):
+                cleaned = clean_lyrics(norm)
+                if cleaned != norm:
+                    ts_updates[track.track_id] = cleaned
+                    continue
+            if mp3_needs_v23_lyrics(path):
+                v23_upgrades[track.track_id] = norm
+            elif not track.metadata.has_lyrics:
+                flag_fixes[track.track_id] = norm
+        elif track.metadata.has_lyrics:
+            stale_flags[track.track_id] = ""
+    return LyricsScanSummary(
+        scanned_tracks=scanned,
+        timestamp_updates=ts_updates,
+        flag_fixes=flag_fixes,
+        v23_upgrades=v23_upgrades,
+        stale_flags=stale_flags,
+    )
+
+
+def update_device_lyrics(device, updates, backups, report=lambda _: None):
+    """Atomically edit embedded lyrics and iPodDB flags/SQLite lyrics for existing tracks with crash rollback.
+
+    `updates` maps track_id -> new_lyrics_text (empty string clears lyrics).
+    Returns (rewritten_audio_count, flag_only_count, backup_path_or_None).
+    """
+    if not device.writable:
+        raise ValueError("设备处于只读状态，无法写入歌词。")
+    if not device.supports_lyrics:
+        raise ValueError("当前连接的 iPod 机型不支持原厂歌词显示。")
+    if not updates:
+        return 0, 0, None
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    if temp_root.is_relative_to(device.root):
+        raise ValueError("修改歌词需要电脑上的临时目录。")
+    if Path(backups).resolve().is_relative_to(device.root):
+        raise ValueError("曲库备份必须存放在电脑上。")
+
+    with device_lock(device) as release_database, tempfile.TemporaryDirectory(
+        prefix="ClassicDrop-lyrics-", dir=temp_root
+    ) as workdir:
+        recover(device, backups)
+        recover_lyrics(device, backups)
+        snap = device.library.snapshot
+        by_id = {t.track_id: t for t in snap.tracks}
+
+        prepared_lyrics = []
+        file_swaps = []  # (rel, tmp_path, old_size, old_sha, new_size, new_sha, backup_name)
+        updated_tracks = {}  # track_id -> (new_text, new_size)
+        rewritten = 0
+        flag_only = 0
+        total = len(updates)
+
+        for idx, (tid, raw_text) in enumerate(updates.items(), 1):
+            track = by_id.get(tid)
+            if track is None:
+                raise ValueError("有曲目已不在当前曲库中，请刷新后再试。")
+            rel = track.metadata.location
+            if not rel or not rel.casefold().startswith(MUSIC.casefold() + "/") or not supports_embedded_lyrics(rel):
+                raise ValueError(f"「{track.title}」的音频格式不支持写入 iPod 原厂歌词（仅支持 MP3 和 M4A）。")
+            live = inside(device.root, rel)
+            if not live.is_file():
+                raise ValueError(f"设备上找不到「{track.title}」的音频文件。")
+            report(f"准备歌词 {idx}/{total} · {track.title}")
+            new_text = normalize_newlines(raw_text).strip("\n") if raw_text else ""
+            cur_text = normalize_newlines(read_embedded_lyrics(live)).strip("\n")
+            old_size = live.stat().st_size
+            old_sha = fingerprint(live)
+            needs_v23 = bool(new_text) and mp3_needs_v23_lyrics(live)
+
+            if cur_text == new_text and not needs_v23:
+                if track.metadata.has_lyrics == bool(new_text) and not device.uses_sqlite:
+                    continue
+                prepared_lyrics.append(PreparedLyrics(tid, new_text, FileDependency(rel, old_size, old_sha)))
+                updated_tracks[tid] = (new_text, old_size)
+                flag_only += 1
+            else:
+                tmp_copy = Path(workdir) / f"lyr-{idx}{live.suffix.lower()}"
+                shutil.copyfile(live, tmp_copy)
+                if not write_embedded_lyrics(tmp_copy, new_text):
+                    raise ValueError(f"「{track.title}」的音频格式不支持写入歌词。")
+                verify_text = normalize_newlines(read_embedded_lyrics(tmp_copy)).strip("\n")
+                if verify_text != new_text:
+                    raise OSError(f"写入歌词后复读校验不一致：{track.title}")
+                new_size = tmp_copy.stat().st_size
+                new_sha = fingerprint(tmp_copy)
+                backup_name = f"old-{len(file_swaps) + 1}{live.suffix.lower()}"
+                prepared_lyrics.append(PreparedLyrics(tid, new_text, FileDependency(rel, new_size, new_sha)))
+                file_swaps.append((rel, tmp_copy, old_size, old_sha, new_size, new_sha, backup_name))
+                updated_tracks[tid] = (new_text, new_size)
+                rewritten += 1
+
+        if not updated_tracks:
+            return 0, 0, None
+
+        desired = replace(
+            snap,
+            tracks=tuple(
+                replace(
+                    t,
+                    metadata=replace(
+                        t.metadata,
+                        lyrics=updated_tracks[t.track_id][0],
+                    ),
+                )
+                if t.track_id in updated_tracks else t
+                for t in snap.tracks
+            ),
+        )
+        sqlite_sources = read_sqlite_sources(device)
+        res_kwargs = {"lyrics": tuple(prepared_lyrics)}
+        if sqlite_sources:
+            res_kwargs["sqlite_sources"] = sqlite_sources
+        report("核对曲库歌词标志与设备校验值…")
+        prepared = prepared_database(
+            device, (), desired,
+            lyrics_updates=tuple(updated_tracks),
+            resources=WriteResources(**res_kwargs),
+        )
+        database = prepared.itunes
+        new_hash = hashlib.sha256(database).hexdigest()
+        extra_bytes = {}
+        if prepared.sqlite is not None:
+            for name, data in prepared.sqlite.artifacts():
+                extra_bytes[f"{SQLITE_DIR}/{name}"] = data
+
+        needed = (len(database) + sum(len(d) for d in extra_bytes.values())
+                  + sum(old_sz + max(0, new_sz - old_sz) for _, _, old_sz, _, new_sz, _, _ in file_swaps)
+                  + (max((new_sz for _, _, _, _, new_sz, _, _ in file_swaps), default=0)))
+        if shutil.disk_usage(device.root).free < needed:
+            raise OSError("iPod 可用空间不足，无法安全暂存歌词修改。")
+
+        backup_dir = Path(backups) / device.backup_key / device.version[:20]
+        backup = backup_bytes(backup_dir / Path(device.db_relative).name, device.original, device.version)
+        extra_records = []
+        for rel, new_data in extra_bytes.items():
+            live_ex = inside(device.root, rel)
+            new_ex_sha = hashlib.sha256(new_data).hexdigest()
+            old_ex_sha = b_name = None
+            if live_ex.is_file():
+                old_ex = live_ex.read_bytes()
+                old_ex_sha = hashlib.sha256(old_ex).hexdigest()
+                b_name = f"{live_ex.name}-{old_ex_sha}"
+                backup_bytes(backup_dir / b_name, old_ex, old_ex_sha)
+            extra_records.append([rel, old_ex_sha, new_ex_sha, b_name])
+
+        plan = {
+            "version": 1,
+            "before": device.version,
+            "after": new_hash,
+            "db": device.db_relative,
+            "files": [[rel, old_sz, old_sh, new_sz, new_sh, bname]
+                      for rel, _, old_sz, old_sh, new_sz, new_sh, bname in file_swaps],
+        }
+        if extra_records:
+            plan["extras"] = extra_records
+
+        folder = inside(device.root, LYRICS_STAGE)
+        folder.mkdir()
+        try:
+            # 1. Stage verified originals on iPod first so pre-commit crash can always restore byte-for-byte.
+            for idx, (rel, _, old_sz, old_sh, _, _, bname) in enumerate(file_swaps, 1):
+                report(f"备份原音频 {idx}/{len(file_swaps)}…")
+                src_live = inside(device.root, rel)
+                dst_bak = _lyrics_stage_file(device, bname)
+                with src_live.open("rb") as src, dst_bak.open("xb") as out:
+                    shutil.copyfileobj(src, out, 1024 * 1024)
+                    out.flush()
+                    os.fsync(out.fileno())
+                if dst_bak.stat().st_size != old_sz or fingerprint(dst_bak) != old_sh:
+                    raise OSError(f"暂存原音频副本校验失败：{rel}")
+
+            write_file(_lyrics_stage_file(device, "plan.tmp"), json.dumps(plan, separators=(",", ":")).encode("utf8"))
+            os.replace(_lyrics_stage_file(device, "plan.tmp"), _lyrics_stage_file(device, "plan.json"))
+            staged_db = _lyrics_stage_file(device, "new.db")
+            write_file(staged_db, database)
+            if fingerprint(staged_db) != new_hash:
+                raise OSError("iPod 上的暂存曲库校验失败。")
+
+            # 2. Replace modified audio files via atomic stage part + SHA-256 verification.
+            part = _lyrics_stage_file(device, "media.part")
+            for idx, (rel, tmp_copy, _, _, new_sz, new_sh, _) in enumerate(file_swaps, 1):
+                report(f"写入更新后的歌词音频 {idx}/{len(file_swaps)}…")
+                part.unlink(missing_ok=True)
+                with tmp_copy.open("rb") as src, part.open("xb") as out:
+                    shutil.copyfileobj(src, out, 1024 * 1024)
+                    out.flush()
+                    os.fsync(out.fileno())
+                if part.stat().st_size != new_sz or fingerprint(part) != new_sh:
+                    raise OSError(f"写入歌词音频校验失败：{rel}")
+                os.replace(part, inside(device.root, rel))
+
+            if extra_records:
+                report("更新设备伴随歌词库…")
+                ex_part = _lyrics_stage_file(device, "extra.part")
+                for rel, _, new_ex_sha, _ in extra_records:
+                    if rel not in ALLOWED_EXTRAS:
+                        raise ValueError(f"伴随曲库路径无效：{rel}")
+                    target_ex = inside(device.root, rel)
+                    target_ex.parent.mkdir(parents=True, exist_ok=True)
+                    ex_part.unlink(missing_ok=True)
+                    write_file(ex_part, extra_bytes[rel])
+                    if fingerprint(ex_part) != new_ex_sha:
+                        raise OSError(f"伴随曲库写入校验失败：{target_ex.name}")
+                    os.replace(ex_part, target_ex)
+
+            report("提交曲库…")
+            live_db = inside(device.root, device.db_relative)
+            if fingerprint(live_db) != device.version:
+                raise ValueError("修改歌词期间曲库发生变化。")
+            release_database()
+            if new_hash != device.version:
+                os.replace(staged_db, live_db)
+                if fingerprint(live_db) != new_hash:
+                    raise OSError(f"写入后的曲库校验失败。电脑上的备份在：{backup}")
+            write_file(_lyrics_stage_file(device, "committed.ok"), b"ok")
+        except Exception as exc:
+            try:
+                recover_lyrics(device, backups)
+            except Exception as rec_err:
+                raise OSError(f"{exc}\n恢复记录已保留。重新连接后点「恢复中断操作」。\n{rec_err}") from exc
+            raise
+        try:
+            recover_lyrics(device, backups)
+        except (OSError, ValueError) as exc:
+            raise OSError(f"歌词已写入，暂存记录尚未清理完。请刷新后点「恢复中断操作」。\n{exc}") from exc
+        try:
+            prune_backups(backups, device=device, keep=DEFAULT_BACKUP_KEEP,
+                          protected_keys=frozenset({backup.parent.name}))
+        except OSError as exc:
+            diagnostics.log.warning("自动清理旧曲库备份失败（不影响本次歌词更新）：%s", exc)
+        return rewritten, flag_only, backup
+
+
+def organize_device_lyrics(device, backups, report=lambda _: None):
+    """Scan and batch-clean all timestamped lyrics and missing display flags across the iPod."""
+    summary = scan_device_lyrics(device, report)
+    updates = summary.merged_updates
+    if not updates:
+        return summary, 0, 0, None
+    rewritten, flag_only, backup = update_device_lyrics(device, updates, backups, report)
+    return summary, rewritten, flag_only, backup
 
 
 def export_tracks(device, tracks, directory, report=lambda _: None):

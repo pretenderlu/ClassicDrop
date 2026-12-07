@@ -14,6 +14,8 @@ from imageio_ffmpeg import get_ffmpeg_exe
 from cue import CueKey
 import diagnostics
 import encoders
+from lyrics import (DEFAULT_LYRICS_MODE, find_sidecar_lyrics, mp3_needs_v23_lyrics, normalize_newlines,
+                    read_embedded_lyrics, resolve_lyrics, supports_embedded_lyrics, write_embedded_lyrics)
 import system
 from video_convert import VIDEO_MODE_LABELS, convert_video, is_video_file
 from mutagen.aiff import AIFF
@@ -399,7 +401,8 @@ def _ape_pictures(tags):
     return tuple(data for _, data in entries)
 
 
-def _metadata(source, audio, destination, *, song=None, cue=None):
+def _metadata(source, audio, destination, *, song=None, cue=None,
+              lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True):
     suffix = source.suffix.lower()
     tags = dict(source_tags(audio))
     if cue is not None:
@@ -448,6 +451,14 @@ def _metadata(source, audio, destination, *, song=None, cue=None):
             cover_data, mime = song.cover.for_tag()
             fmt = MP4Cover.FORMAT_PNG if mime == "image/png" else MP4Cover.FORMAT_JPEG
             result["covr"] = [MP4Cover(cover_data, imageformat=fmt)]
+        if supports_lyrics and not song.is_video:
+            lyr = song.effective_lyrics(lyrics_mode)
+            if lyr:
+                result["©lyr"] = [lyr]
+            else:
+                result.tags.pop("©lyr", None)
+        else:
+            result.tags.pop("©lyr", None)
     else:
         if not result.get("©nam"):
             result["©nam"] = [source.stem]
@@ -474,6 +485,16 @@ def _metadata(source, audio, destination, *, song=None, cue=None):
                       for pic in sorted(pictures, key=lambda p: p.type != 3) if pic.mime in ("image/png", "image/jpeg")]
         if covers:
             result["covr"] = covers
+        if supports_lyrics and lyrics_mode != "none":
+            sidecar_lyr, _ = find_sidecar_lyrics(source, cue=cue)
+            raw_lyr = sidecar_lyr or read_embedded_lyrics(source)
+            final_lyr = resolve_lyrics(raw_lyr, lyrics_mode)
+            if final_lyr:
+                result["©lyr"] = [final_lyr]
+            else:
+                result.tags.pop("©lyr", None)
+        else:
+            result.tags.pop("©lyr", None)
     result.save()
 
 
@@ -628,7 +649,8 @@ def _verify_cue_duration(expected, encoded, is_last):
         raise ValueError(f"分轨时长未通过校验。预期 {expected:.3f} 秒，转换后为 {encoded.length:.3f} 秒。")
 
 
-def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True):
+def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
+             lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True):
     if mode not in (*ALAC_MODES, "aac"):
         raise ValueError("未知的传输格式。")
     audio = source_audio(source)
@@ -723,7 +745,8 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True)
             candidates.append(("refalac", exe, env, raw_args, raw_format))
 
     def finalize(pcm_source):
-        _metadata(source, audio, destination, song=song, cue=cue)
+        _metadata(source, audio, destination, song=song, cue=cue,
+                  lyrics_mode=lyrics_mode, supports_lyrics=supports_lyrics)
         encoded = mp4_audio(destination).info
         want = "mp4a.40.2" if mode == "aac" else "alac"
         if (encoded.codec != want or encoded.sample_rate != rate or encoded.channels != channels or encoded.length <= 0
@@ -811,7 +834,8 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True)
 
 @contextmanager
 def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_alac=True, video_profile=None,
-                   failed_out=None, surviving_indices_out=None):
+                   failed_out=None, surviving_indices_out=None,
+                   lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True):
     files = tuple(p if isinstance(p, CueKey) else Path(p) for p in files)
     formats = dict(formats or {})
     reviewed = reviewed or {}
@@ -823,6 +847,7 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
     if formats.keys() - set(files):
         raise ValueError("所选传输格式与待传文件不一致。")
     live_pairs = []
+    unreviewed_lyrics = {}  # item -> target_lyrics when an unreviewed copy-mode file needs a temp lyrics write
     for idx, item in enumerate(files):
         song = reviewed.get(item)
         err_name = song.display_name if song else (item.name if isinstance(item, Path) else str(item))
@@ -845,6 +870,15 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                     formats[item] = "aac"
                 elif needs_48k_alac(audio) and formats.get(item) != "alac-cd":
                     formats[item] = "alac-48"
+                if (supports_lyrics and formats.get(item, "copy") == "copy"
+                        and supports_embedded_lyrics(item)):
+                    emb_lyr = read_embedded_lyrics(item)
+                    side_lyr, _ = find_sidecar_lyrics(item)
+                    raw_lyr = side_lyr or emb_lyr
+                    target_lyr = resolve_lyrics(raw_lyr, lyrics_mode)
+                    orig_lyr = normalize_newlines(emb_lyr).strip("\n")
+                    if target_lyr != orig_lyr or (target_lyr and mp3_needs_v23_lyrics(item)):
+                        unreviewed_lyrics[item] = target_lyr
             live_pairs.append((idx, item))
         except Exception as exc:
             reason = diagnostics.friendly_error(exc)
@@ -860,7 +894,8 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
         yield []
         return
     if (not any(formats.get(p, "copy") != "copy" for _, p in live_pairs)
-            and not any(reviewed[p].needs_copy for _, p in live_pairs if p in reviewed)):
+            and not any(reviewed[p].needs_copy_for(lyrics_mode, supports_lyrics) for _, p in live_pairs if p in reviewed)
+            and not any(p in unreviewed_lyrics for _, p in live_pairs)):
         if surviving_indices_out is not None:
             surviving_indices_out[:] = [idx for idx, _ in live_pairs]
         yield [p for _, p in live_pairs]
@@ -876,7 +911,8 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
             mode = formats.get(item, "copy")
             song = reviewed.get(item)
             cue = song.cue if song else None
-            if mode == "copy" and not (song and song.needs_copy):
+            needs_copy = (song.needs_copy_for(lyrics_mode, supports_lyrics) if song else (item in unreviewed_lyrics))
+            if mode == "copy" and not needs_copy:
                 output.append(item)
                 kept_indices.append(orig_idx)
                 continue
@@ -907,15 +943,18 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                     if cue is not None:
                         raise ValueError("CUE 分轨必须转换后传入。")
                     dest = Path(folder) / f"{index}{source.suffix}"
-                    info_verb = "播客信息" if (song and song.is_podcast) else "歌曲信息"
+                    info_verb = "播客信息" if (song and song.is_podcast) else "歌词与歌曲信息"
                     report(f"正在写入{info_verb} {index}/{total} · {label_name}")
                     shutil.copyfile(source, dest)
                     if song:
-                        song.write_tags(dest, False)
+                        song.write_tags(dest, False, lyrics_mode=lyrics_mode, supports_lyrics=supports_lyrics)
+                    elif item in unreviewed_lyrics:
+                        write_embedded_lyrics(dest, unreviewed_lyrics[item])
                 else:
                     dest = Path(folder) / f"{index}.m4a"
                     report(f"正在转换 {index}/{total} · {label_name} → {LABELS.get(mode, mode)}")
-                    _convert(source, mode, dest, song=song, cue=cue, allow_alac=allow_alac)
+                    _convert(source, mode, dest, song=song, cue=cue, allow_alac=allow_alac,
+                             lyrics_mode=lyrics_mode, supports_lyrics=supports_lyrics)
                 if song:
                     song.check_source()
                 end = source.stat()

@@ -16,6 +16,8 @@ from mutagen.wave import WAVE
 
 from cue import CueSlice, parse_cue
 import diagnostics
+from lyrics import (DEFAULT_LYRICS_MODE, find_sidecar_lyrics, mp3_needs_v23_lyrics, normalize_newlines,
+                    read_embedded_lyrics, resolve_lyrics, supports_embedded_lyrics, write_embedded_lyrics)
 import system
 from audio_convert import (ASK_FORMAT, GENERIC_FOLDERS, READERS, _ape_pictures, exceeds_cd_alac, is_native_playable,
                            lossless_profile, needs_48k_alac, riff_tags, source_audio, source_tags, tag_text)
@@ -223,6 +225,10 @@ class ImportSong:
     subtitle_font: str = DEFAULT_SUBTITLE_FONT
     subtitle_size: str = DEFAULT_SUBTITLE_SIZE
     video_info: object = None
+    lyrics: str = ""
+    original_lyrics: str = ""
+    lyrics_source: str = ""
+    lyrics_edited: bool = False
 
     @property
     def is_video(self):
@@ -245,9 +251,29 @@ class ImportSong:
         return {key: getattr(self, key) for key, old in zip(FIELDS, self.original_text)
                 if getattr(self, key) != old}
 
+    def effective_lyrics(self, lyrics_mode=DEFAULT_LYRICS_MODE):
+        if self.is_video:
+            return ""
+        if self.lyrics_edited:
+            return normalize_newlines(self.lyrics).strip("\n")
+        return resolve_lyrics(self.lyrics, lyrics_mode)
+
+    def lyrics_need_write(self, lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True):
+        if not supports_lyrics or self.is_video or not supports_embedded_lyrics(self.path):
+            return False
+        target = self.effective_lyrics(lyrics_mode)
+        orig = normalize_newlines(self.original_lyrics).strip("\n")
+        if target != orig:
+            return True
+        return bool(target) and mp3_needs_v23_lyrics(self.path)
+
+    def needs_copy_for(self, lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True):
+        return (self.cue is not None or bool(self.text_changes) or self.cover != self.original_cover
+                or self.lyrics_need_write(lyrics_mode, supports_lyrics))
+
     @property
     def needs_copy(self):
-        return self.cue is not None or bool(self.text_changes) or self.cover != self.original_cover
+        return self.needs_copy_for()
 
     def check_source(self):
         if _stamp(self.path) != self.stamp:
@@ -255,11 +281,14 @@ class ImportSong:
         if self.cue is not None and _stamp(self.cue.cue_path) != self.cue.cue_stamp:
             raise ValueError(f"预览后 CUE 文件已变化，请重新添加：{self.cue.cue_path.name}")
 
-    def write_tags(self, dest, converted):
+    def write_tags(self, dest, converted, *, lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True):
         """Only called for a prepared PC copy, never an original."""
         changes = dict(zip(FIELDS, (self.title, self.artist, self.album))) if converted else self.text_changes
         change_cover = self.cover != self.original_cover or (converted and self.cover is not None)
         cover_data, mime = self.cover.for_tag() if change_cover and self.cover else (None, "")
+        write_lyrics = (supports_lyrics and not self.is_video and supports_embedded_lyrics(dest)
+                        and (converted or self.lyrics_need_write(lyrics_mode, supports_lyrics)))
+        final_lyrics = self.effective_lyrics(lyrics_mode) if write_lyrics else None
         if dest.suffix.lower() == ".m4a":
             audio = MP4(dest)
             if audio.tags is None:
@@ -282,6 +311,12 @@ class ImportSong:
                     fmt = MP4Cover.FORMAT_PNG if mime == "image/png" else MP4Cover.FORMAT_JPEG
                     audio["covr"] = [MP4Cover(cover_data, imageformat=fmt)]
                 dirty = True
+            if write_lyrics and (audio.get("©lyr") or [""])[0] != (final_lyrics or ""):
+                if final_lyrics:
+                    audio["©lyr"] = [final_lyrics]
+                else:
+                    audio.tags.pop("©lyr", None)
+                dirty = True
             if dirty:
                 audio.save()
         else:
@@ -297,7 +332,11 @@ class ImportSong:
                 audio.tags.delall("APIC")
                 if cover_data:
                     audio.tags.add(APIC(encoding=3, mime=mime, type=3, desc="Front cover", data=cover_data))
-            audio.save()
+            if write_lyrics and dest.suffix.lower() == ".mp3":
+                audio.save()
+                write_embedded_lyrics(dest, final_lyrics)
+            else:
+                audio.save()
             if dest.suffix.lower() == ".wav" and changes:
                 riff_tags(dest, changes)
 
@@ -355,9 +394,18 @@ def _read_song(path, folder_covers, *, default_kind="music"):
     choices = _song_choices(path, audio)
     kind = "podcast" if default_kind == "podcast" else "music"
     release_date = int(path.stat().st_mtime) if kind == "podcast" else 0
+    emb_lyrics = read_embedded_lyrics(path)
+    sidecar_lyrics, sidecar_name = find_sidecar_lyrics(path)
+    if sidecar_lyrics:
+        lyr_text, lyr_src = sidecar_lyrics, sidecar_name
+    elif emb_lyrics:
+        lyr_text, lyr_src = emb_lyrics, "内嵌歌词"
+    else:
+        lyr_text, lyr_src = "", ""
     return ImportSong(path, stamp, original[0] or path.stem, original[1] or tag_text(tags, "albumartist") or artist,
                       original[2] or album, cover, choices[0], choices, original, embedded,
-                      media_kind=kind, release_date=release_date)
+                      media_kind=kind, release_date=release_date,
+                      lyrics=lyr_text, original_lyrics=emb_lyrics, lyrics_source=lyr_src)
 
 
 def _read_video(path, folder_covers, *, default_kind="movie", video_profile=None):
@@ -423,8 +471,10 @@ def _read_cue(cue_path, known, folder_covers):
             title = item.title or f"{audio_path.stem} - {item.track_number:02d}"
             artist = item.artist or tag_text(tags, "artist") or tag_text(tags, "albumartist") or folder_artist
             album = item.album or tag_text(tags, "album") or folder_album
+            sidecar_lyrics, sidecar_name = find_sidecar_lyrics(audio_path, cue=item)
             songs.append(ImportSong(audio_path, stamp, title, artist, album, cover, choices[0], choices,
-                                    original, embedded, cue=item))
+                                    original, embedded, cue=item,
+                                    lyrics=sidecar_lyrics, original_lyrics="", lyrics_source=sidecar_name))
         consumed.add(audio_path)
     return songs, consumed
 

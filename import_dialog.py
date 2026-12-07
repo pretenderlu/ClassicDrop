@@ -14,8 +14,11 @@ from PIL import Image, ImageTk
 from tkinterdnd2 import DND_FILES
 from audio_convert import ALAC_MODES, DEFAULT_LOSSLESS_MODE, DSD_FILES, LABELS, LOSSLESS_MODES, READERS
 from cover_dialog import BatchCoverDialog, CoverSearchDialog
+import dialogs
 import diagnostics
 from library import editable_playlist, validate_playlist_name
+from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_FILETYPES, LYRICS_MODES, clean_lyrics, has_timestamps,
+                    read_lyrics_file, resolve_lyrics)
 from media_player import AudioPlayer, VideoFrameStreamer, VideoPreviewDialog, decode_audio_wav, format_clock
 from music_import import Cover, FIELDS, cover_size, scan_inputs
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, square_cover
@@ -78,7 +81,8 @@ class ImportDialog(tk.Toplevel):
                  on_cover_mode=None, supports_covers=True, lossless_mode=DEFAULT_LOSSLESS_MODE,
                  on_lossless_mode=None, allow_podcasts=True, allow_video=True, video_profile=None,
                  default_kind="music", subtitle_font=DEFAULT_SUBTITLE_FONT,
-                 subtitle_size=DEFAULT_SUBTITLE_SIZE, on_subtitle_style=None):
+                 subtitle_size=DEFAULT_SUBTITLE_SIZE, on_subtitle_style=None,
+                 lyrics_mode=DEFAULT_LYRICS_MODE, on_lyrics_mode=None, supports_lyrics=True):
         super().__init__(parent)
         self.withdraw()
         self.title("导入预览")
@@ -97,6 +101,9 @@ class ImportDialog(tk.Toplevel):
         self.supports_covers = supports_covers
         self.lossless_mode = lossless_mode if lossless_mode in LOSSLESS_MODES else DEFAULT_LOSSLESS_MODE
         self.on_lossless_mode = on_lossless_mode
+        self.lyrics_mode = lyrics_mode if lyrics_mode in LYRICS_MODES else DEFAULT_LYRICS_MODE
+        self.on_lyrics_mode = on_lyrics_mode
+        self.supports_lyrics = supports_lyrics
         self.subtitle_font = subtitle_font or DEFAULT_SUBTITLE_FONT
         self.subtitle_size = subtitle_size if subtitle_size in SUBTITLE_SIZES else DEFAULT_SUBTITLE_SIZE
         self.on_subtitle_style = on_subtitle_style
@@ -350,6 +357,23 @@ class ImportDialog(tk.Toplevel):
         self.sub_size_box.set(SUBTITLE_SIZES[self.subtitle_size][0])
         self.sub_size_box.bind("<<ComboboxSelected>>", self.change_subtitle_size)
         self.sub_row.grid_remove()
+        self.lyrics_row = ttk.Frame(edit, style="Import.TFrame")
+        self.lyrics_row.grid(row=5, sticky="ew", pady=px(4, 0))
+        self.lyrics_row.columnconfigure(0, weight=1)
+        lyr_top = ttk.Frame(self.lyrics_row, style="Import.TFrame")
+        lyr_top.grid(row=0, sticky="ew")
+        lyr_top.columnconfigure(0, weight=1)
+        self.lyrics_label = ttk.Label(lyr_top, text="歌词：无", style="Import.TLabel", foreground=theme.MUTED,
+                                      font=(theme.FONT, 9))
+        self.lyrics_label.grid(row=0, column=0, sticky="w")
+        self.lyrics_edit_btn = ttk.Button(lyr_top, text="编辑歌词", command=self.edit_lyrics)
+        self.lyrics_edit_btn.grid(row=0, column=1, padx=px(6, 4))
+        self.lyrics_import_btn = ttk.Button(lyr_top, text="导入 .lrc", command=self.pick_lyrics_file)
+        self.lyrics_import_btn.grid(row=0, column=2)
+        self.lyrics_mode_box = ttk.Combobox(self.lyrics_row, state="readonly", values=list(LYRICS_MODES.values()))
+        self.lyrics_mode_box.grid(row=1, sticky="ew", pady=px(3, 0))
+        self.lyrics_mode_box.set(LYRICS_MODES[self.lyrics_mode])
+        self.lyrics_mode_box.bind("<<ComboboxSelected>>", self.change_lyrics_mode)
         self.lossless_label = ttk.Label(edit, text="无损默认规格（记住为默认）", style="Import.TLabel",
                                         foreground=theme.MUTED, font=(theme.FONT, 9))
         self.lossless_label.grid(row=6, sticky="w", pady=px(4, 1))
@@ -629,15 +653,18 @@ class ImportDialog(tk.Toplevel):
             if all_video:
                 self.cover_head.grid_remove()
                 self.video_head.grid()
+                self.lyrics_row.grid_remove()
                 self.lossless_label.grid_remove()
                 self.lossless_mode_box.grid_remove()
             else:
                 self.video_head.grid_remove()
                 self.cover_head.grid()
+                self.lyrics_row.grid()
                 self.lossless_label.grid()
                 self.lossless_mode_box.grid()
                 if self._playing_video:
                     self._stop_playback()
+                self._show_lyrics_status(songs)
             if all_video and self.video_profile:
                 subs = {s.subtitle for s in songs}
                 common_sub = next(iter(subs)) if len(subs) == 1 else None
@@ -714,6 +741,8 @@ class ImportDialog(tk.Toplevel):
         elif self.supports_covers and self._cover_size and self._cover_size[0] != self._cover_size[1]:
             width, height = self._cover_size
             lines.append(f"原图 {width}×{height}，将按「{COVER_MODES[self.cover_mode]}」生成设备封面。")
+        if not self.supports_lyrics and any(s.lyrics for s in songs if not s.is_video):
+            lines.append("当前机型不支持原厂歌词显示。")
         self.hint.configure(text="\n".join(lines))
         if lines:
             self.hint_box.grid()
@@ -1198,6 +1227,97 @@ class ImportDialog(tk.Toplevel):
                 self.rows[p] = replace(song, mode=mode)
                 self._row(self.rows[p])
         self._hint([self.rows[p] for p in self.selected_paths])
+
+    def _show_lyrics_status(self, songs):
+        audio_songs = [s for s in songs if not s.is_video]
+        if len(audio_songs) == 1:
+            song = audio_songs[0]
+            eff = song.effective_lyrics(self.lyrics_mode)
+            if not eff:
+                if song.lyrics and self.lyrics_mode == "none" and not song.lyrics_edited:
+                    text = "歌词：已忽略（当前设为不导入）"
+                else:
+                    text = "歌词：无"
+            elif song.lyrics_edited:
+                text = "歌词：已手动编辑（含时间戳）" if has_timestamps(eff) else "歌词：已手动编辑（纯文本）"
+            else:
+                src = song.lyrics_source or "已有歌词"
+                if len(src) > 16:
+                    src = src[:14] + "…"
+                if has_timestamps(song.lyrics):
+                    note = "将自动清理时间戳" if self.lyrics_mode == "clean" else "保留原时间戳"
+                    text = f"歌词：{src}（{note}）"
+                else:
+                    text = f"歌词：{src}（纯文本）"
+            self.lyrics_label.configure(text=text)
+            self.lyrics_edit_btn.configure(state="normal")
+            self.lyrics_import_btn.configure(state="normal")
+        elif audio_songs:
+            with_lyr = sum(1 for s in audio_songs if s.effective_lyrics(self.lyrics_mode))
+            self.lyrics_label.configure(text=f"歌词：{with_lyr}/{len(audio_songs)} 首含歌词")
+            self.lyrics_edit_btn.configure(state="disabled")
+            self.lyrics_import_btn.configure(state="disabled")
+        else:
+            self.lyrics_label.configure(text="歌词：无")
+            self.lyrics_edit_btn.configure(state="disabled")
+            self.lyrics_import_btn.configure(state="disabled")
+
+    def edit_lyrics(self):
+        if len(self.selected_paths) != 1:
+            return
+        key = self.selected_paths[0]
+        song = self.rows.get(key)
+        if not song or song.is_video:
+            return
+        initial = song.lyrics if song.lyrics_edited else (song.effective_lyrics(self.lyrics_mode) or song.lyrics)
+
+        def saved(new_text):
+            self.rows[key] = replace(
+                song,
+                lyrics=new_text,
+                lyrics_source="手动编辑" if new_text else "",
+                lyrics_edited=True,
+            )
+            self._show_lyrics_status([self.rows[key]])
+
+        dialogs.open_lyrics_dialog(
+            self, self.px, title=song.title or song.display_name,
+            initial_text=initial, source_label=song.lyrics_source, on_save=saved,
+        )
+
+    def pick_lyrics_file(self):
+        if len(self.selected_paths) != 1:
+            return
+        key = self.selected_paths[0]
+        song = self.rows.get(key)
+        if not song or song.is_video:
+            return
+        chosen = filedialog.askopenfilename(parent=self, title="选择歌词文件（.lrc / .txt）",
+                                            filetypes=LYRICS_FILETYPES)
+        if not chosen:
+            return
+        try:
+            raw = read_lyrics_file(chosen)
+        except Exception as exc:
+            messagebox.showerror("读取歌词失败", str(exc), parent=self)
+            return
+        self.rows[key] = replace(
+            song,
+            lyrics=raw,
+            lyrics_source=Path(chosen).name,
+            lyrics_edited=False,
+        )
+        self._show_lyrics_status([self.rows[key]])
+
+    def change_lyrics_mode(self, _=None):
+        selected = next((k for k, v in LYRICS_MODES.items() if v == self.lyrics_mode_box.get()), None)
+        if not selected:
+            return
+        self.lyrics_mode = selected
+        if self.on_lyrics_mode:
+            self.on_lyrics_mode(selected)
+        if self.selected_paths:
+            self._show_lyrics_status([self.rows[p] for p in self.selected_paths])
 
     def change_lossless_mode(self, _=None):
         selected = next((k for k, v in LOSSLESS_MODES.items() if v == self.lossless_mode_box.get()), None)

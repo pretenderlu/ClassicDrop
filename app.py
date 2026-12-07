@@ -40,10 +40,11 @@ from library import (CDB, DB, SD, UNSIGNABLE_REASONS, Device, MediaType, Playlis
                      inside, is_managed_media, is_music, is_podcast, is_video, listening, move_playlist_entries,
                      playlist_edit, readonly_explanation, readonly_log_detail, readonly_message, rename_device,
                      rename_playlist)
+from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_MODES, read_embedded_lyrics, supports_embedded_lyrics)
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, device_covers, load_cover
 from transfer import (MANUAL_BACKUP_KEEP, STAGE, apply_device_covers, backup_summary, export_tracks,
-                      format_bytes, has_pending_recovery, prune_backups, recover_interrupted, transfer,
-                      transfer_with_duplicates)
+                      format_bytes, has_pending_recovery, prune_backups, recover_interrupted, scan_device_lyrics,
+                      transfer, transfer_with_duplicates, update_device_lyrics)
 from updates import PROJECT_URL, Release, check_for_updates, download_update, issue_url, plain_notes, release_history, version_key
 from version import __version__
 from video_convert import CLASSIC_VIDEO, DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, SUBTITLE_SIZES
@@ -108,6 +109,7 @@ class App(RatingMixin):
         cover_mode = saved.get("cover_mode") if saved.get("cover_mode") in COVER_MODES else DEFAULT_COVER_MODE
         lossless_mode = saved.get("lossless_mode") if saved.get("lossless_mode") in LOSSLESS_MODES else DEFAULT_LOSSLESS_MODE
         duplicate_mode = saved.get("duplicate_mode") if saved.get("duplicate_mode") in DUPLICATE_MODES else DEFAULT_DUPLICATE_MODE
+        lyrics_mode = saved.get("lyrics_mode") if saved.get("lyrics_mode") in LYRICS_MODES else DEFAULT_LYRICS_MODE
         subtitle_font = (saved.get("subtitle_font")
                          if isinstance(saved.get("subtitle_font"), str) and saved.get("subtitle_font")
                          else DEFAULT_SUBTITLE_FONT)
@@ -135,6 +137,7 @@ class App(RatingMixin):
         self.cover_mode = cover_mode
         self.lossless_mode = lossless_mode
         self.duplicate_mode = duplicate_mode
+        self.lyrics_mode = lyrics_mode
         self.subtitle_font = subtitle_font
         self.subtitle_size = subtitle_size
         self.confirmed_unverified = confirmed_unverified
@@ -786,7 +789,7 @@ class App(RatingMixin):
                 Path(self.settings).write_text(
                     json.dumps({"theme": theme.CURRENT, "browse": self.browse,
                                 "cover_mode": self.cover_mode, "lossless_mode": self.lossless_mode,
-                                "duplicate_mode": self.duplicate_mode,
+                                "duplicate_mode": self.duplicate_mode, "lyrics_mode": self.lyrics_mode,
                                 "subtitle_font": self.subtitle_font, "subtitle_size": self.subtitle_size,
                                 "confirmed_unverified": sorted(self.confirmed_unverified)}),
                     encoding="utf8")
@@ -827,6 +830,14 @@ class App(RatingMixin):
         self._remember()
         if not from_dialog:
             self.status.set(f"重复歌曲处理已设为：{DUPLICATE_MODES[mode]}。")
+
+    def set_lyrics_mode(self, mode, *, from_dialog=False):
+        if mode == self.lyrics_mode or mode not in LYRICS_MODES or self.busy or (not from_dialog and _disabled(self.window)):
+            return
+        self.lyrics_mode = mode
+        self._remember()
+        if not from_dialog:
+            self.status.set(f"歌词处理已设为：{LYRICS_MODES[mode]}（对后续传入的歌曲生效）。")
 
     def set_theme(self, name):
         if name == theme.CURRENT or name not in theme.THEMES or self.busy or _disabled(self.window):
@@ -1550,7 +1561,10 @@ class App(RatingMixin):
                          default_kind="podcast" if self.view == "podcasts" else "music",
                          subtitle_font=self.subtitle_font,
                          subtitle_size=self.subtitle_size,
-                         on_subtitle_style=lambda f, s: self.set_subtitle_style(f, s, from_dialog=True))
+                         on_subtitle_style=lambda f, s: self.set_subtitle_style(f, s, from_dialog=True),
+                         lyrics_mode=self.lyrics_mode,
+                         on_lyrics_mode=lambda mode: self.set_lyrics_mode(mode, from_dialog=True),
+                         supports_lyrics=getattr(dev, "supports_lyrics", True) if dev else True)
         except Exception:
             system.WINDOWS and self.window.attributes("-disabled", False)
             raise
@@ -1714,6 +1728,7 @@ class App(RatingMixin):
             self.load(dev.root, _guid_hex(dev), message + "可以安全弹出设备。", show_target)
 
         cover_mode = self.cover_mode
+        lyrics_mode = self.lyrics_mode
         start_msg = {
             "video": "正在准备导入视频…",
             "podcast": "正在准备导入播客…",
@@ -1727,7 +1742,7 @@ class App(RatingMixin):
                 decisions=decisions, match_existing=match_existing,
                 playlist_id=target if new_name is None else None,
                 new_playlist_name=new_name, cover_mode=cover_mode,
-                failed_out=failed,
+                failed_out=failed, lyrics_mode=lyrics_mode,
             )
             return added, skipped, replaced, backup, failed
 
@@ -2139,6 +2154,13 @@ class App(RatingMixin):
             menu.add_command(label="批量修改歌手" if len(selected) > 1 else edit_single,
                              state="normal" if writable and selected else "disabled",
                              command=self.edit_tags)
+            can_lyrics = bool(
+                len(selected) == 1 and self.device and not is_video(selected[0])
+                and selected[0].metadata.location and supports_embedded_lyrics(selected[0].metadata.location)
+            )
+            menu.add_command(label="查看 / 编辑歌词…" if (writable and getattr(self.device, "supports_lyrics", True)) else "查看歌词…",
+                             state="normal" if can_lyrics else "disabled",
+                             command=self.edit_device_lyrics)
             has_cover_target = any(is_managed_media(t) for t in selected) or (
                 self.browse != "all" and any(is_managed_media(r[0]) for r in self.rows.values()))
             menu.add_command(label="在线抓取封面与信息…",
@@ -2176,11 +2198,14 @@ class App(RatingMixin):
         music_state = "normal" if writable and any(map(is_music, dev.library.snapshot.tracks)) else "disabled"
         media_state = "normal" if writable and any(map(is_managed_media, dev.library.snapshot.tracks)) else "disabled"
         cover_state = "normal" if media_state == "normal" and dev.supports_covers else "disabled"
+        lyrics_state = ("normal" if writable and getattr(dev, "supports_lyrics", True)
+                        and any(not is_video(t) for t in dev.library.snapshot.tracks) else "disabled")
         menu.add_command(label="修改设备名称", accelerator="F2", command=self.change_device_name,
                          state="normal" if writable else "disabled")
         menu.add_command(label="清空音乐库", command=lambda: self.delete_music(all_music=True), state=music_state)
         menu.add_command(label="补齐设备封面", command=self.repair_covers, state=cover_state)
         menu.add_command(label="在线补齐缺失封面…", command=self.fetch_missing_device_covers, state=cover_state)
+        menu.add_command(label="整理机内歌词…", command=self.organize_lyrics, state=lyrics_state)
         menu.add_separator()
         menu.add_command(label="打开电脑上的曲库索引备份", state="normal" if BACKUPS.is_dir() else "disabled",
                          command=lambda: system.open_folder(BACKUPS))
@@ -2227,10 +2252,112 @@ class App(RatingMixin):
             dup_menu.add_radiobutton(label=label, value=mode, variable=self.duplicate_mode_choice,
                                      command=lambda mode=mode: self.set_duplicate_mode(mode))
         menu.add_cascade(label="重复歌曲处理", menu=dup_menu, state="disabled" if self.busy else "normal")
+        lyr_menu = tk.Menu(menu, tearoff=False)
+        self.lyrics_mode_choice = tk.StringVar(self.window, self.lyrics_mode)
+        for mode, label in LYRICS_MODES.items():
+            lyr_menu.add_radiobutton(label=label, value=mode, variable=self.lyrics_mode_choice,
+                                     command=lambda mode=mode: self.set_lyrics_mode(mode))
+        menu.add_cascade(label="歌词处理", menu=lyr_menu, state="disabled" if self.busy else "normal")
         menu.add_command(label="检查更新", command=lambda: self.check_updates(asked=True))
         menu.add_command(label="使用说明", command=lambda: messagebox.showinfo(
             "ClassicDrop " + __version__, dialogs.help_text(BACKUPS), parent=self.window))
         menu.tk_popup(self.tools_button.winfo_rootx(), self.tools_button.winfo_rooty() + self.tools_button.winfo_height())
+
+    def edit_device_lyrics(self):
+        self._flush_ratings(self._edit_device_lyrics)
+
+    def _edit_device_lyrics(self):
+        dev, tracks = self.device, self.selected()
+        if self.busy or not dev or self.view == "queue" or len(tracks) != 1:
+            return
+        track = tracks[0]
+        loc = track.metadata.location
+        if is_video(track) or not loc or not supports_embedded_lyrics(loc):
+            messagebox.showinfo("查看歌词", "该文件格式不支持 iPod 原厂内嵌歌词（仅支持 MP3 和 M4A）。", parent=self.window)
+            return
+        audio_path = inside(dev.root, loc)
+        if not audio_path.is_file():
+            self._fail("读取歌词", "设备上找不到这首歌的音频文件。")
+            return
+        try:
+            current = read_embedded_lyrics(audio_path)
+        except Exception as exc:
+            self._fail("读取歌词", diagnostics.friendly_error(exc), exc)
+            return
+        readonly = not (dev.writable and getattr(dev, "supports_lyrics", True))
+
+        def on_save(new_text):
+            if readonly:
+                return
+            if not self._confirm_unverified_write(dev):
+                return
+            def done(res):
+                rew, flg, _ = res
+                if rew or flg:
+                    msg = "歌词已保存到 iPod。可以安全弹出设备。" if new_text else "已清除该歌曲的机内歌词。"
+                    self.load(dev.root, _guid_hex(dev), msg, reload_covers=False)
+                else:
+                    self.status.set("歌词没有改动。")
+            self._work("正在写入歌词到 iPod…",
+                       lambda report: update_device_lyrics(dev, {track.track_id: new_text}, BACKUPS, report),
+                       done)
+
+        dialogs.open_lyrics_dialog(
+            self.window, self.px, title=track.title, initial_text=current,
+            source_label="机内音频" if current else "", readonly=readonly, on_save=on_save,
+        )
+
+    def organize_lyrics(self):
+        self._flush_ratings(self._organize_lyrics)
+
+    def _organize_lyrics(self):
+        dev = self.device
+        if self.busy or not dev or not dev.writable or not getattr(dev, "supports_lyrics", True):
+            return
+
+        def scanned(summary):
+            updates = summary.merged_updates
+            if not updates:
+                messagebox.showinfo(
+                    "整理机内歌词",
+                    f"已检查机内 {summary.scanned_tracks} 首音频，所有歌词均已整洁且显示标志正常，无需整理。",
+                    parent=self.window,
+                )
+                return
+            lines = []
+            if summary.timestamp_updates:
+                lines.append(f"· {len(summary.timestamp_updates)} 首带有 LRC 时间戳（将精简为纯文本并保留作词作曲行）")
+            if summary.flag_fixes:
+                lines.append(f"· {len(summary.flag_fixes)} 首已有内嵌歌词但未开启设备歌词显示标志（将自动修复）")
+            if summary.v23_upgrades:
+                lines.append(f"· {len(summary.v23_upgrades)} 首 MP3 歌词为 ID3v2.4（将转为 iPod 兼容的 ID3v2.3）")
+            if summary.stale_flags:
+                lines.append(f"· {len(summary.stale_flags)} 首空歌词但仍标有歌词标志（将自动清理）")
+            prompt = (
+                f"共检查机内 {summary.scanned_tracks} 首音频，发现 {len(updates)} 首需要整理：\n\n"
+                + "\n".join(lines)
+                + "\n\n整理前会自动备份原曲库与待改音频，中断可安全回滚。是否立即整理？"
+            )
+            if not messagebox.askyesno("整理机内歌词", prompt, parent=self.window):
+                return
+            if not self._confirm_unverified_write(dev):
+                return
+
+            def done(res):
+                rew, flg, _ = res
+                parts = []
+                if rew:
+                    parts.append(f"已精简/更新 {rew} 首音频歌词")
+                if flg:
+                    parts.append(f"修复 {flg} 首设备显示标志")
+                msg = ("，".join(parts) + "。可以安全弹出设备。") if parts else "机内歌词已是最新状态。"
+                self.load(dev.root, _guid_hex(dev), msg, reload_covers=False)
+
+            self._work("正在整理机内歌词…",
+                       lambda report: update_device_lyrics(dev, updates, BACKUPS, report),
+                       done)
+
+        self._work("正在扫描机内歌词…", lambda report: scan_device_lyrics(dev, report), scanned)
 
     def cleanup_backups(self):
         """Inspect backup disk usage and safely prune old snapshots while protecting any pending recovery."""
