@@ -1,12 +1,16 @@
 """Probe, frame-capture and transcode local videos to stock-firmware-compatible iPod M4V files."""
 
 from dataclasses import dataclass
+import io
+import math
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+from threading import Event, Thread
 import time
+from uuid import uuid4
 
 from imageio_ffmpeg import get_ffmpeg_exe
 from mutagen.mp4 import MP4, MP4Cover
@@ -35,6 +39,396 @@ VIDEO_MODE_LABELS = {
     "video-fit": "iPod 视频（M4V）",
     "video-copy": "保留原视频（M4V）",
 }
+
+VIDEO_FIT_MODES = {
+    "fit": "完整画面（留黑边）",
+    "fill": "裁切铺满屏幕",
+}
+DEFAULT_VIDEO_FIT = "fit"
+MIN_VIDEO_ZOOM = 1.0
+MAX_VIDEO_ZOOM = 2.5
+
+
+@dataclass(frozen=True)
+class VideoFraming:
+    """Normalized screen-adaptation, zoom, pan, rotation and black-bar trim settings for a video."""
+    fit: str = DEFAULT_VIDEO_FIT
+    zoom: float = 1.0
+    pan_x: float = 0.0
+    pan_y: float = 0.0
+    rotate: int = 0
+    trim: tuple[float, float, float, float] | None = None  # (left, top, right, bottom) ratios in [0, 1] after rotation
+
+    def normalized(self):
+        fit = self.fit if self.fit in VIDEO_FIT_MODES else DEFAULT_VIDEO_FIT
+        zoom = round(max(MIN_VIDEO_ZOOM, min(MAX_VIDEO_ZOOM, float(self.zoom or 1.0))), 3)
+        if abs(zoom - 1.0) < 0.005:
+            zoom = 1.0
+        pan_x = round(max(-1.0, min(1.0, float(self.pan_x or 0.0))), 4)
+        pan_y = round(max(-1.0, min(1.0, float(self.pan_y or 0.0))), 4)
+        if abs(pan_x) < 0.001:
+            pan_x = 0.0
+        if abs(pan_y) < 0.001:
+            pan_y = 0.0
+        rotate = int(self.rotate or 0) % 360
+        if rotate not in (0, 90, 180, 270):
+            rotate = 0
+        trim = None
+        if self.trim is not None and len(self.trim) == 4:
+            tl, tt, tr, tb = (max(0.0, min(1.0, float(v))) for v in self.trim)
+            if tr - tl >= 0.2 and tb - tt >= 0.2 and (tl > 0.002 or tt > 0.002 or tr < 0.998 or tb < 0.998):
+                trim = (round(tl, 4), round(tt, 4), round(tr, 4), round(tb, 4))
+        return VideoFraming(fit=fit, zoom=zoom, pan_x=pan_x, pan_y=pan_y, rotate=rotate, trim=trim)
+
+    @property
+    def is_default(self):
+        norm = self.normalized()
+        return norm.fit == DEFAULT_VIDEO_FIT and norm.zoom == 1.0 and norm.rotate == 0 and norm.trim is None
+
+    @property
+    def is_custom(self):
+        norm = self.normalized()
+        return (norm.zoom > 1.0 or norm.pan_x != 0.0 or norm.pan_y != 0.0
+                or norm.rotate != 0 or norm.trim is not None)
+
+    def summary(self):
+        norm = self.normalized()
+        parts = [VIDEO_FIT_MODES[norm.fit]]
+        if norm.zoom > 1.0:
+            parts.append(f"放大 {round(norm.zoom * 100)}%")
+        if norm.pan_x != 0.0 or norm.pan_y != 0.0:
+            parts.append("自定义焦点")
+        if norm.rotate:
+            parts.append(f"旋转 {norm.rotate}°")
+        if norm.trim is not None:
+            parts.append("已去黑边")
+        return " · ".join(parts)
+
+
+DEFAULT_VIDEO_FRAMING = VideoFraming()
+VIDEO_CACHE_DIR = system.DATA / "VideoCache"
+
+
+class VideoTranscodeCancelled(RuntimeError):
+    """Raised when the user cancels an in-progress video transcode."""
+
+
+@dataclass(frozen=True)
+class PreconvertedVideo:
+    """A ready-to-transfer iPod M4V file transcoded ahead of time inside the preview studio."""
+    path: Path
+    signature: tuple
+    size_bytes: int
+    width: int
+    height: int
+    duration: float
+    has_subtitles: bool = False
+
+
+def video_transcode_signature(source, profile, *, framing=None, subtitle_path=None,
+                              subtitle_font=None, subtitle_size=None):
+    """Fingerprint inputs that affect encoded video pixels/audio (excluding mutable tags/cover)."""
+    src = Path(source).resolve()
+    try:
+        st = src.stat()
+        src_stamp = (st.st_size, st.st_mtime_ns)
+    except OSError:
+        src_stamp = None
+    prof_sig = (
+        (profile.screen_width, profile.screen_height, profile.max_bitrate_kbps, profile.h264_level)
+        if profile is not None else None
+    )
+    norm = normalize_video_framing(framing)
+    sub_sig = None
+    if subtitle_path:
+        sp = Path(subtitle_path).resolve()
+        try:
+            sst = sp.stat()
+            sub_sig = (str(sp), sst.st_size, sst.st_mtime_ns, subtitle_font or DEFAULT_SUBTITLE_FONT,
+                       subtitle_size or DEFAULT_SUBTITLE_SIZE)
+        except OSError:
+            sub_sig = (str(sp), None, None, subtitle_font or DEFAULT_SUBTITLE_FONT,
+                       subtitle_size or DEFAULT_SUBTITLE_SIZE)
+    return (str(src), src_stamp, prof_sig, norm, sub_sig)
+
+
+def new_video_cache_path(cache_dir=None):
+    root = Path(cache_dir) if cache_dir is not None else VIDEO_CACHE_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    return root / f"pre_{uuid4().hex[:12]}.m4v"
+
+
+def cleanup_video_cache(keep_paths=(), *, cache_dir=None):
+    """Remove unused preconverted M4V files from the managed video cache without raising."""
+    root = Path(cache_dir) if cache_dir is not None else VIDEO_CACHE_DIR
+    if not root.is_dir():
+        return
+    keep = set()
+    for p in keep_paths:
+        if p:
+            try:
+                keep.add(Path(p).resolve())
+            except OSError:
+                keep.add(Path(p))
+    for item in root.glob("pre_*.m4v"):
+        try:
+            resolved = item.resolve()
+        except OSError:
+            resolved = item
+        if resolved not in keep:
+            try:
+                item.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def normalize_video_framing(framing):
+    if isinstance(framing, VideoFraming):
+        return framing.normalized()
+    return DEFAULT_VIDEO_FRAMING
+
+
+def _even_floor(val, minimum=2):
+    return max(minimum, (int(val) // 2) * 2)
+
+
+def _even_round(val, minimum=2, maximum=None):
+    out = max(minimum, int(round(val / 2.0)) * 2)
+    if maximum is not None:
+        out = min(maximum, out)
+    return max(minimum, out)
+
+
+def rotate_pil_image(img, degrees):
+    deg = int(degrees or 0) % 360
+    if deg == 90:
+        return img.transpose(Image.Transpose.ROTATE_270)
+    if deg == 180:
+        return img.transpose(Image.Transpose.ROTATE_180)
+    if deg == 270:
+        return img.transpose(Image.Transpose.ROTATE_90)
+    return img
+
+
+def compute_framing_geometry(src_w, src_h, target_w, target_h, framing=None):
+    """Compute exact source crop rectangle and target placement on an iPod screen.
+
+    (src_w, src_h) are square-pixel dimensions AFTER rotation. Returns a dict describing:
+    - base_box: (x0, y0, x1, y1) effective area after optional black-bar trim
+    - crop_box: (x0, y0, x1, y1) exact source rectangle shown on the iPod screen
+    - out_size: (out_w, out_h) size inside (target_w, target_h)
+    - pad_pos: (pad_x, pad_y) top-left offset inside (target_w, target_h)
+    - slack: (slack_x, slack_y) pannable pixels inside base_box
+    """
+    norm = normalize_video_framing(framing)
+    sw = max(2, int(src_w))
+    sh = max(2, int(src_h))
+    tw = max(2, int(target_w))
+    th = max(2, int(target_h))
+
+    if norm.trim is not None:
+        tl, tt, tr, tb = norm.trim
+        base_l = max(0.0, min(sw - 2.0, tl * sw))
+        base_t = max(0.0, min(sh - 2.0, tt * sh))
+        base_r = max(base_l + 2.0, min(float(sw), tr * sw))
+        base_b = max(base_t + 2.0, min(float(sh), tb * sh))
+    else:
+        base_l, base_t, base_r, base_b = 0.0, 0.0, float(sw), float(sh)
+
+    base_w = max(2.0, base_r - base_l)
+    base_h = max(2.0, base_b - base_t)
+    base_scale = max(tw / base_w, th / base_h) if norm.fit == "fill" else min(tw / base_w, th / base_h)
+    scale = base_scale * norm.zoom
+
+    win_w = tw / scale
+    win_h = th / scale
+    crop_w = min(base_w, win_w)
+    crop_h = min(base_h, win_h)
+    slack_x = max(0.0, base_w - crop_w)
+    slack_y = max(0.0, base_h - crop_h)
+
+    crop_l = base_l + slack_x * (norm.pan_x + 1.0) / 2.0
+    crop_t = base_t + slack_y * (norm.pan_y + 1.0) / 2.0
+    crop_r = min(float(sw), crop_l + crop_w)
+    crop_b = min(float(sh), crop_t + crop_h)
+
+    scaled_w = _even_floor(base_w * scale)
+    scaled_h = _even_floor(base_h * scale)
+    out_w = min(tw, scaled_w)
+    out_h = min(th, scaled_h)
+    pad_x = (tw - out_w) // 2
+    pad_y = (th - out_h) // 2
+    return {
+        "base_box": (base_l, base_t, base_r, base_b),
+        "crop_box": (crop_l, crop_t, crop_r, crop_b),
+        "out_size": (out_w, out_h),
+        "pad_pos": (pad_x, pad_y),
+        "slack": (slack_x, slack_y),
+        "scale": scale,
+    }
+
+
+def build_video_filter_chain(profile, framing=None, *, width=None, height=None, fps=None):
+    """Build an FFmpeg -vf filter list matching compute_framing_geometry() for any input resolution/SAR."""
+    target_w = int(width or (profile.screen_width if profile else CLASSIC_VIDEO.screen_width))
+    target_h = int(height or (profile.screen_height if profile else CLASSIC_VIDEO.screen_height))
+    norm = normalize_video_framing(framing)
+
+    filters = ["scale=trunc(iw*sar/2)*2:ih", "setsar=1"]
+    if norm.rotate == 90:
+        filters.append("transpose=1")
+    elif norm.rotate == 180:
+        filters.extend(["hflip", "vflip"])
+    elif norm.rotate == 270:
+        filters.append("transpose=2")
+
+    if norm.trim is not None:
+        tl, tt, tr, tb = norm.trim
+        tw_r = round(tr - tl, 4)
+        th_r = round(tb - tt, 4)
+        filters.append(
+            f"crop=w='max(2,trunc(iw*{tw_r:.4f}/2)*2)':h='max(2,trunc(ih*{th_r:.4f}/2)*2)'"
+            f":x='trunc(iw*{tl:.4f})':y='trunc(ih*{tt:.4f})'"
+        )
+
+    if norm.fit == "fit" and norm.zoom <= 1.0:
+        filters.extend([
+            f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease",
+            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black",
+        ])
+    else:
+        fn = "max" if norm.fit == "fill" else "min"
+        z = norm.zoom
+        px_f = (norm.pan_x + 1.0) / 2.0
+        py_f = (norm.pan_y + 1.0) / 2.0
+        ratio = f"{fn}({target_w}/iw,{target_h}/ih)*{z:.4f}"
+        filters.append(
+            f"scale=w='max(2,trunc(iw*{ratio}/2)*2)':h='max(2,trunc(ih*{ratio}/2)*2)'"
+        )
+        filters.append(
+            f"crop=w='min(iw,{target_w})':h='min(ih,{target_h})'"
+            f":x='floor(max(0,iw-{target_w})*{px_f:.4f})':y='floor(max(0,ih-{target_h})*{py_f:.4f})'"
+        )
+        filters.append(f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black")
+
+    filters.append("setsar=1")
+    if fps is not None:
+        filters.append(f"fps={fps}")
+    return filters
+
+
+def render_framed_image(source_rgb, target_w, target_h, framing=None, *, resampling=Image.Resampling.LANCZOS):
+    """Render an already-SAR-normalized source frame into exact iPod screen pixels using VideoFraming."""
+    norm = normalize_video_framing(framing)
+    rot = rotate_pil_image(source_rgb, norm.rotate)
+    geom = compute_framing_geometry(rot.width, rot.height, target_w, target_h, norm)
+    cl, ct, cr, cb = geom["crop_box"]
+    ix0 = max(0, min(rot.width - 1, int(math.floor(cl))))
+    iy0 = max(0, min(rot.height - 1, int(math.floor(ct))))
+    ix1 = max(ix0 + 1, min(rot.width, int(math.ceil(cr))))
+    iy1 = max(iy0 + 1, min(rot.height, int(math.ceil(cb))))
+    out_w, out_h = geom["out_size"]
+    pad_x, pad_y = geom["pad_pos"]
+    cropped = rot.crop((ix0, iy0, ix1, iy1))
+    if cropped.size != (out_w, out_h):
+        cropped = cropped.resize((out_w, out_h), resampling)
+    canvas = Image.new("RGB", (int(target_w), int(target_h)), (0, 0, 0))
+    canvas.paste(cropped, (pad_x, pad_y))
+    return canvas
+
+
+def render_crop_overlay(source_rgb, canvas_w, canvas_h, target_w, target_h, framing=None):
+    """Render full rotated source frame inside (canvas_w, canvas_h) with darkened outside-crop mask & guide box.
+
+    Returns (pil_rgb_image, meta_dict) where meta_dict exposes disp_scale and geometry for interactive mouse drag.
+    """
+    norm = normalize_video_framing(framing)
+    rot = rotate_pil_image(source_rgb, norm.rotate)
+    cw, ch = max(40, int(canvas_w)), max(40, int(canvas_h))
+    pad_margin = 10
+    avail_w = max(20, cw - pad_margin * 2)
+    avail_h = max(20, ch - pad_margin * 2)
+    disp_scale = min(avail_w / max(1, rot.width), avail_h / max(1, rot.height))
+    dw = max(2, round(rot.width * disp_scale))
+    dh = max(2, round(rot.height * disp_scale))
+    ox = (cw - dw) // 2
+    oy = (ch - dh) // 2
+
+    resized = rot.resize((dw, dh), Image.Resampling.LANCZOS)
+    geom = compute_framing_geometry(rot.width, rot.height, target_w, target_h, norm)
+    cl, ct, cr, cb = geom["crop_box"]
+    bx0 = ox + round(cl * disp_scale)
+    by0 = oy + round(ct * disp_scale)
+    bx1 = ox + round(cr * disp_scale)
+    by1 = oy + round(cb * disp_scale)
+    bx0 = max(ox, min(ox + dw - 2, bx0))
+    by0 = max(oy, min(oy + dh - 2, by0))
+    bx1 = max(bx0 + 2, min(ox + dw, bx1))
+    by1 = max(by0 + 2, min(oy + dh, by1))
+
+    stage = Image.new("RGBA", (cw, ch), (14, 16, 20, 255))
+    stage.paste(resized.convert("RGBA"), (ox, oy))
+
+    # Dim regions outside the active iPod crop frame so the user immediately sees what is kept vs cropped away.
+    mask = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    mdraw = ImageDraw.Draw(mask)
+    shade = (0, 0, 0, 152)
+    if by0 > oy:
+        mdraw.rectangle((ox, oy, ox + dw, by0), fill=shade)
+    if by1 < oy + dh:
+        mdraw.rectangle((ox, by1, ox + dw, oy + dh), fill=shade)
+    if bx0 > ox:
+        mdraw.rectangle((ox, by0, bx0, by1), fill=shade)
+    if bx1 < ox + dw:
+        mdraw.rectangle((bx1, by0, ox + dw, by1), fill=shade)
+    stage = Image.alpha_composite(stage, mask)
+
+    draw = ImageDraw.Draw(stage)
+    # Subtle rule-of-thirds guides inside crop box.
+    w_box = bx1 - bx0
+    h_box = by1 - by0
+    if w_box >= 48 and h_box >= 36:
+        grid_col = (255, 255, 255, 72)
+        for frac in (1 / 3, 2 / 3):
+            gx = bx0 + round(w_box * frac)
+            gy = by0 + round(h_box * frac)
+            draw.line((gx, by0 + 1, gx, by1 - 1), fill=grid_col, width=1)
+            draw.line((bx0 + 1, gy, bx1 - 1, gy), fill=grid_col, width=1)
+
+    # Highlighted frame border and corner brackets.
+    accent = (74, 158, 255, 255)
+    draw.rectangle((bx0, by0, bx1 - 1, by1 - 1), outline=(255, 255, 255, 220), width=1)
+    arm = min(14, max(6, min(w_box, h_box) // 5))
+    for (cx, cy, dx, dy) in (
+        (bx0, by0, 1, 1),
+        (bx1 - 1, by0, -1, 1),
+        (bx0, by1 - 1, 1, -1),
+        (bx1 - 1, by1 - 1, -1, -1),
+    ):
+        draw.line((cx, cy, cx + dx * arm, cy), fill=accent, width=3)
+        draw.line((cx, cy, cx, cy + dy * arm), fill=accent, width=3)
+
+    meta = {
+        "rot_size": (rot.width, rot.height),
+        "disp_rect": (ox, oy, dw, dh),
+        "crop_rect": (bx0, by0, bx1, by1),
+        "disp_scale": disp_scale,
+        "geometry": geom,
+    }
+    return stage.convert("RGB"), meta
+
+
+def render_framed_cover_jpeg(source_rgb, profile, framing=None, *, max_side=600):
+    """Render a crisp cover JPEG matching the active VideoFraming without subtitles."""
+    scr_w = profile.screen_width if profile else CLASSIC_VIDEO.screen_width
+    scr_h = profile.screen_height if profile else CLASSIC_VIDEO.screen_height
+    scale = max_side / max(scr_w, scr_h, 1)
+    out_w = _even_round(scr_w * scale)
+    out_h = _even_round(scr_h * scale)
+    framed = render_framed_image(source_rgb, out_w, out_h, framing)
+    buf = io.BytesIO()
+    framed.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
 
 SUBTITLE_SIZES = {
     "small": ("小", 0.056),
@@ -547,13 +941,36 @@ def composite_subtitle(base_rgb, lines, *, subtitle_font=DEFAULT_SUBTITLE_FONT,
     return Image.alpha_composite(base_rgb.convert("RGBA"), overlay).convert("RGB")
 
 
-def extract_screen_frame(path, profile, timestamp=0.0):
-    """Capture one exact screen-sized letterboxed RGB frame matching the connected iPod's VideoProfile."""
+def extract_source_frame(path, timestamp=0.0, *, max_side=720):
+    """Capture one SAR-normalized RGB source frame (unrotated, uncropped) for interactive framing preview."""
+    path = Path(path).resolve(strict=True)
+    seek = max(0.0, float(timestamp or 0.0))
+    vf = f"scale=trunc(iw*sar/2)*2:ih,setsar=1,scale='min(iw,{int(max_side)})':'min(ih,{int(max_side)})':force_original_aspect_ratio=decrease"
+
+    def grab(pos):
+        args = [get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error"]
+        if pos > 0:
+            args.extend(["-ss", f"{pos:.3f}"])
+        args.extend(["-i", str(path), "-frames:v", "1", "-vf", vf,
+                     "-f", "image2pipe", "-vcodec", "png", "pipe:1"])
+        return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=20, **system.NO_WINDOW)
+
+    proc = grab(seek)
+    if (proc.returncode or not proc.stdout) and seek > 0:
+        proc = grab(0.0)
+    if proc.returncode or not proc.stdout:
+        raise ValueError("无法读取视频源画面。")
+    with Image.open(io.BytesIO(proc.stdout)) as opened:
+        return opened.convert("RGB")
+
+
+def extract_screen_frame(path, profile, timestamp=0.0, framing=None):
+    """Capture one exact screen-sized RGB frame matching the connected iPod's VideoProfile and VideoFraming."""
     path = Path(path).resolve(strict=True)
     target_w = profile.screen_width if profile else CLASSIC_VIDEO.screen_width
     target_h = profile.screen_height if profile else CLASSIC_VIDEO.screen_height
     seek = max(0.0, float(timestamp or 0.0))
-    vf = f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+    vf = ",".join(build_video_filter_chain(profile, framing, width=target_w, height=target_h))
     expected = target_w * target_h * 3
 
     def grab(pos):
@@ -570,6 +987,78 @@ def extract_screen_frame(path, profile, timestamp=0.0):
     if proc.returncode or len(proc.stdout) < expected:
         raise ValueError("无法读取视频预览画面。")
     return Image.frombytes("RGB", (target_w, target_h), proc.stdout[:expected])
+
+
+_CROPDETECT_RE = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
+_CROP_AREA_RE = re.compile(r"x1:(\d+)\s+x2:(\d+)\s+y1:(\d+)\s+y2:(\d+)")
+
+
+def detect_video_black_bars(path, *, rotate=0, duration=0.0):
+    """Sample representative frames with FFmpeg cropdetect to detect baked-in source black bars.
+
+    Returns a normalized (left, top, right, bottom) ratio tuple in [0, 1] after rotation, or None if no
+    meaningful black bars were detected.
+    """
+    path = Path(path).resolve(strict=True)
+    deg = int(rotate or 0) % 360
+    rot_filters = ["scale=trunc(iw*sar/2)*2:ih", "setsar=1"]
+    if deg == 90:
+        rot_filters.append("transpose=1")
+    elif deg == 180:
+        rot_filters.extend(["hflip", "vflip"])
+    elif deg == 270:
+        rot_filters.append("transpose=2")
+    vf = ",".join([*rot_filters, "cropdetect=limit=24:round=2:reset=0"])
+
+    # Determine rotated SAR-normalized frame dimensions via a lightweight single-frame probe.
+    dur = float(duration or 0.0)
+    if dur <= 0:
+        try:
+            dur = probe_video(path).duration
+        except Exception:
+            dur = 0.0
+    sample_ts = [dur * f for f in (0.15, 0.50, 0.80)] if dur > 3.0 else [0.0]
+
+    # Read actual source dimensions after SAR normalization & rotation from one frame.
+    try:
+        ref = extract_source_frame(path, sample_ts[0], max_side=4096)
+        ref = rotate_pil_image(ref, deg)
+        full_w, full_h = ref.width, ref.height
+    except Exception:
+        return None
+    if full_w < 16 or full_h < 16:
+        return None
+
+    boxes = []
+    for ts in sample_ts:
+        args = [get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "info"]
+        if ts > 0:
+            args.extend(["-ss", f"{ts:.3f}"])
+        args.extend(["-i", str(path), "-frames:v", "3", "-vf", vf, "-f", "null", "-"])
+        try:
+            proc = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=20, **system.NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            continue
+        stderr = proc.stderr.decode("utf-8", "replace")
+        for m in _CROPDETECT_RE.finditer(stderr):
+            cw, ch, cx, cy = int(m[1]), int(m[2]), int(m[3]), int(m[4])
+            if cw >= 16 and ch >= 16 and cx + cw <= full_w + 4 and cy + ch <= full_h + 4:
+                boxes.append((cx, cy, min(full_w, cx + cw), min(full_h, cy + ch)))
+
+    if not boxes:
+        return None
+    # Union across samples prevents a single dark fade/night shot from over-cropping the movie.
+    ux0 = min(b[0] for b in boxes)
+    uy0 = min(b[1] for b in boxes)
+    ux1 = max(b[2] for b in boxes)
+    uy1 = max(b[3] for b in boxes)
+    tl, tt, tr, tb = ux0 / full_w, uy0 / full_h, ux1 / full_w, uy1 / full_h
+    if tr - tl < 0.25 or tb - tt < 0.25:
+        return None
+    # Ignore negligible 1-2% borders.
+    if tl < 0.02 and tt < 0.02 and tr > 0.98 and tb > 0.98:
+        return None
+    return (round(tl, 4), round(tt, 4), round(tr, 4), round(tb, 4))
 
 
 def _build_subtitle_concat(srt_path, work_dir, width, height, *, subtitle_font=DEFAULT_SUBTITLE_FONT,
@@ -675,27 +1164,34 @@ def _write_video_tags(dest, *, song=None, info=None):
     mp4.save()
 
 
+def write_video_tags(dest, *, song=None, info=None):
+    """Write title, artist, album, TV/podcast metadata and cover art into an already-encoded M4V."""
+    _write_video_tags(dest, song=song, info=info)
+
+
+def _parse_speed(text):
+    m = re.search(r"(\d+(?:\.\d+)?)x", text or "")
+    return float(m[1]) if m else 0.0
+
+
 def convert_video(source, destination, profile, *, mode="video-fit", song=None, subtitle_path=None,
-                  subtitle_font=DEFAULT_SUBTITLE_FONT, subtitle_size=DEFAULT_SUBTITLE_SIZE, report=None):
+                  subtitle_font=DEFAULT_SUBTITLE_FONT, subtitle_size=DEFAULT_SUBTITLE_SIZE,
+                  framing=None, report=None, progress=None, cancelled=None):
     """Prepare a native-screen-resolution iPod M4V file matching the connected iPod's VideoProfile."""
     source = Path(source).resolve(strict=True)
     destination = Path(destination).resolve()
     if profile is None:
         raise ValueError("当前连接的 iPod 机型不支持播放视频。")
+    norm_framing = normalize_video_framing(framing)
     info = probe_video(source)
-    if mode == "video-copy" and not subtitle_path and is_native_ipod_video(source, info, profile):
+    if mode == "video-copy" and not subtitle_path and norm_framing.is_default and is_native_ipod_video(source, info, profile):
         shutil.copyfile(source, destination)
         _write_video_tags(destination, song=song, info=info)
         return probe_video(destination)
 
     target_w, target_h = profile.screen_width, profile.screen_height
-    filters = [
-        f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease",
-        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black",
-        "setsar=1",
-    ]
-    if info.fps > 30.1:
-        filters.append("fps=30")
+    fps_cap = 30 if info.fps > 30.1 else None
+    filters = build_video_filter_chain(profile, norm_framing, width=target_w, height=target_h, fps=fps_cap)
     max_v = min(profile.max_bitrate_kbps, 1200 if target_w >= 400 else 768)
     buf_v = max_v * 2
 
@@ -736,31 +1232,119 @@ def convert_video(source, destination, profile, *, mode="video-fit", song=None, 
             args.append("-an")
         args.extend(["-sn", "-dn", "-map_chapters", "-1", "-movflags", "+faststart", "-f", "ipod", str(destination)])
 
-        diagnostics.log.info("转码 iPod 视频（%s%s）：%s", profile.label, " + 烧录字幕" if use_sub else "", source.name)
+        frame_note = f" · {norm_framing.summary()}" if not norm_framing.is_default else ""
+        diagnostics.log.info("转码 iPod 视频（%s%s%s）：%s", profile.label, frame_note, " + 烧录字幕" if use_sub else "", source.name)
         err_log = Path(sub_tmp) / "ffmpeg.err"
-        if report is not None and info.duration > 0.5:
+        streaming = (progress is not None) or (cancelled is not None) or (report is not None and info.duration > 0.5)
+        if streaming:
             prog_args = [*args[:-1], "-progress", "pipe:1", "-nostats", args[-1]]
             last_pct = -1
             last_emit = 0.0
-            deadline = time.monotonic() + 3600
+            start_wall = time.monotonic()
+            deadline = start_wall + 3600
+            done_evt = Event()
+            was_cancelled = False
+            cur_s = 0.0
+            cur_bytes = 0
+            inst_speed = 0.0
+            if progress is not None:
+                progress({
+                    "pct": 0, "out_s": 0.0, "duration": info.duration,
+                    "elapsed": 0.0, "eta_s": None, "speed": 0.0, "bytes": 0,
+                })
             with err_log.open("wb") as err_fh:
                 with subprocess.Popen(prog_args, cwd=sub_tmp, stdin=subprocess.DEVNULL,
                                       stdout=subprocess.PIPE, stderr=err_fh, **system.NO_WINDOW) as proc:
-                    for raw_line in proc.stdout:
-                        if time.monotonic() > deadline:
-                            proc.kill()
-                            raise ValueError("视频转码超时。")
-                        line = raw_line.decode("ascii", "ignore").strip()
-                        if line.startswith("out_time="):
-                            cur_s = _parse_duration(line[9:])
-                            if cur_s > 0:
-                                pct = max(1, min(99, int(round(cur_s / info.duration * 100))))
-                                now = time.monotonic()
-                                if pct != last_pct and (now - last_emit >= 0.15 or pct >= 99):
-                                    last_pct, last_emit = pct, now
-                                    report(pct)
+                    def _watch_cancel():
+                        nonlocal was_cancelled
+                        while not done_evt.wait(0.1):
+                            if cancelled is not None and cancelled():
+                                was_cancelled = True
+                                try:
+                                    proc.terminate()
+                                    proc.wait(timeout=2)
+                                except Exception:
+                                    try:
+                                        proc.kill()
+                                    except Exception:
+                                        pass
+                                return
+
+                    watcher = Thread(target=_watch_cancel, daemon=True) if cancelled is not None else None
+                    if watcher is not None:
+                        watcher.start()
+                    try:
+                        for raw_line in proc.stdout:
+                            now = time.monotonic()
+                            if cancelled is not None and cancelled():
+                                was_cancelled = True
+                                proc.terminate()
+                                break
+                            if now > deadline:
+                                proc.kill()
+                                raise ValueError("视频转码超时。")
+                            line = raw_line.decode("ascii", "ignore").strip()
+                            if line.startswith("out_time_us="):
+                                try:
+                                    us = int(line[12:])
+                                    if us > 0:
+                                        cur_s = us / 1_000_000.0
+                                except ValueError:
+                                    pass
+                            elif line.startswith("out_time="):
+                                parsed = _parse_duration(line[9:])
+                                if parsed > 0:
+                                    cur_s = parsed
+                            elif line.startswith("total_size="):
+                                try:
+                                    sz = int(line[11:])
+                                    if sz >= 0:
+                                        cur_bytes = sz
+                                except ValueError:
+                                    pass
+                            elif line.startswith("speed="):
+                                sp = _parse_speed(line[6:])
+                                if sp > 0:
+                                    inst_speed = sp
+                            elif line.startswith("progress="):
+                                elapsed = max(0.001, now - start_wall)
+                                pct = (max(1, min(99, int(round(cur_s / info.duration * 100))))
+                                       if info.duration > 0.2 and cur_s > 0 else 0)
+                                eff_speed = (cur_s / elapsed) if (cur_s > 0.1 and elapsed >= 0.35) else inst_speed
+                                eta_s = (max(0.0, (info.duration - cur_s) / eff_speed)
+                                         if (info.duration > 0.2 and eff_speed > 0.02 and cur_s > 0.05) else None)
+                                is_end = line == "progress=end"
+                                if is_end:
+                                    pct = 100
+                                    eta_s = 0.0
+                                if report is not None and pct != last_pct and (now - last_emit >= 0.15 or pct >= 99):
+                                    last_pct = pct
+                                    last_emit = now
+                                    report(min(99, pct))
+                                if progress is not None and (is_end or now - last_emit >= 0.12 or pct != last_pct):
+                                    last_pct = pct
+                                    last_emit = now
+                                    progress({
+                                        "pct": pct, "out_s": cur_s, "duration": info.duration,
+                                        "elapsed": elapsed, "eta_s": eta_s,
+                                        "speed": eff_speed, "bytes": cur_bytes,
+                                    })
+                    finally:
+                        done_evt.set()
+                        if watcher is not None:
+                            watcher.join(timeout=1.0)
                     returncode = proc.wait(timeout=30)
+            if was_cancelled or (cancelled is not None and cancelled()):
+                try:
+                    destination.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise VideoTranscodeCancelled("已取消视频转码。")
             if returncode:
+                try:
+                    destination.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 detail = err_log.read_text("utf-8", "replace").strip()[-900:]
                 raise ValueError(f"视频转码失败。\n{detail}")
         else:
@@ -781,3 +1365,37 @@ def convert_video(source, destination, profile, *, mode="video-fit", song=None, 
     if info.duration > 1.0 and abs(out.duration - info.duration) > max(1.5, info.duration * 0.03):
         raise ValueError(f"视频时长未通过校验。原片 {info.duration:.1f} 秒，转码后为 {out.duration:.1f} 秒。")
     return out
+
+
+def preconvert_video(source, profile, *, song=None, subtitle_path=None,
+                     subtitle_font=DEFAULT_SUBTITLE_FONT, subtitle_size=DEFAULT_SUBTITLE_SIZE,
+                     framing=None, progress=None, cancelled=None, cache_dir=None):
+    """Transcode a video into the managed preview cache for direct review and zero-reencode transfer."""
+    src = Path(source).resolve(strict=True)
+    dest = new_video_cache_path(cache_dir=cache_dir)
+    sig = video_transcode_signature(
+        src, profile, framing=framing, subtitle_path=subtitle_path,
+        subtitle_font=subtitle_font, subtitle_size=subtitle_size,
+    )
+    try:
+        out = convert_video(
+            src, dest, profile, mode="video-fit", song=song,
+            subtitle_path=subtitle_path, subtitle_font=subtitle_font, subtitle_size=subtitle_size,
+            framing=framing, progress=progress, cancelled=cancelled,
+        )
+    except Exception:
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    size_bytes = dest.stat().st_size
+    return PreconvertedVideo(
+        path=dest,
+        signature=sig,
+        size_bytes=size_bytes,
+        width=out.width,
+        height=out.height,
+        duration=out.duration,
+        has_subtitles=bool(subtitle_path and Path(subtitle_path).is_file()),
+    )

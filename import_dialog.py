@@ -19,15 +19,18 @@ import diagnostics
 from library import editable_playlist, validate_playlist_name
 from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_FILETYPES, LYRICS_MODES, clean_lyrics, has_timestamps,
                     read_lyrics_file, resolve_lyrics)
-from media_player import AudioPlayer, VideoFrameStreamer, VideoPreviewDialog, decode_audio_wav, format_clock
+from media_player import (AudioPlayer, VideoFrameStreamer, VideoPreviewDialog,
+                          decode_audio_wav, format_clock, format_size)
 from music_import import Cover, FIELDS, cover_size, scan_inputs
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, square_cover
 from online_covers import AlbumTarget, DEFAULT_COVER_REGION, normalize_region
 import system
 import theme
-from video_convert import (CLASSIC_VIDEO, DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, SUBTITLE_SIZES,
-                           VIDEO_EXTENSIONS, VIDEO_KINDS, active_subtitle_lines, available_subtitle_fonts,
-                           composite_subtitle, extract_screen_frame, parse_srt, subtitle_font_label)
+from video_convert import (CLASSIC_VIDEO, DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, DEFAULT_VIDEO_FIT,
+                           DEFAULT_VIDEO_FRAMING, SUBTITLE_SIZES, VIDEO_EXTENSIONS, VIDEO_FIT_MODES, VIDEO_KINDS,
+                           VideoFraming, active_subtitle_lines, available_subtitle_fonts, composite_subtitle,
+                           extract_screen_frame, is_native_ipod_video, normalize_video_framing, parse_srt,
+                           subtitle_font_label)
 
 MODE_NAMES = {"copy": "保留原格式", "alac": "Apple Lossless（ALAC）", "alac-fit": "ALAC 兼容转换", "alac-48": LABELS["alac-48"],
               "alac-cd": "ALAC 16 位 / 44.1 kHz（CD 品质）", "aac": "AAC-LC（有损）",
@@ -86,6 +89,7 @@ class ImportDialog(tk.Toplevel):
                  on_lossless_mode=None, allow_podcasts=True, allow_video=True, video_profile=None,
                  default_kind="music", subtitle_font=DEFAULT_SUBTITLE_FONT,
                  subtitle_size=DEFAULT_SUBTITLE_SIZE, on_subtitle_style=None,
+                 video_fit=DEFAULT_VIDEO_FIT, on_video_fit=None,
                  lyrics_mode=DEFAULT_LYRICS_MODE, on_lyrics_mode=None, supports_lyrics=True,
                  cover_region=DEFAULT_COVER_REGION, on_cover_region=None):
         super().__init__(parent)
@@ -114,12 +118,15 @@ class ImportDialog(tk.Toplevel):
         self.subtitle_font = subtitle_font or DEFAULT_SUBTITLE_FONT
         self.subtitle_size = subtitle_size if subtitle_size in SUBTITLE_SIZES else DEFAULT_SUBTITLE_SIZE
         self.on_subtitle_style = on_subtitle_style
+        self.video_fit = video_fit if video_fit in VIDEO_FIT_MODES else DEFAULT_VIDEO_FIT
+        self.on_video_fit = on_video_fit
         self.font_choices = available_subtitle_fonts()
         self.preview_image = None
         self.video_preview_image = None
         self._video_base_frame = None
         self._video_cues = ()
         self._video_key = None
+        self._video_framing_shown = None
         self._video_ts = 0.0
         self._video_duration = 0.0
         self._video_dragging = False
@@ -158,7 +165,7 @@ class ImportDialog(tk.Toplevel):
         self._table_kind = _batch_kind(initial) if initial else _paths_hint_kind(paths, self.default_kind)
         self._inspector_video = (self._table_kind == "video")
         self._target_width = min(self.px(980), self.winfo_screenwidth() - self.px(24))
-        self._target_height = min(self.px(764), self.winfo_screenheight() - self.px(68))
+        self._target_height = min(self.px(772), self.winfo_screenheight() - self.px(68))
         self._layout(target, new_playlist)
         self._value_traces = [
             (value, value.trace_add("write", lambda *_, field=key: self.change_text(field)))
@@ -270,7 +277,7 @@ class ImportDialog(tk.Toplevel):
 
         # Dedicated live iPod-screen video preview header (shown instead of cover_head when a video is selected).
         self.video_head = ttk.Frame(edit, style="Import.TFrame")
-        self.video_head.grid(row=0, sticky="ew", pady=px(1, 4))
+        self.video_head.grid(row=0, sticky="ew", pady=px(0, 2))
         self.video_head.columnconfigure(0, weight=1)
         scr_w = self.video_profile.screen_width if self.video_profile else CLASSIC_VIDEO.screen_width
         scr_h = self.video_profile.screen_height if self.video_profile else CLASSIC_VIDEO.screen_height
@@ -282,7 +289,7 @@ class ImportDialog(tk.Toplevel):
         self.video_box_h = max(px(108), round(scr_h * vscale))
         self.video_canvas = tk.Canvas(self.video_head, width=self.video_box_w, height=self.video_box_h,
                                       bg="#000000", bd=0, highlightthickness=1, highlightbackground=theme.LINE)
-        self.video_canvas.grid(row=0, pady=px(0, 4))
+        self.video_canvas.grid(row=0, pady=px(0, 3))
         vctrl = ttk.Frame(self.video_head, style="Import.TFrame")
         vctrl.grid(row=1, sticky="ew")
         vctrl.columnconfigure(1, weight=1)
@@ -299,6 +306,17 @@ class ImportDialog(tk.Toplevel):
         self.video_time_lbl.grid(row=0, column=2, padx=px(6, 5))
         self.video_popout_btn = ttk.Button(vctrl, text="大窗", width=5, command=self.open_video_popout)
         self.video_popout_btn.grid(row=0, column=3)
+        vfit = ttk.Frame(self.video_head, style="Import.TFrame")
+        vfit.grid(row=2, sticky="ew", pady=px(3, 0))
+        vfit.columnconfigure(1, weight=1)
+        ttk.Label(vfit, text="画面适配", style="Import.TLabel", foreground=theme.MUTED,
+                  font=(theme.FONT, 8)).grid(row=0, column=0, sticky="w", padx=px(0, 6))
+        self.video_fit_box = ttk.Combobox(vfit, state="readonly", values=list(VIDEO_FIT_MODES.values()))
+        self.video_fit_box.grid(row=0, column=1, sticky="ew", padx=px(0, 6))
+        self.video_fit_box.set(VIDEO_FIT_MODES[self.video_fit])
+        self.video_fit_box.bind("<<ComboboxSelected>>", self.change_video_fit)
+        self.video_crop_btn = ttk.Button(vfit, text="裁切与预转码…", command=lambda: self.open_video_popout(start_view="crop"))
+        self.video_crop_btn.grid(row=0, column=2)
         self.video_head.grid_remove()
         self.field_labels = {}
         title_lbl = ttk.Label(edit, text="视频标题" if self._inspector_video else "歌名",
@@ -333,7 +351,7 @@ class ImportDialog(tk.Toplevel):
         self.mode.grid(row=1, column=1, sticky="ew")
         self.mode.bind("<<ComboboxSelected>>", self.change_mode)
         self.sub_row = ttk.Frame(edit, style="Import.TFrame")
-        self.sub_row.grid(row=5, sticky="ew", pady=px(4, 0))
+        self.sub_row.grid(row=5, sticky="ew", pady=px(2, 0))
         self.sub_row.columnconfigure(0, weight=1)
         sub_top = ttk.Frame(self.sub_row, style="Import.TFrame")
         sub_top.grid(row=0, sticky="ew")
@@ -347,20 +365,20 @@ class ImportDialog(tk.Toplevel):
         self.sub_clear_btn.grid(row=0, column=2)
         sub_style = ttk.Frame(self.sub_row, style="Import.TFrame")
         sub_style.grid(row=1, sticky="ew", pady=px(3, 0))
-        sub_style.columnconfigure(0, weight=3)
-        sub_style.columnconfigure(1, weight=2)
-        ttk.Label(sub_style, text="字幕字体", style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 8)).grid(
-            row=0, column=0, sticky="w", padx=px(0, 6))
-        ttk.Label(sub_style, text="字号", style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 8)).grid(
-            row=0, column=1, sticky="w")
+        sub_style.columnconfigure(1, weight=3)
+        sub_style.columnconfigure(3, weight=2)
+        ttk.Label(sub_style, text="字体", style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 8)).grid(
+            row=0, column=0, sticky="w", padx=px(0, 4))
         font_labels = [lbl for _, lbl in self.font_choices] + ["自定义字体…"]
-        self.sub_font_box = ttk.Combobox(sub_style, state="readonly", width=13, values=font_labels)
-        self.sub_font_box.grid(row=1, column=0, sticky="ew", padx=px(0, 6))
+        self.sub_font_box = ttk.Combobox(sub_style, state="readonly", width=12, values=font_labels)
+        self.sub_font_box.grid(row=0, column=1, sticky="ew", padx=px(0, 8))
         self.sub_font_box.set(subtitle_font_label(self.subtitle_font))
         self.sub_font_box.bind("<<ComboboxSelected>>", self.change_subtitle_font)
+        ttk.Label(sub_style, text="字号", style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 8)).grid(
+            row=0, column=2, sticky="w", padx=px(0, 4))
         self.sub_size_box = ttk.Combobox(sub_style, state="readonly", width=8,
                                          values=[lbl for lbl, _ in SUBTITLE_SIZES.values()])
-        self.sub_size_box.grid(row=1, column=1, sticky="ew")
+        self.sub_size_box.grid(row=0, column=3, sticky="ew")
         self.sub_size_box.set(SUBTITLE_SIZES[self.subtitle_size][0])
         self.sub_size_box.bind("<<ComboboxSelected>>", self.change_subtitle_size)
         self.sub_row.grid_remove()
@@ -515,8 +533,17 @@ class ImportDialog(tk.Toplevel):
         Thread(target=worker, daemon=True).start()
         self.timer = self.after(45, self._poll)
 
+    def _video_mode_for(self, song, *, subtitle, framing):
+        norm = normalize_video_framing(framing)
+        if subtitle is not None or not norm.is_default:
+            return "video-fit", ("video-fit",)
+        if song.video_info and self.video_profile and is_native_ipod_video(song.path, song.video_info, self.video_profile):
+            mode = song.mode if song.mode in ("video-copy", "video-fit") else "video-copy"
+            return mode, ("video-copy", "video-fit")
+        return "video-fit", ("video-fit",)
+
     def _fit_song(self, song, *, apply_default=True):
-        """Drop unsupported ALAC/podcast options and apply the default lossless quality preset."""
+        """Drop unsupported ALAC/podcast options and apply the default lossless/video presets."""
         updated = song
         if not self.allow_podcasts and updated.media_kind == "podcast":
             updated = replace(updated, media_kind="music", release_date=0)
@@ -524,7 +551,10 @@ class ImportDialog(tk.Toplevel):
             updated = replace(updated, media_kind="movie", release_date=0)
         if updated.is_video:
             if apply_default:
-                updated = replace(updated, subtitle_font=self.subtitle_font, subtitle_size=self.subtitle_size)
+                framing = VideoFraming(fit=self.video_fit)
+                mode, choices = self._video_mode_for(updated, subtitle=updated.subtitle, framing=framing)
+                updated = replace(updated, subtitle_font=self.subtitle_font, subtitle_size=self.subtitle_size,
+                                  video_framing=framing, mode=mode, choices=choices)
             return updated
         if not self.allow_alac:
             choices = tuple(c for c in updated.choices if c not in ALAC_MODES) or ("aac",)
@@ -571,7 +601,10 @@ class ImportDialog(tk.Toplevel):
                             (f"\n\n另有 {len(self.errors) - 12} 项。" if len(self.errors) > 12 else ""), parent=self)
 
     def _row(self, song):
-        mode_text = LABELS[song.mode]
+        if song.is_video and song.valid_preconverted(self.video_profile) is not None:
+            mode_text = "已预转码 M4V"
+        else:
+            mode_text = LABELS[song.mode]
         if song.media_kind != "music":
             mode_text = f"{MEDIA_KIND_NAMES.get(song.media_kind, song.media_kind)} · {mode_text}"
         values = (song.title, song.artist, song.album, mode_text)
@@ -690,6 +723,14 @@ class ImportDialog(tk.Toplevel):
                 self.sub_font_box.set(subtitle_font_label(next(iter(fonts))) if len(fonts) == 1 else "多项混合")
                 self.sub_size_box.set(SUBTITLE_SIZES.get(next(iter(sizes)), SUBTITLE_SIZES[DEFAULT_SUBTITLE_SIZE])[0]
                                       if len(sizes) == 1 else "多项混合")
+                framings = {normalize_video_framing(s.video_framing) for s in songs}
+                if len(framings) == 1:
+                    fr = next(iter(framings))
+                    self.video_fit_box.set("自定义裁切" if fr.is_custom else VIDEO_FIT_MODES[fr.fit])
+                else:
+                    self.video_fit_box.set("多项混合")
+                self.video_fit_box.configure(state="readonly")
+                self.video_crop_btn.configure(state="normal" if len(songs) == 1 else "disabled")
                 self.sub_row.grid()
                 self._show_video_preview(songs)
             else:
@@ -740,11 +781,23 @@ class ImportDialog(tk.Toplevel):
         if any(s.is_video for s in songs):
             vinfo = songs[0].video_info if len(songs) == 1 else None
             sub_note = "，烧录内嵌字幕" if any(s.subtitle for s in songs) else ""
-            if vinfo and self.video_profile:
+            fr = normalize_video_framing(songs[0].video_framing) if len(songs) == 1 else None
+            frame_note = f"，{fr.summary()}" if (fr is not None and not fr.is_default) else ""
+            ready_one = songs[0].valid_preconverted(self.video_profile) if len(songs) == 1 else None
+            if ready_one is not None:
+                lines.append(
+                    f"✓ 已预转码实机成片（{ready_one.width}×{ready_one.height} M4V · {format_size(ready_one.size_bytes)}），"
+                    "导入时将直接写入 iPod 无需重转。"
+                )
+            elif vinfo and self.video_profile:
                 action = "直传" if songs[0].mode == "video-copy" else f"适配屏幕 {self.video_profile.screen_width}×{self.video_profile.screen_height} M4V"
-                lines.append(f"视频 {vinfo.width}×{vinfo.height}（{action}{sub_note}）。")
+                lines.append(f"视频 {vinfo.width}×{vinfo.height}（{action}{frame_note}{sub_note}）。")
             elif self.video_profile:
-                lines.append(f"视频将适配屏幕 {self.video_profile.screen_width}×{self.video_profile.screen_height} M4V{sub_note}。")
+                ready_n = sum(1 for s in songs if s.is_video and s.valid_preconverted(self.video_profile) is not None)
+                if ready_n:
+                    lines.append(f"已选视频中有 {ready_n} 部已预转码成片，其余将适配屏幕 {self.video_profile.screen_width}×{self.video_profile.screen_height} M4V{sub_note}。")
+                else:
+                    lines.append(f"视频将适配屏幕 {self.video_profile.screen_width}×{self.video_profile.screen_height} M4V{frame_note}{sub_note}。")
         if any(s.is_podcast for s in songs):
             lines.append("作为播客导入：开启断点续播、随机播歌自动跳过，并进入原厂「播客」菜单。")
         if any(s.is_audiobook for s in songs):
@@ -837,13 +890,32 @@ class ImportDialog(tk.Toplevel):
             song = self.rows[p]
             if not song.is_video:
                 continue
-            # Attaching a subtitle requires burning via video-fit.
-            mode = "video-fit" if subtitle_path is not None else song.mode
-            choices = ("video-fit",) if subtitle_path is not None else song.choices
+            mode, choices = self._video_mode_for(song, subtitle=subtitle_path, framing=song.video_framing)
             self.rows[p] = replace(song, subtitle=subtitle_path, mode=mode, choices=choices,
-                                   subtitle_font=self.subtitle_font, subtitle_size=self.subtitle_size)
+                                   subtitle_font=self.subtitle_font, subtitle_size=self.subtitle_size,
+                                   preconverted=None)
             self._row(self.rows[p])
         self._video_key = None
+        self._selection()
+
+    def change_video_fit(self, _=None):
+        chosen = next((k for k, v in VIDEO_FIT_MODES.items() if v == self.video_fit_box.get()), None)
+        if not chosen:
+            return
+        self.video_fit = chosen
+        if self.on_video_fit is not None:
+            self.on_video_fit(chosen)
+        new_framing = VideoFraming(fit=chosen)
+        for p in self.selected_paths:
+            song = self.rows[p]
+            if not song.is_video:
+                continue
+            mode, choices = self._video_mode_for(song, subtitle=song.subtitle, framing=new_framing)
+            self.rows[p] = replace(song, video_framing=new_framing, mode=mode, choices=choices, preconverted=None)
+            self._row(self.rows[p])
+        if self._playing_video and self._video_key in self.rows:
+            self._start_inline_video(self.rows[self._video_key], self._video_ts)
+        self._video_framing_shown = None
         self._selection()
 
     def change_subtitle_font(self, _=None):
@@ -863,10 +935,13 @@ class ImportDialog(tk.Toplevel):
         self.subtitle_font = key
         for p in self.selected_paths:
             if self.rows[p].is_video:
-                self.rows[p] = replace(self.rows[p], subtitle_font=key)
+                self.rows[p] = replace(self.rows[p], subtitle_font=key, preconverted=None)
+                self._row(self.rows[p])
         if self.on_subtitle_style:
             self.on_subtitle_style(self.subtitle_font, self.subtitle_size)
+        self._video_framing_shown = None
         self._ensure_subtitle_visible_on_preview()
+        self._hint([self.rows[p] for p in self.selected_paths])
 
     def change_subtitle_size(self, _=None):
         chosen = self.sub_size_box.get()
@@ -876,10 +951,19 @@ class ImportDialog(tk.Toplevel):
         self.subtitle_size = key
         for p in self.selected_paths:
             if self.rows[p].is_video:
-                self.rows[p] = replace(self.rows[p], subtitle_size=key)
+                self.rows[p] = replace(self.rows[p], subtitle_size=key, preconverted=None)
+                self._row(self.rows[p])
         if self.on_subtitle_style:
             self.on_subtitle_style(self.subtitle_font, self.subtitle_size)
+        self._video_framing_shown = None
         self._ensure_subtitle_visible_on_preview()
+        self._hint([self.rows[p] for p in self.selected_paths])
+
+    def _inline_video_source(self, song):
+        ready = song.valid_preconverted(self.video_profile) if song is not None else None
+        if ready is not None:
+            return ready.path, DEFAULT_VIDEO_FRAMING, False
+        return song.path, normalize_video_framing(song.video_framing), True
 
     def _ensure_subtitle_visible_on_preview(self):
         if self._video_cues and not self._playing_video and not active_subtitle_lines(self._video_cues, self._video_ts):
@@ -889,7 +973,8 @@ class ImportDialog(tk.Toplevel):
                 self._video_ts = ts
                 self.video_pos_var.set(ts)
                 self.video_time_lbl.configure(text=f"{format_clock(ts)} / {format_clock(self._video_duration)}")
-                self._load_video_frame_at(song.path, ts)
+                src_path, eff_fr, _ = self._inline_video_source(song)
+                self._load_video_frame_at(src_path, ts, eff_fr)
                 return
         self._redraw_video_frame()
 
@@ -909,6 +994,7 @@ class ImportDialog(tk.Toplevel):
         if len(songs) != 1:
             self._stop_playback()
             self._video_key = None
+            self._video_framing_shown = None
             self._video_base_frame = None
             self._video_cues = ()
             self.video_preview_image = None
@@ -935,9 +1021,12 @@ class ImportDialog(tk.Toplevel):
         self._video_duration = duration
         self.video_slider.configure(to=max(0.1, duration))
 
+        src_path, eff_fr, _ = self._inline_video_source(song)
+        shown_sig = (src_path, eff_fr)
         if self._video_key != song.key:
             self._stop_playback()
             self._video_key = song.key
+            self._video_framing_shown = shown_sig
             # Jump to the first subtitle cue midpoint when present so the user sees subtitle styling immediately!
             if cues:
                 initial_ts = min(duration, (cues[0][0] + cues[0][1]) / 2.0)
@@ -946,13 +1035,17 @@ class ImportDialog(tk.Toplevel):
             self._video_ts = initial_ts
             self.video_pos_var.set(initial_ts)
             self.video_time_lbl.configure(text=f"{format_clock(initial_ts)} / {format_clock(duration)}")
-            self._load_video_frame_at(song.path, initial_ts)
+            self._load_video_frame_at(src_path, initial_ts, eff_fr)
+        elif self._video_framing_shown != shown_sig:
+            self._video_framing_shown = shown_sig
+            if not self._playing_video:
+                self._load_video_frame_at(src_path, self._video_ts, eff_fr)
         else:
             self._redraw_video_frame()
 
-    def _load_video_frame_at(self, path, ts):
+    def _load_video_frame_at(self, path, ts, framing=None):
         try:
-            self._video_base_frame = extract_screen_frame(path, self.video_profile, ts)
+            self._video_base_frame = extract_screen_frame(path, self.video_profile, ts, framing=framing)
         except Exception:
             self._video_base_frame = None
         self._redraw_video_frame()
@@ -969,10 +1062,8 @@ class ImportDialog(tk.Toplevel):
         song = self.rows.get(self._video_key)
         s_font = song.subtitle_font if song else self.subtitle_font
         s_size = song.subtitle_size if song else self.subtitle_size
-        lines = active_subtitle_lines(self._video_cues, pos)
-        if not lines and self._video_cues and not self._playing_video and pos == self._video_ts:
-            # Keep the sample cue visible while paused if user hasn't scrubbed into a silent gap.
-            pass
+        overlay_sub = True if song is None else (song.valid_preconverted(self.video_profile) is None)
+        lines = active_subtitle_lines(self._video_cues, pos) if overlay_sub else ()
         composed = composite_subtitle(img, lines, subtitle_font=s_font, subtitle_size=s_size) if lines else img.copy()
         self.video_preview_image = composed
         if (composed.width, composed.height) == (self.video_box_w, self.video_box_h):
@@ -1002,17 +1093,46 @@ class ImportDialog(tk.Toplevel):
         if self._playing_video:
             self._start_inline_video(song, ts)
         else:
-            self._load_video_frame_at(song.path, ts)
+            src_path, eff_fr, _ = self._inline_video_source(song)
+            self._load_video_frame_at(src_path, ts, eff_fr)
 
-    def open_video_popout(self):
-        song = self.rows.get(self._video_key)
+    def open_video_popout(self, *, start_view="screen"):
+        key = self._video_key
+        song = self.rows.get(key)
         if song is None or not song.is_video:
             return
         self._stop_playback(keep_video_wav=True)
         self.video_play_btn.configure(text="▶ 试看")
+
+        def apply_framing(new_framing, new_preconverted=None):
+            cur = self.rows.get(key)
+            if cur is None:
+                return
+            norm = normalize_video_framing(new_framing)
+            mode, choices = self._video_mode_for(cur, subtitle=cur.subtitle, framing=norm)
+            self.rows[key] = replace(cur, video_framing=norm, preconverted=new_preconverted,
+                                     mode=mode, choices=choices)
+            self._row(self.rows[key])
+            self._video_framing_shown = None
+            self._selection()
+
+        def set_frame_cover(jpeg_bytes, ts):
+            cur = self.rows.get(key)
+            if cur is None:
+                return
+            try:
+                cover = Cover.from_bytes(jpeg_bytes, f"视频截帧 · {format_clock(ts)}")
+            except (OSError, ValueError, Image.DecompressionBombError):
+                return
+            self.rows[key] = replace(cur, cover=cover)
+            self._ready()
+
         VideoPreviewDialog(
             self, path=song.path, title=song.title, profile=self.video_profile,
             subtitle_path=song.subtitle, subtitle_font=song.subtitle_font, subtitle_size=song.subtitle_size,
+            framing=song.video_framing, preconverted=song.valid_preconverted(self.video_profile),
+            initial_pos=self._video_ts,
+            on_apply=apply_framing, on_set_cover=set_frame_cover, start_view=start_view,
         )
 
     def toggle_video_preview(self):
@@ -1022,13 +1142,16 @@ class ImportDialog(tk.Toplevel):
         if self._playing_video:
             self._stop_playback(keep_video_wav=True)
             self.video_play_btn.configure(text="▶ 试看")
-            self._load_video_frame_at(song.path, self._video_ts)
+            src_path, eff_fr, _ = self._inline_video_source(song)
+            self._load_video_frame_at(src_path, self._video_ts, eff_fr)
             return
         start = 0.0 if (self._video_duration > 0 and self._video_ts >= self._video_duration - 0.25) else self._video_ts
         self._start_inline_video(song, start)
 
     def _start_inline_video(self, song, start_s):
-        self._stop_playback(keep_video_wav=(self._video_wav_key == song.key))
+        src_path, eff_fr, _ = self._inline_video_source(song)
+        wav_key = (song.key, src_path)
+        self._stop_playback(keep_video_wav=(self._video_wav_key == wav_key))
         self._playing_key = song.key
         self._playing_video = True
         self._video_ts = start_s
@@ -1038,8 +1161,9 @@ class ImportDialog(tk.Toplevel):
         scr_w = self.video_profile.screen_width if self.video_profile else CLASSIC_VIDEO.screen_width
         scr_h = self.video_profile.screen_height if self.video_profile else CLASSIC_VIDEO.screen_height
         has_audio = bool(song.video_info and song.video_info.has_audio)
-        if has_audio and self._video_wav_key == song.key and self._video_wav and self._video_wav.is_file():
-            self._video_streamer = VideoFrameStreamer(song.path, scr_w, scr_h, start_s=start_s, fps=15)
+        if has_audio and self._video_wav_key == wav_key and self._video_wav and self._video_wav.is_file():
+            self._video_streamer = VideoFrameStreamer(src_path, scr_w, scr_h, start_s=start_s, fps=15,
+                                                      framing=eff_fr)
             try:
                 self._player.load_wav(self._video_wav, duration_ms=int(self._video_duration * 1000),
                                       start_ms=int(start_s * 1000), autoplay=True)
@@ -1055,14 +1179,15 @@ class ImportDialog(tk.Toplevel):
             wav_path = Path(tmp.name) / "v.wav"
             def worker():
                 try:
-                    if decode_audio_wav(song.path, wav_path, cancelled=cancel.is_set) and not cancel.is_set():
-                        q.put(("video_wav", gen, song.key, wav_path, start_s))
+                    if decode_audio_wav(src_path, wav_path, cancelled=cancel.is_set) and not cancel.is_set():
+                        q.put(("video_wav", gen, song.key, src_path, wav_path, start_s))
                 except Exception:
                     if not cancel.is_set():
-                        q.put(("video_wav_fail", gen, song.key, start_s))
+                        q.put(("video_wav_fail", gen, song.key, src_path, start_s))
             Thread(target=worker, daemon=True).start()
         else:
-            self._video_streamer = VideoFrameStreamer(song.path, scr_w, scr_h, start_s=start_s, fps=15)
+            self._video_streamer = VideoFrameStreamer(src_path, scr_w, scr_h, start_s=start_s, fps=15,
+                                                      framing=eff_fr)
         self._ensure_play_timer()
 
     def toggle_audition(self):
@@ -1136,30 +1261,34 @@ class ImportDialog(tk.Toplevel):
                     self.audition_button.configure(state="normal", text="▶ 试听")
                     self.status.set(msg[2])
                 elif kind == "video_wav":
-                    _, _, key, wav_path, start_s = msg
+                    _, _, key, media_path, wav_path, start_s = msg
                     song = self.rows.get(key)
                     if self._playing_video and self._playing_key == key and song is not None:
+                        src_path, eff_fr, _ = self._inline_video_source(song)
                         self._video_wav = wav_path
-                        self._video_wav_key = key
+                        self._video_wav_key = (key, media_path)
                         scr_w = self.video_profile.screen_width if self.video_profile else CLASSIC_VIDEO.screen_width
                         scr_h = self.video_profile.screen_height if self.video_profile else CLASSIC_VIDEO.screen_height
                         self._video_play_start = start_s
                         self._video_play_wall = time.monotonic()
-                        self._video_streamer = VideoFrameStreamer(song.path, scr_w, scr_h, start_s=start_s, fps=15)
+                        self._video_streamer = VideoFrameStreamer(src_path, scr_w, scr_h, start_s=start_s, fps=15,
+                                                                  framing=eff_fr)
                         try:
                             self._player.load_wav(wav_path, duration_ms=int(self._video_duration * 1000),
                                                   start_ms=int(start_s * 1000), autoplay=True)
                         except Exception:
                             pass
                 elif kind == "video_wav_fail":
-                    _, _, key, start_s = msg
+                    _, _, key, _media_path, start_s = msg
                     song = self.rows.get(key)
                     if self._playing_video and self._playing_key == key and song is not None:
+                        src_path, eff_fr, _ = self._inline_video_source(song)
                         scr_w = self.video_profile.screen_width if self.video_profile else CLASSIC_VIDEO.screen_width
                         scr_h = self.video_profile.screen_height if self.video_profile else CLASSIC_VIDEO.screen_height
                         self._video_play_start = start_s
                         self._video_play_wall = time.monotonic()
-                        self._video_streamer = VideoFrameStreamer(song.path, scr_w, scr_h, start_s=start_s, fps=15)
+                        self._video_streamer = VideoFrameStreamer(src_path, scr_w, scr_h, start_s=start_s, fps=15,
+                                                                  framing=eff_fr)
         except Empty:
             pass
 

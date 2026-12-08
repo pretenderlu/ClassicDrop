@@ -21,8 +21,10 @@ from lyrics import (DEFAULT_LYRICS_MODE, find_sidecar_lyrics, mp3_needs_v23_lyri
 import system
 from audio_convert import (ASK_FORMAT, GENERIC_FOLDERS, READERS, _ape_pictures, exceeds_cd_alac, is_native_playable,
                            lossless_profile, needs_48k_alac, riff_tags, source_audio, source_tags, tag_text)
-from video_convert import (DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, VIDEO_EXTENSIONS, extract_video_frame,
-                           find_sidecar_subtitle, is_native_ipod_video, is_video_file, probe_video)
+from video_convert import (DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, DEFAULT_VIDEO_FRAMING,
+                           VIDEO_EXTENSIONS, PreconvertedVideo, VideoFraming, extract_video_frame,
+                           find_sidecar_subtitle, is_native_ipod_video, is_video_file, probe_video,
+                           video_transcode_signature)
 
 FIELDS = ("title", "artist", "album")
 PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
@@ -224,6 +226,8 @@ class ImportSong:
     subtitle: Path | None = None
     subtitle_font: str = DEFAULT_SUBTITLE_FONT
     subtitle_size: str = DEFAULT_SUBTITLE_SIZE
+    video_framing: VideoFraming = DEFAULT_VIDEO_FRAMING
+    preconverted: PreconvertedVideo | None = None
     video_info: object = None
     lyrics: str = ""
     original_lyrics: str = ""
@@ -241,6 +245,20 @@ class ImportSong:
     @property
     def is_audiobook(self):
         return self.media_kind == "audiobook"
+
+    def valid_preconverted(self, video_profile):
+        """Return the preconverted M4V only when it still matches the source, profile, framing and subtitle."""
+        pre = self.preconverted
+        if not self.is_video or pre is None or video_profile is None:
+            return None
+        if not pre.path.is_file():
+            return None
+        expected = video_transcode_signature(
+            self.path, video_profile, framing=self.video_framing,
+            subtitle_path=self.subtitle, subtitle_font=self.subtitle_font,
+            subtitle_size=self.subtitle_size,
+        )
+        return pre if pre.signature == expected else None
 
     @property
     def key(self):

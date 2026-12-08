@@ -17,7 +17,7 @@ import encoders
 from lyrics import (DEFAULT_LYRICS_MODE, find_sidecar_lyrics, mp3_needs_v23_lyrics, normalize_newlines,
                     read_embedded_lyrics, resolve_lyrics, supports_embedded_lyrics, write_embedded_lyrics)
 import system
-from video_convert import VIDEO_MODE_LABELS, convert_video, is_video_file
+from video_convert import VIDEO_MODE_LABELS, convert_video, is_video_file, write_video_tags
 from mutagen.aiff import AIFF
 from mutagen.dsdiff import DSDIFF, DSDIFFFile
 from mutagen.dsf import DSF, DSFFile
@@ -925,21 +925,33 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                 stamp = source.stat()
                 if mode in ("video-fit", "video-copy") or is_video_file(source):
                     dest = Path(folder) / f"{index}.m4v"
-                    subtitle = getattr(song, "subtitle", None) if song else None
-                    sub_font = getattr(song, "subtitle_font", "auto") if song else "auto"
-                    sub_size = getattr(song, "subtitle_size", "medium") if song else "medium"
-                    if mode == "video-copy" and not subtitle:
-                        prefix = f"正在准备视频 {index}/{total} · {label_name}"
-                    elif subtitle:
-                        prefix = f"正在转码并烧录字幕 {index}/{total} · {label_name}"
+                    ready = song.valid_preconverted(video_profile) if (song is not None and video_profile is not None) else None
+                    if ready is not None:
+                        report(f"正在复用已预转码视频 {index}/{total} · {label_name}")
+                        shutil.copyfile(ready.path, dest)
+                        write_video_tags(dest, song=song, info=getattr(song, "video_info", None))
+                        diagnostics.log.info("复用已预转码 iPod 视频：%s（%.1f MB）",
+                                             source.name, ready.size_bytes / (1024 * 1024))
                     else:
-                        prefix = f"正在转码视频 {index}/{total} · {label_name}"
-                    report(prefix)
-                    convert_video(source, dest, video_profile,
-                                  mode=mode if mode in ("video-fit", "video-copy") else "video-fit",
-                                  song=song, subtitle_path=subtitle,
-                                  subtitle_font=sub_font, subtitle_size=sub_size,
-                                  report=lambda pct, p=prefix: report(f"{p} · {pct}%"))
+                        subtitle = getattr(song, "subtitle", None) if song else None
+                        sub_font = getattr(song, "subtitle_font", "auto") if song else "auto"
+                        sub_size = getattr(song, "subtitle_size", "medium") if song else "medium"
+                        framing = getattr(song, "video_framing", None) if song else None
+                        needs_reencode = bool(subtitle) or (framing is not None and not framing.is_default)
+                        eff_mode = "video-fit" if needs_reencode else (mode if mode in ("video-fit", "video-copy") else "video-fit")
+                        if eff_mode == "video-copy":
+                            prefix = f"正在准备视频 {index}/{total} · {label_name}"
+                        elif subtitle:
+                            prefix = f"正在转码并烧录字幕 {index}/{total} · {label_name}"
+                        else:
+                            prefix = f"正在转码视频 {index}/{total} · {label_name}"
+                        report(prefix)
+                        convert_video(source, dest, video_profile,
+                                      mode=eff_mode,
+                                      song=song, subtitle_path=subtitle,
+                                      subtitle_font=sub_font, subtitle_size=sub_size,
+                                      framing=framing,
+                                      report=lambda pct, p=prefix: report(f"{p} · {pct}%"))
                 elif mode == "copy":
                     if cue is not None:
                         raise ValueError("CUE 分轨必须转换后传入。")

@@ -47,7 +47,8 @@ from transfer import (MANUAL_BACKUP_KEEP, STAGE, apply_device_covers, backup_sum
                       scan_device_lyrics, transfer, transfer_with_duplicates, update_device_lyrics)
 from updates import PROJECT_URL, Release, check_for_updates, download_update, issue_url, plain_notes, release_history, version_key
 from version import __version__
-from video_convert import CLASSIC_VIDEO, DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, SUBTITLE_SIZES
+from video_convert import (CLASSIC_VIDEO, DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE,
+                           DEFAULT_VIDEO_FIT, SUBTITLE_SIZES, VIDEO_FIT_MODES, cleanup_video_cache)
 import cpuarch
 import system
 
@@ -125,6 +126,7 @@ class App(RatingMixin):
                          if isinstance(saved.get("subtitle_font"), str) and saved.get("subtitle_font")
                          else DEFAULT_SUBTITLE_FONT)
         subtitle_size = saved.get("subtitle_size") if saved.get("subtitle_size") in SUBTITLE_SIZES else DEFAULT_SUBTITLE_SIZE
+        video_fit = saved.get("video_fit") if saved.get("video_fit") in VIDEO_FIT_MODES else DEFAULT_VIDEO_FIT
         confirmed = saved.get("confirmed_unverified")
         confirmed_unverified = set(x for x in confirmed if isinstance(x, str)) if isinstance(confirmed, list) else set()
         px = self.px = theme.scaler(window)
@@ -138,6 +140,8 @@ class App(RatingMixin):
                 window.iconbitmap(default=str(BASE / "ClassicDrop.ico"))
             theme.ICON = BASE / "ClassicDrop.ico"
         window.option_add("*Font", (theme.FONT, 10))
+        if settings:
+            cleanup_video_cache()
         self.device = None
         self.photo_lib = None
         self.pending = {}
@@ -152,6 +156,7 @@ class App(RatingMixin):
         self.lyrics_mode = lyrics_mode
         self.subtitle_font = subtitle_font
         self.subtitle_size = subtitle_size
+        self.video_fit = video_fit
         self.confirmed_unverified = confirmed_unverified
         self.audio_player = AudioPlayer()
         self._play_cancel = Event()
@@ -807,6 +812,7 @@ class App(RatingMixin):
                                 "lossless_mode": self.lossless_mode,
                                 "duplicate_mode": self.duplicate_mode, "lyrics_mode": self.lyrics_mode,
                                 "subtitle_font": self.subtitle_font, "subtitle_size": self.subtitle_size,
+                                "video_fit": self.video_fit,
                                 "confirmed_unverified": sorted(self.confirmed_unverified)}),
                     encoding="utf8")
             except OSError:
@@ -821,6 +827,12 @@ class App(RatingMixin):
             return
         self.subtitle_font = font
         self.subtitle_size = size
+        self._remember()
+
+    def set_video_fit(self, mode, *, from_dialog=False):
+        if mode == self.video_fit or mode not in VIDEO_FIT_MODES or self.busy or (not from_dialog and _disabled(self.window)):
+            return
+        self.video_fit = mode
         self._remember()
 
     def set_cover_mode(self, mode, *, from_dialog=False):
@@ -1601,6 +1613,8 @@ class App(RatingMixin):
                          subtitle_font=self.subtitle_font,
                          subtitle_size=self.subtitle_size,
                          on_subtitle_style=lambda f, s: self.set_subtitle_style(f, s, from_dialog=True),
+                         video_fit=self.video_fit,
+                         on_video_fit=lambda mode: self.set_video_fit(mode, from_dialog=True),
                          lyrics_mode=self.lyrics_mode,
                          on_lyrics_mode=lambda mode: self.set_lyrics_mode(mode, from_dialog=True),
                          supports_lyrics=getattr(dev, "supports_lyrics", True) if dev else True,
@@ -1610,15 +1624,21 @@ class App(RatingMixin):
             system.WINDOWS and self.window.attributes("-disabled", False)
             raise
 
+    def _prune_video_cache(self):
+        keep = [s.preconverted.path for s in self.pending.values() if getattr(s, "preconverted", None) is not None]
+        cleanup_video_cache(keep)
+
     def _finish_preview(self, initial, result):
         system.WINDOWS and self.window.attributes("-disabled", False)
         if result is None:
+            self._prune_video_cache()
             return
         batch, target, direct = result
         for song in initial:
             if song.key not in batch:
                 self.pending.pop(song.key, None)
         self.pending.update(batch)
+        self._prune_video_cache()
         previous_target = self.queue_target
         if batch:
             self.queue_target = target
@@ -1644,6 +1664,7 @@ class App(RatingMixin):
         selected = set(self.selected())
         for path in selected:
             self.pending.pop(path)
+        self._prune_video_cache()
         if not self.pending and isinstance(self.queue_target, NewPlaylist):
             self.queue_target = None
         self.render()
@@ -1719,6 +1740,7 @@ class App(RatingMixin):
             for path in reviewed:
                 if path not in failed_keys:
                     self.pending.pop(path, None)
+            self._prune_video_cache()
             self.search.set("")
             if added == 0 and replaced == 0 and backup is None:
                 unit_dup = {"video": "部重复视频", "podcast": "期重复播客", "mixed": "项重复内容"}.get(bkind, "首重复歌曲")
@@ -2840,11 +2862,15 @@ class App(RatingMixin):
                 self.status.set("找不到本地文件，无法试听/试看。")
                 return
             if song.is_video:
+                profile = getattr(self.device, "video_profile", None) or CLASSIC_VIDEO
+                ready = song.valid_preconverted(profile)
                 self._open_video_preview(
                     song.path, song.title,
                     subtitle_path=song.subtitle,
                     subtitle_font=song.subtitle_font,
                     subtitle_size=song.subtitle_size,
+                    framing=song.video_framing,
+                    preconverted=ready,
                 )
                 return
             key = ("queue", song.key)
@@ -2881,12 +2907,14 @@ class App(RatingMixin):
         self._start_audio_playback(src, label, key=key, duration_ms=getattr(item, "length_ms", 0))
 
     def _open_video_preview(self, path, title, *, subtitle_path=None,
-                            subtitle_font=DEFAULT_SUBTITLE_FONT, subtitle_size=DEFAULT_SUBTITLE_SIZE):
+                            subtitle_font=DEFAULT_SUBTITLE_FONT, subtitle_size=DEFAULT_SUBTITLE_SIZE,
+                            framing=None, preconverted=None):
         self.stop_playback()
         profile = getattr(self.device, "video_profile", None) or CLASSIC_VIDEO
         self._video_dialog = VideoPreviewDialog(
             self.window, path=path, title=title, profile=profile,
             subtitle_path=subtitle_path, subtitle_font=subtitle_font, subtitle_size=subtitle_size,
+            framing=framing, preconverted=preconverted,
         )
 
     def _start_audio_playback(self, path, title, *, key, start_s=0.0, duration_s=None, duration_ms=0):
@@ -3035,6 +3063,7 @@ class App(RatingMixin):
             self.status.set("当前操作正在进行，结束后即可关闭窗口。")
         else:
             self.stop_playback()
+            cleanup_video_cache()
             self._flush_ratings(self.window.destroy)
 
 

@@ -381,6 +381,250 @@ class VideoPodcastUITests(unittest.TestCase):
                 pf.remove_subscription(fake_show.feed_url, subs_file)
                 self.assertEqual(pf.load_subscriptions(subs_file), [])
 
+    def test_video_framing_fill_pan_rotate_black_bar_trim_and_passthrough_override(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            # 640x360 video: top/bottom 60px black bars; active 640x240 split into RED (left) & BLUE (right).
+            src = site / "split_bars.mp4"
+            subprocess.run([
+                get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=red:s=320x240:d=1.5:r=25",
+                "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=1.5:r=25",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5",
+                "-filter_complex", "[0:v][1:v]hstack=inputs=2,pad=640:360:0:60:black[v]",
+                "-map", "[v]", "-map", "2:a",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", str(src),
+            ], check=True)
+
+            # 1) Auto black-bar detection finds the top/bottom 60px bars accurately.
+            bars = vc.detect_video_black_bars(src)
+            self.assertIsNotNone(bars)
+            self.assertAlmostEqual(bars[1], 60 / 360, delta=0.03)
+            self.assertAlmostEqual(bars[3], 300 / 360, delta=0.03)
+
+            # 2) Fill + trim + pan_x=-1 keeps pure RED (left half) across the entire 320x240 iPod screen!
+            left_fr = vc.VideoFraming(fit="fill", pan_x=-1.0, trim=bars)
+            out_left = site / "left.m4v"
+            vc.convert_video(src, out_left, vc.CLASSIC_VIDEO, framing=left_fr)
+            frame_left = vc.extract_screen_frame(out_left, vc.CLASSIC_VIDEO, 0.5)
+            r, g, b = frame_left.getpixel((160, 120))
+            self.assertGreater(r, 180)
+            self.assertLess(b, 60)
+            # Top edge (formerly black bar!) is also pure red -> zero black bars!
+            rt, gt, bt = frame_left.getpixel((160, 10))
+            self.assertGreater(rt, 180)
+            self.assertLess(bt, 60)
+
+            # 3) Fill + trim + pan_x=+1 keeps pure BLUE (right half)!
+            right_fr = vc.VideoFraming(fit="fill", pan_x=1.0, trim=bars)
+            out_right = site / "right.m4v"
+            vc.convert_video(src, out_right, vc.CLASSIC_VIDEO, framing=right_fr)
+            frame_right = vc.extract_screen_frame(out_right, vc.CLASSIC_VIDEO, 0.5)
+            r, g, b = frame_right.getpixel((160, 120))
+            self.assertGreater(b, 180)
+            self.assertLess(r, 60)
+
+            # 4) Rotate 90 degrees + fill swaps left/right into top/bottom, and forces re-encode even on native M4V!
+            rot_fr = vc.VideoFraming(fit="fill", rotate=90)
+            out_rot = site / "rot.m4v"
+            vc.convert_video(out_left, out_rot, vc.CLASSIC_VIDEO, mode="video-copy", framing=rot_fr)
+            rot_info = vc.probe_video(out_rot)
+            self.assertEqual((rot_info.width, rot_info.height), (320, 240))
+            # Verify FFmpeg output matches Pillow memory preview closely.
+            raw = vc.extract_source_frame(src, 0.5)
+            pil_left = vc.render_framed_image(raw, 320, 240, framing=left_fr)
+            pr, pg, pb = pil_left.getpixel((160, 120))
+            self.assertGreater(pr, 180)
+            self.assertLess(pb, 60)
+            # Crop overlay renders dimmed frame + valid meta for mouse dragging.
+            overlay, meta = vc.render_crop_overlay(raw, 560, 360, 320, 240, left_fr)
+            self.assertEqual(overlay.size, (560, 360))
+            self.assertGreater(meta["geometry"]["slack"][0], 100)
+
+    def test_video_preview_dialog_crop_rotate_trim_cover_and_import_dialog_sync(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            settings_path = site / "settings.json"
+            src = site / "movie.mp4"
+            subprocess.run([
+                get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=green:s=640x240:d=1.5:r=25",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5",
+                "-vf", "pad=640:360:0:60:black",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", str(src),
+            ], check=True)
+
+            window = self.make_window()
+            ui = app.App(window, settings=settings_path)
+            window.geometry("960x620+28000+28000")
+            window.update()
+
+            dlg = None
+            vprev = None
+            try:
+                ui.add_files([src])
+                dlg = self.wait_until(window, lambda: next(
+                    (w for w in window.winfo_children()
+                     if isinstance(w, app.ImportDialog) and len(w.rows) == 1 and not w.scanning), None))
+                # Quick dropdown switches to fill and persists video_fit to settings.json!
+                dlg.video_fit_box.set(vc.VIDEO_FIT_MODES["fill"])
+                dlg.video_fit_box.event_generate("<<ComboboxSelected>>")
+                window.update()
+                self.assertEqual(dlg.rows[src].video_framing.fit, "fill")
+                self.assertEqual(ui.video_fit, "fill")
+                self.assertEqual(app.json.loads(settings_path.read_text(encoding="utf8"))["video_fit"], "fill")
+
+                # Open crop studio from ImportDialog ("裁切构图…").
+                dlg.video_crop_btn.invoke()
+                vprev = self.wait_until(window, lambda: next(
+                    (w for w in dlg.winfo_children() if isinstance(w, app.VideoPreviewDialog)), None))
+                self.assertTrue(vprev.editable)
+                self.assertEqual(vprev.view_mode, "crop")
+                self.assertIsNotNone(vprev._source_frame)
+
+                # Auto-detect black bars in background worker.
+                vprev.auto_trim_btn.invoke()
+                self.wait_until(window, lambda: not vprev._trim_busy and vprev.framing.trim is not None)
+                self.assertIsNotNone(vprev.framing.trim)
+
+                # Zoom, pan, switch view, capture current frame as video cover, then apply framing!
+                vprev._step_zoom(0.24)
+                self.assertGreater(vprev.framing.zoom, 1.2)
+                vprev.set_view_mode("screen")
+                self.assertEqual(vprev.view_mode, "screen")
+                vprev.capture_as_cover()
+                self.assertIsNotNone(dlg.rows[src].cover)
+                self.assertIn("视频截帧", dlg.rows[src].cover.label)
+
+                vprev.rotate_by(90)
+                self.assertEqual(vprev.framing.rotate, 90)
+                # Secondary button ("仅保存构图") saves framing without preconverting.
+                self.assertEqual(vprev.save_only_btn["text"], "仅保存构图")
+                self.assertEqual(vprev.primary_btn["text"], "开始转码成片")
+                vprev.save_only_btn.invoke()
+                self.wait_until(window, lambda: not vprev.winfo_exists())
+
+                applied = dlg.rows[src].video_framing
+                self.assertEqual((applied.fit, applied.rotate), ("fill", 90))
+                self.assertGreater(applied.zoom, 1.2)
+                self.assertIsNone(dlg.rows[src].preconverted)
+                self.assertEqual(dlg.video_fit_box.get(), "自定义裁切")
+            finally:
+                if vprev is not None and vprev.winfo_exists():
+                    vprev.close()
+                if dlg is not None and dlg.winfo_exists():
+                    dlg.cancel()
+
+    def test_video_preview_in_dialog_preconvert_verify_reuse_without_reencode_and_cleanup(self):
+        import audio_convert as ac
+
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            cache_dir = site / "VideoCache"
+            src = site / "wide_demo.mp4"
+            subprocess.run([
+                get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=red:s=320x240:d=1.5:r=25",
+                "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=1.5:r=25",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5",
+                "-filter_complex", "[0:v][1:v]hstack=inputs=2[v]",
+                "-map", "[v]", "-map", "2:a",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", str(src),
+            ], check=True)
+
+            # 1) Cancellation immediately aborts and leaves no partial file behind.
+            cancelled_dest = site / "cancelled.m4v"
+            with self.assertRaises(vc.VideoTranscodeCancelled):
+                vc.convert_video(src, cancelled_dest, vc.CLASSIC_VIDEO, cancelled=lambda: True)
+            self.assertFalse(cancelled_dest.exists())
+
+            # 2) Progress callback emits pct / elapsed / speed / bytes cleanly.
+            prog_events = []
+            direct_pre = vc.preconvert_video(
+                src, vc.CLASSIC_VIDEO, framing=vc.VideoFraming(fit="fill", pan_x=-1.0),
+                progress=prog_events.append, cache_dir=cache_dir,
+            )
+            self.assertTrue(direct_pre.path.is_file())
+            self.assertTrue(any(ev["pct"] == 100 for ev in prog_events))
+            vc.cleanup_video_cache(cache_dir=cache_dir)
+            self.assertFalse(direct_pre.path.exists())
+
+            # 3) Full UI loop: open studio -> preconvert -> verify output -> edit framing invalidates old ->
+            #    re-transcode -> confirm -> rename title (keeps cache!) -> transfer with ZERO re-encoding -> auto cleanup!
+            dev = mock_device(site / "classic", model="MC293")
+            window = self.make_window()
+            ui = app.App(window)
+            window.geometry("960x620+28000+28000")
+            ui.device = dev
+            ui.render()
+            window.update()
+
+            dlg = vprev = None
+            with patch.object(vc, "VIDEO_CACHE_DIR", cache_dir):
+                try:
+                    ui.add_files([src])
+                    dlg = self.wait_until(window, lambda: next(
+                        (w for w in window.winfo_children()
+                         if isinstance(w, app.ImportDialog) and len(w.rows) == 1 and not w.scanning), None))
+                    dlg.video_crop_btn.invoke()
+                    vprev = self.wait_until(window, lambda: next(
+                        (w for w in dlg.winfo_children() if isinstance(w, app.VideoPreviewDialog)), None))
+                    vprev.set_fit_mode("fill")
+                    self.assertEqual(vprev.primary_btn["text"], "开始转码成片")
+                    vprev.primary_btn.invoke()
+                    self.wait_until(window, lambda: not vprev.transcoding and vprev.preconverted is not None, timeout=30)
+                    first_out = vprev.preconverted.path
+                    self.assertTrue(first_out.is_file())
+                    self.assertEqual(vprev.view_mode, "output")
+                    self.assertTrue(vprev.ready_banner.winfo_manager())
+                    self.assertEqual(vprev.primary_btn["text"], "确认用于导入")
+                    self.assertEqual(vprev.save_only_btn["text"], "重新转码")
+
+                    # Adjusting framing invalidates and deletes the old unaccepted output file!
+                    vprev.rotate_by(90)
+                    self.assertIsNone(vprev.preconverted)
+                    self.assertFalse(first_out.exists())
+                    self.assertEqual(vprev.primary_btn["text"], "开始转码成片")
+
+                    # Preconvert again and accept for import.
+                    vprev.primary_btn.invoke()
+                    self.wait_until(window, lambda: not vprev.transcoding and vprev.preconverted is not None, timeout=30)
+                    accepted_out = vprev.preconverted.path
+                    vprev.primary_btn.invoke()
+                    self.wait_until(window, lambda: not vprev.winfo_exists())
+
+                    self.assertTrue(accepted_out.is_file())
+                    self.assertIsNotNone(dlg.rows[src].valid_preconverted(dev.video_profile))
+                    row_vals = dlg.tree.item(str(src), "values")
+                    self.assertIn("已预转码 M4V", row_vals[3])
+
+                    # Editing title does NOT invalidate the preconverted M4V!
+                    dlg.values["title"].set("验收后改名")
+                    window.update()
+                    self.assertIsNotNone(dlg.rows[src].valid_preconverted(dev.video_profile))
+
+                    # Transfer to mock iPod: assert audio_convert.convert_video is NEVER called!
+                    with patch.object(app, "BACKUPS", site / "backups"), \
+                         patch.object(ac, "convert_video", side_effect=AssertionError("Should reuse preconverted M4V!")), \
+                         patch.object(app.messagebox, "showerror") as show_err, \
+                         patch.object(app.messagebox, "showwarning") as show_warn:
+                        dlg.send_button.invoke()
+                        self.wait_until(window, lambda: not dlg.winfo_exists())
+                        self.wait_until(window, lambda: not ui.busy, timeout=30)
+                        show_err.assert_not_called()
+                        show_warn.assert_not_called()
+
+                    tracks = ui.device.library.snapshot.tracks
+                    self.assertEqual(len(tracks), 1)
+                    self.assertEqual(tracks[0].title, "验收后改名")
+                    # Post-transfer cache prune automatically cleaned up the temporary M4V!
+                    self.assertFalse(accepted_out.exists())
+                finally:
+                    if vprev is not None and vprev.winfo_exists():
+                        vprev.close()
+                    if dlg is not None and dlg.winfo_exists():
+                        dlg.cancel()
+
 
 if __name__ == "__main__":
     unittest.main()
