@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 import diagnostics
 from music_import import cover_size
 import system
+from progress import counted, percent
 import updates
 from version import __version__
 
@@ -385,10 +386,10 @@ def download_episode(episode, dest_dir, *, index=1, total=1, report=None, cancel
                         pct = min(100, int(written * 100 / expected))
                         if pct != last_mark and (pct == 100 or pct - last_mark >= 5):
                             last_mark = pct
-                            report(f"下载播客 {index}/{total} · {episode.title} · {pct}%")
+                            report(percent(f"下载播客 {index}/{total} · {episode.title} · {pct}%", pct))
                     elif written // (1024 * 1024) != last_mark:
                         last_mark = written // (1024 * 1024)
-                        report(f"下载播客 {index}/{total} · {episode.title}（{written / 2**20:.1f} MB）")
+                        report(counted(f"下载播客 {index}/{total} · {episode.title}（{written / 2**20:.1f} MB）", index, total))
     if not written:
         dest.unlink(missing_ok=True)
         raise ValueError(f"播客音频下载为空：{episode.title}")

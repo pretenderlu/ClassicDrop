@@ -12,6 +12,7 @@ from pathlib import Path
 import cpuarch
 import diagnostics
 import system
+from progress import counted
 cpuarch.import_wasmtime()
 from iPodDB.sidecars import (MAX_SIDECAR_BYTES, genius_playlist_number, is_playback_sidecar,
                              parse_itunes_stats, parse_play_counts_plist, remap_genius_playlist,
@@ -177,7 +178,7 @@ def quarantine(device, receipt, report):
         if _file_stamp(path) != stamp:
             raise ValueError(f"歌曲在操作期间已变化，请刷新后重试：{path.name}")
         if i % 100 == 0 or i + 1 == count:
-            report(f"准备删除 {i + 1}/{count} · {path.name}")
+            report(counted(f"准备删除 {i + 1}/{count} · {path.name}", i + 1, count))
         path.rename(slots / str(i))
     files = _sidecars(device)
     if GENIUS in receipt["sidecars"]:

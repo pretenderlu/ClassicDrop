@@ -1,8 +1,11 @@
-"""Read and edit a signed stock music database of an iPod classic, or a third or fourth generation nano."""
+"""Open the stock library of a non-iOS iPod and describe the edits to make to it.
+
+Covers the signed iTunesDB of the classic and nano 3-4, the unsigned one of earlier models, the compressed
+iTunesCDB with SQLite companions of nano 5-7, and the shuffle's iTunesSD. Writing is transfer.py's job.
+"""
 
 import base64
 import hashlib
-import os
 import plistlib
 import re
 import time
@@ -20,6 +23,7 @@ import cpuarch
 import diagnostics
 import shuffle_db
 import system
+from progress import check, counted
 cpuarch.import_wasmtime()  # under ARM64 emulation platform.machine() reports the host, not the x64 process
 
 from iPodDB.iTunesDB.cdb import is_iTunesCDB
@@ -84,7 +88,7 @@ def write_file(path, data):
     with path.open("xb") as stream:
         stream.write(data)
         stream.flush()
-        os.fsync(stream.fileno())
+        system.flush_to_disk(stream.fileno())
 
 
 def _guid(value):
@@ -950,7 +954,7 @@ def video_track(source, track_id, destination, size, *, song=None):
 
 
 def select_additions(device, files, report, *, reviewed_items=(), allow_duplicate_indices=frozenset(),
-                     failed_out=None, orig_keys=(), surviving_indices_out=None):
+                     failed_out=None, orig_keys=(), surviving_indices_out=None, cancelled=None):
     music = inside(device.root, MUSIC)
     folders = sorted(p.name for p in music.iterdir() if re.fullmatch(r"F\d\d", p.name, re.I) and p.is_dir()) if music.is_dir() else []
     folders = folders or ["F00"]
@@ -963,12 +967,13 @@ def select_additions(device, files, report, *, reviewed_items=(), allow_duplicat
     additions, track_ids, kept_indices = [], [], []
     skipped = 0
     for idx, file in enumerate(files, 1):
+        check(cancelled)
         song = reviewed_items[idx - 1] if idx - 1 < len(reviewed_items) else None
         orig_key = orig_keys[idx - 1] if idx - 1 < len(orig_keys) else file
         allow_dup = (idx - 1) in allow_duplicate_indices
         fallback_name = Path(file).name
         label = song.display_name if song else fallback_name
-        report(f"检查媒体 {idx}/{len(files)} · {label}")
+        report(counted(f"检查媒体 {idx}/{len(files)} · {label}", idx, len(files)))
         try:
             source = Path(file).resolve(strict=True)
             if source.suffix.lower() not in FORMATS or not source.is_file():
@@ -1175,10 +1180,6 @@ def without_tracks(snapshot, removed, *, music_only=True):
     return reconcile_genius_playlists(snapshot, desired)
 
 
-def without_music(snapshot, removed):
-    return without_tracks(snapshot, removed, music_only=True)
-
-
 def rename_device(snapshot, name):
     name = name.strip()
     if not name or len(name) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in name):
@@ -1226,8 +1227,35 @@ def _friendly_write_issues(issues):
     return "曲库未通过写入检查。\n" + ("\n".join(lines) if lines else "请点右下角「反馈」查看详细日志。")
 
 
+# What the engine is doing at each checkpoint of building a library, for the status bar.
+WRITE_PHASE_TEXT = {
+    "validation": "核对改动",
+    "resources": "整理媒体与歌词信息",
+    "reconciliation": "合并到原有曲库",
+    "artwork": "整理封面索引",
+    "serialization": "生成新曲库",
+    "signing": "为新曲库签名",
+    "verification": "重新读取并核对新曲库",
+}
+# From about here a save takes long enough to say so: about 10 s at 2,500 songs on a fast PC, 45 s at 10,000.
+LARGE_LIBRARY = 2000
+
+
+def _phase_reporter(report, track_count):
+    """A progress callback for the engine that names each checkpoint through report, or None without one."""
+    if report is None:
+        return None
+    note = (f"（曲库共 {track_count:,} 首，这一步可能要几十秒）" if track_count >= LARGE_LIBRARY else "")
+
+    def progress(phase):
+        text = WRITE_PHASE_TEXT.get(str(phase))
+        if text:
+            report(f"生成曲库 · {text}…{note}")
+    return progress
+
+
 def prepared_database(device, additions, desired=None, *, removed=frozenset(), delete_playlist_id=None,
-                      target=None, resources=None, lyrics_updates=()):
+                      target=None, resources=None, lyrics_updates=(), report=None):
     before = device.library.snapshot
     if desired is None:
         desired = replace(before, tracks=before.tracks + tuple(item.track for item in additions))
@@ -1271,7 +1299,8 @@ def prepared_database(device, additions, desired=None, *, removed=frozenset(), d
         if vmeta:
             res_updates["video_metadata"] = vmeta
     # Appending preserves positional sidecars. Deletion remaps them in the transaction.
-    result = device.library.prepare(plan, replace(resources or WriteResources(), **res_updates))
+    result = device.library.prepare(plan, replace(resources or WriteResources(), **res_updates),
+                                    progress=_phase_reporter(report, len(desired.tracks)))
     if result.prepared is None:
         diagnostics.log.warning("iPodDB 写入检查未通过：%s", "; ".join(i.message for i in result.issues))
         raise ValueError(_friendly_write_issues(result.issues))

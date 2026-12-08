@@ -1,14 +1,12 @@
 """Embedded iPod Photos workspace: albums list, responsive thumbnail grid, lightbox preview and drag-and-drop."""
 
 from datetime import datetime
-from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
 import tkinter as tk
 from tkinter import font as tkfont, ttk
 
 from PIL import Image, ImageOps, ImageTk
-from tkinterdnd2 import DND_FILES
 
 from cover_dialog import _bind_mousewheel, _fit_toplevel
 from iPodDB.library import PhotoAlbumKind, PhotoRepresentationKind

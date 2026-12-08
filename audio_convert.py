@@ -17,7 +17,9 @@ import encoders
 from lyrics import (DEFAULT_LYRICS_MODE, find_sidecar_lyrics, mp3_needs_v23_lyrics, normalize_newlines,
                     read_embedded_lyrics, resolve_lyrics, supports_embedded_lyrics, write_embedded_lyrics)
 import system
-from video_convert import VIDEO_MODE_LABELS, convert_video, is_video_file, write_video_tags
+from progress import Cancelled, check, counted, percent
+from video_convert import (VIDEO_MODE_LABELS, VideoTranscodeCancelled, convert_video, is_video_file,
+                           write_video_tags)
 from mutagen.aiff import AIFF
 from mutagen.dsdiff import DSDIFF, DSDIFFFile
 from mutagen.dsf import DSF, DSFFile
@@ -836,7 +838,8 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
 @contextmanager
 def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_alac=True, video_profile=None,
                    failed_out=None, surviving_indices_out=None,
-                   lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True):
+                   lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True, cancelled=None):
+    """cancelled (a callable) is checked between files and during a video transcode; Cancelled propagates."""
     files = tuple(p if isinstance(p, CueKey) else Path(p) for p in files)
     formats = dict(formats or {})
     reviewed = reviewed or {}
@@ -849,7 +852,9 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
         raise ValueError("所选传输格式与待传文件不一致。")
     live_pairs = []
     unreviewed_lyrics = {}  # item -> target_lyrics when an unreviewed copy-mode file needs a temp lyrics write
+    sidecar_index = {}  # one listing of sidecar lyrics per folder for the whole batch
     for idx, item in enumerate(files):
+        check(cancelled)
         song = reviewed.get(item)
         err_name = song.display_name if song else (item.name if isinstance(item, Path) else str(item))
         try:
@@ -874,13 +879,15 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                 if (supports_lyrics and formats.get(item, "copy") == "copy"
                         and supports_embedded_lyrics(item)):
                     emb_lyr = read_embedded_lyrics(item)
-                    side_lyr, _ = find_sidecar_lyrics(item)
+                    side_lyr, _ = find_sidecar_lyrics(item, index=sidecar_index)
                     raw_lyr = side_lyr or emb_lyr
                     target_lyr = resolve_lyrics(raw_lyr, lyrics_mode)
                     orig_lyr = normalize_newlines(emb_lyr).strip("\n")
                     if target_lyr != orig_lyr or (target_lyr and mp3_needs_v23_lyrics(item)):
                         unreviewed_lyrics[item] = target_lyr
             live_pairs.append((idx, item))
+        except Cancelled:
+            raise
         except Exception as exc:
             reason = diagnostics.friendly_error(exc)
             if failed_out is None:
@@ -909,6 +916,7 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
         kept_indices = []
         total = len(live_pairs)
         for index, (orig_idx, item) in enumerate(live_pairs, 1):
+            check(cancelled)
             mode = formats.get(item, "copy")
             song = reviewed.get(item)
             cue = song.cue if song else None
@@ -927,7 +935,7 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                     dest = Path(folder) / f"{index}.m4v"
                     ready = song.valid_preconverted(video_profile) if (song is not None and video_profile is not None) else None
                     if ready is not None:
-                        report(f"正在复用已预转码视频 {index}/{total} · {label_name}")
+                        report(counted(f"正在复用已预转码视频 {index}/{total} · {label_name}", index, total))
                         shutil.copyfile(ready.path, dest)
                         write_video_tags(dest, song=song, info=getattr(song, "video_info", None))
                         diagnostics.log.info("复用已预转码 iPod 视频：%s（%.1f MB）",
@@ -945,13 +953,13 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                             prefix = f"正在转码并烧录字幕 {index}/{total} · {label_name}"
                         else:
                             prefix = f"正在转码视频 {index}/{total} · {label_name}"
-                        report(prefix)
+                        report(counted(prefix, index, total))
                         convert_video(source, dest, video_profile,
                                       mode=eff_mode,
                                       song=song, subtitle_path=subtitle,
                                       subtitle_font=sub_font, subtitle_size=sub_size,
-                                      framing=framing,
-                                      report=lambda pct, p=prefix: report(f"{p} · {pct}%"))
+                                      framing=framing, cancelled=cancelled,
+                                      report=lambda pct, p=prefix: report(percent(f"{p} · {pct}%", pct)))
                 elif mode == "copy":
                     if cue is not None:
                         raise ValueError("CUE 分轨必须转换后传入。")
@@ -959,7 +967,7 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                     info_verb = ("播客信息" if (song and song.is_podcast)
                                  else "有声书信息" if (song and song.is_audiobook)
                                  else "歌词与歌曲信息")
-                    report(f"正在写入{info_verb} {index}/{total} · {label_name}")
+                    report(counted(f"正在写入{info_verb} {index}/{total} · {label_name}", index, total))
                     shutil.copyfile(source, dest)
                     if song:
                         song.write_tags(dest, False, lyrics_mode=lyrics_mode, supports_lyrics=supports_lyrics)
@@ -967,7 +975,7 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                         write_embedded_lyrics(dest, unreviewed_lyrics[item])
                 else:
                     dest = Path(folder) / f"{index}.m4a"
-                    report(f"正在转换 {index}/{total} · {label_name} → {LABELS.get(mode, mode)}")
+                    report(counted(f"正在转换 {index}/{total} · {label_name} → {LABELS.get(mode, mode)}", index, total))
                     _convert(source, mode, dest, song=song, cue=cue, allow_alac=allow_alac,
                              lyrics_mode=lyrics_mode, supports_lyrics=supports_lyrics)
                 if song:
@@ -978,6 +986,10 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                 os.utime(dest, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
                 output.append(dest)
                 kept_indices.append(orig_idx)
+            except (Cancelled, VideoTranscodeCancelled) as exc:
+                if dest is not None:
+                    dest.unlink(missing_ok=True)
+                raise Cancelled("已取消。") from exc
             except Exception as exc:
                 if dest is not None:
                     dest.unlink(missing_ok=True)

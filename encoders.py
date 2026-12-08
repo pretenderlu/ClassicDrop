@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 from imageio_ffmpeg import get_ffmpeg_exe
 
 import system
+from progress import share
 from version import __version__
 
 TOOLS = (Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).parent / "vendor") / "qaac"
@@ -217,7 +218,8 @@ def _download(url, destination, report):
                 mark = (done * 100 // total) if total else (done >> 20)
                 if mark != shown:
                     shown = mark
-                    report(f"正在下载 iTunes 安装包 {done / 2**20:.0f} MB" + (f" · {mark}%" if total else ""))
+                    report(share(f"正在下载 iTunes 安装包 {done / 2**20:.0f} MB" + (f" · {mark}%" if total else ""),
+                                 done, total))
     if total and done != total:
         raise ValueError("iTunes 安装包下载不完整，请重试。")
 
@@ -264,13 +266,13 @@ def install_apple(report):
         _slice_cab(installer, cab)
         extracted = temp / "ext"
         extracted.mkdir()
-        extract = Path(os.environ["SystemRoot"]) / "System32/extrac32.exe"
-        _run([extract, "/Y", "/L", extracted, cab, "iTunes64.msi"], "无法解压 iTunes 安装包。")
+        system32 = Path(os.environ["SystemRoot"]) / "System32"  # by full path, never whatever the folder holds
+        _run([system32 / "extrac32.exe", "/Y", "/L", extracted, cab, "iTunes64.msi"], "无法解压 iTunes 安装包。")
         msi = next(extracted.rglob("iTunes64.msi"), None)
         if not msi:
             raise ValueError("iTunes 安装包中没有找到 iTunes64.msi。")
         admin = temp / "admin"
-        _run(["msiexec", "/a", msi, "/qn", f"TARGETDIR={admin}"], "无法提取 iTunes 组件。")
+        _run([system32 / "msiexec.exe", "/a", msi, "/qn", f"TARGETDIR={admin}"], "无法提取 iTunes 组件。")
         folder = next((p.parent for p in admin.rglob("CoreAudioToolbox.dll")), None)
         if not folder:
             raise ValueError("提取结果中没有 CoreAudioToolbox.dll。")

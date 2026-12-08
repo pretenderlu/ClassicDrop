@@ -44,6 +44,15 @@ def _make_aac_file(path, *, title="第一章", artist="作者甲", album="三体
 
 
 class AudiobookTests(unittest.TestCase):
+    def test_messages_count_every_kind_of_batch_in_its_own_words(self):
+        # Audiobooks used to be reported as songs: the unit tables in app.py had no entry for them.
+        import app
+        self.assertEqual(set(app.BATCH_WORDS), {"music", "video", "podcast", "audiobook", "mixed"})
+        self.assertEqual([app._counted(kind, 3) for kind in ("music", "video", "podcast", "audiobook", "mixed")],
+                         ["3 首", "3 部视频", "3 期播客", "3 条有声书", "3 项"])
+        book = [type("Song", (), dict(is_video=False, is_podcast=False, is_audiobook=True))()]
+        self.assertEqual(app.BATCH_WORDS[app._media_batch_kind(book)], ("条", "有声书"))
+
     def test_m4b_auto_detection_and_classic_nano_shuffle_transfer(self):
         with TemporaryDirectory() as tmp:
             site = Path(tmp).resolve()

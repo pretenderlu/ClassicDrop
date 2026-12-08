@@ -288,6 +288,200 @@ class AudioPlayer:
         self._temp_dir = temp_dir
 
 
+AUDITION_CHUNK_S = 240.0  # four minutes of the 44.1 kHz stereo WAV is about 42 MB
+
+
+def _wav_seconds(path):
+    try:
+        with wave.open(str(path), "rb") as wav:
+            return wav.getnframes() / wav.getframerate() if wav.getframerate() else 0.0
+    except (OSError, EOFError, wave.Error):
+        return 0.0
+
+
+class ChunkedPlayback:
+    """Plays a long source through an AudioPlayer a few minutes at a time.
+
+    Decoding a whole one-hour podcast before the first sound meant a long wait and over 600 MB of WAV on disk.
+    Here the first chunk plays as soon as it is decoded, the following one is decoded in the background while
+    this one plays, and a seek outside what is decoded starts again from there.
+
+    The span is start_s for duration_s seconds of the file, or the rest of it. Positions are milliseconds from
+    the start of the span. Every method runs on the interface thread; tick() has to be called from its timer.
+    """
+
+    def __init__(self, player, source, *, start_s=0.0, duration_s=None, duration_ms=0, chunk_s=AUDITION_CHUNK_S):
+        self.player = player
+        self.source = Path(source)
+        self.base_s = max(0.0, float(start_s or 0.0))
+        self.limit_s = float(duration_s) if duration_s else None
+        self.total_ms = int(self.limit_s * 1000) if self.limit_s else int(duration_ms or 0)
+        self.chunk_s = float(chunk_s)
+        self.error = None
+        self.finished = False
+        self._dir = tempfile.TemporaryDirectory(prefix="ClassicDrop-play-")
+        player.set_temp_dir(self._dir)  # the player removes it when it stops for good
+        self._serial = 0
+        self._loaded = None  # (offset_s, wav_path, length_s, last) of the chunk in the player
+        self._job = None  # the decode whose chunk is loaded as soon as it is ready
+        self._next = None  # the following chunk, decoded ahead
+        self._hold = False  # paused while waiting for a chunk
+
+    def _decode(self, offset_s):
+        self._serial += 1
+        job = {"offset": offset_s, "path": Path(self._dir.name) / f"chunk-{self._serial}.wav",
+               "cancel": Event(), "done": Event(), "length": 0.0, "total": None, "error": None}
+        want = self.chunk_s
+        if self.limit_s is not None:
+            want = min(want, max(0.05, self.limit_s - offset_s))
+        probe = self.total_ms <= 0 and self.limit_s is None
+
+        def work():
+            try:
+                if probe:
+                    try:
+                        from audio_convert import source_audio
+                        job["total"] = float(source_audio(self.source).info.length)
+                    except Exception:  # only the slider's range depends on it
+                        job["total"] = None
+                ok = decode_audio_wav(self.source, job["path"], start_s=self.base_s + offset_s, duration_s=want,
+                                      cancelled=job["cancel"].is_set)
+                if ok:
+                    job["length"] = _wav_seconds(job["path"])
+                job["want"] = want
+            except Exception as exc:
+                job["error"] = diagnostics.friendly_error(exc)
+            finally:
+                job["done"].set()
+
+        job["thread"] = Thread(target=work, daemon=True)
+        job["thread"].start()
+        return job
+
+    def _drop(self, job):
+        if job is not None:
+            job["cancel"].set()
+
+    def start(self, at_ms=0, *, autoplay=True):
+        """Play from at_ms, decoding from there."""
+        self._drop(self._job)
+        self._drop(self._next)
+        self._next = None
+        self.finished = False
+        self.error = None
+        self._hold = not autoplay
+        if self._loaded is not None:
+            self.player.stop(keep_temp=True)
+            self._loaded = None
+        self._job = self._decode(max(0, at_ms) / 1000.0)
+
+    @property
+    def state(self):
+        """loading, playing, paused, ended or error."""
+        if self.error:
+            return "error"
+        if self.finished:
+            return "ended"
+        if self._job is not None or self._loaded is None:
+            return "loading"
+        st = self.player.state
+        return "loading" if st == "stopped" else st
+
+    @property
+    def ready(self):
+        """Whether any sound has been decoded yet."""
+        return self._loaded is not None or self.finished
+
+    @property
+    def position_ms(self):
+        if self.finished:
+            return self.duration_ms
+        if self._job is not None:
+            return int(self._job["offset"] * 1000)
+        if self._loaded is not None:
+            return int(self._loaded[0] * 1000) + self.player.position_ms
+        return 0
+
+    @property
+    def duration_ms(self):
+        return self.total_ms
+
+    @property
+    def wants_pause(self):
+        """Whether the listener paused: what a chunk that is still decoding will do once it is ready."""
+        return self._hold
+
+    def pause(self):
+        self._hold = True
+        if self.state == "playing":
+            self.player.pause()
+
+    def resume(self):
+        self._hold = False
+        if self.state == "paused":
+            self.player.resume()
+
+    def seek(self, ms):
+        ms = max(0, int(ms))
+        if self.total_ms:
+            ms = min(ms, max(0, self.total_ms - 50))
+        loaded = self._loaded
+        if (loaded is not None and self._job is None and not self.finished
+                and loaded[0] * 1000 <= ms < (loaded[0] + loaded[2]) * 1000 - 200):
+            self.player.seek(ms - int(loaded[0] * 1000))
+            return
+        self.start(ms, autoplay=self.finished or not self._hold)
+
+    def tick(self):
+        job = self._job
+        if job is not None and job["done"].is_set():
+            self._job = None
+            if job["cancel"].is_set():
+                return
+            if job["total"] and not self.total_ms:
+                self.total_ms = int(job["total"] * 1000)
+            if job["error"] or job["length"] <= 0:
+                self.error = job["error"] or "无法解码音频用于试听。"
+                return
+            last = job["length"] < job.get("want", self.chunk_s) - 0.25
+            if self.total_ms:
+                last = last or job["offset"] + job["length"] >= self.total_ms / 1000 - 0.25
+            if last and not self.total_ms:
+                self.total_ms = int((job["offset"] + job["length"]) * 1000)
+            try:
+                self.player.load_wav(job["path"], duration_ms=int(job["length"] * 1000), autoplay=not self._hold)
+            except Exception as exc:
+                self.error = str(exc)
+                return
+            if self._loaded is not None and self._loaded[1] != job["path"]:
+                self._loaded[1].unlink(missing_ok=True)
+            self._loaded = (job["offset"], job["path"], job["length"], last)
+            return
+        loaded = self._loaded
+        if loaded is None or self._job is not None or self.finished:
+            return
+        st = self.player.state
+        if st == "stopped":
+            if loaded[3]:
+                self.finished = True
+            elif self._next is not None:
+                self._job, self._next = self._next, None
+            else:
+                self._job = self._decode(loaded[0] + loaded[2])
+        elif st == "playing" and not loaded[3] and self._next is None and \
+                self.player.position_ms >= loaded[2] * 500:
+            self._next = self._decode(loaded[0] + loaded[2])
+
+    def close(self):
+        """Stop and let go of every decoder, so that nothing holds the source file afterwards."""
+        for job in (self._job, self._next):
+            if job is not None:
+                job["cancel"].set()
+                job["thread"].join(timeout=2)
+        self._job = self._next = self._loaded = None
+        self.player.stop()
+
+
 class VideoFrameStreamer:
     """Streams screen-sized RGB frames from FFmpeg starting at a given timestamp for smooth Tk preview playback."""
 
@@ -449,6 +643,7 @@ class VideoPreviewDialog(tk.Toplevel):
         self.autoplay_on_audio = (self.view_mode != "crop")
         self.decode_cancel = Event()
         self._audio_gen = 0
+        self._audio_job = None  # (file being decoded, its own cancel event, thread)
         self.transcoding = False
         self._transcode_cancel = Event()
         self._transcode_gen = 0
@@ -525,6 +720,7 @@ class VideoPreviewDialog(tk.Toplevel):
             self.zoom_scale = ttk.Scale(
                 row2, from_=vc.MIN_VIDEO_ZOOM, to=vc.MAX_VIDEO_ZOOM,
                 variable=self.zoom_var, orient="horizontal", command=self._on_zoom_slide,
+                style="Bar.Horizontal.TScale",
             )
             self.zoom_scale.grid(row=0, column=3, sticky="ew")
             self.zoom_lbl = tk.Label(row2, text="100%", width=5, bg=theme.BAR, fg=theme.NAVY, font=(theme.FONT, 9))
@@ -584,7 +780,7 @@ class VideoPreviewDialog(tk.Toplevel):
         self.play_btn.grid(row=0, column=0, padx=px(0, 10))
         self.pos_var = tk.DoubleVar(self, 0.0)
         self.slider = ttk.Scale(ctrl, from_=0.0, to=max(0.1, self.duration), variable=self.pos_var,
-                                orient="horizontal", command=self._on_slide)
+                                orient="horizontal", command=self._on_slide, style="Bar.Horizontal.TScale")
         self.slider.grid(row=0, column=1, sticky="ew")
         self.slider.bind("<ButtonPress-1>", self._drag_start)
         self.slider.bind("<ButtonRelease-1>", self._drag_end)
@@ -710,11 +906,21 @@ class VideoPreviewDialog(tk.Toplevel):
             return
         self.preconverted = None
         if old.path in self._owned_temp_files:
-            self._owned_temp_files.discard(old.path)
+            # Windows will not delete a file that is still being read. Two things may be reading this one: the
+            # frame stream while the finished video plays, and the decode of its sound track, which starts the
+            # moment transcoding ends.
+            if self.view_mode == "output":
+                self._stop_stream()
+            job = self._audio_job
+            if job is not None and job[0] == old.path:
+                job[1].set()
+                job[2].join(timeout=2)
+                self._audio_job = None
             try:
                 old.path.unlink(missing_ok=True)
+                self._owned_temp_files.discard(old.path)
             except OSError:
-                pass
+                pass  # still in use: it stays on the list that close() clears
         if self._output_wav_for == old.path:
             self._output_wav = None
             self._output_wav_for = None
@@ -1030,18 +1236,23 @@ class VideoPreviewDialog(tk.Toplevel):
         wav_path = Path(self._audio_temp_dir.name) / (f"out_{gen}.wav" if is_out else "src.wav")
         if self.autoplay_on_audio:
             self.status_lbl.configure(text="正在准备成片音轨…" if is_out else "正在准备试看音轨…")
-        cancel, msgs = self.decode_cancel, self.messages
+        closing, own, msgs = self.decode_cancel, Event(), self.messages
+
+        def cancelled():
+            return closing.is_set() or own.is_set()
 
         def worker():
             try:
-                ok = decode_audio_wav(media, wav_path, cancelled=cancel.is_set)
-                if ok and not cancel.is_set():
+                ok = decode_audio_wav(media, wav_path, cancelled=cancelled)
+                if ok and not cancelled():
                     msgs.put(("audio_ready", (gen, is_out, media, wav_path)))
             except Exception as exc:
-                if not cancel.is_set():
+                if not cancelled():
                     msgs.put(("audio_fail", (gen, str(exc))))
 
-        Thread(target=worker, daemon=True).start()
+        thread = Thread(target=worker, daemon=True)
+        self._audio_job = (media, own, thread)
+        thread.start()
 
     def _render_screen_frame(self, rgb_img, ts, *, overlay_subtitles=True):
         lines = vc.active_subtitle_lines(self.cues, ts) if overlay_subtitles else ()
@@ -1320,6 +1531,11 @@ class VideoPreviewDialog(tk.Toplevel):
     def close(self):
         self.decode_cancel.set()
         self._transcode_cancel.set()
+        job, self._audio_job = self._audio_job, None
+        if job is not None:
+            # The decoder may still hold the source, which can be a file on the iPod. Once the window is gone
+            # nothing should, or ejecting right afterwards finds the device in use.
+            job[2].join(timeout=2)
         if self.timer is not None:
             try:
                 self.after_cancel(self.timer)

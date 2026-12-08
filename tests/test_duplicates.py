@@ -15,7 +15,7 @@ from test_formats_playlists import write_wave
 sys.path.insert(0, str(ROOT))
 import app
 import duplicates as dup
-from library import Device, MUSIC, playlist_edit
+from library import Device
 from music_import import scan_inputs
 from transfer import transfer, transfer_with_duplicates
 

@@ -288,6 +288,58 @@ class Tier3ShuffleTests(unittest.TestCase):
         self.assertTrue((root / DB).is_file())
         self.assertEqual(len(shuffle_db.parse_itunessd((root / SD).read_bytes())), 3)
 
+    def test_shuffle_with_only_itunessd_settles_an_interrupted_batch(self):
+        root = self.site / "shuffle-sd"
+
+        def opened():
+            with patch.object(system, "volume_ids", return_value=(r"USB\VID_05AC&PID_1303\SHUF4",)):
+                return Device.open(root)
+
+        with patch.object(system, "volume_ids", return_value=(r"USB\VID_05AC&PID_1303\SHUF4",)):
+            transfer(make_shuffle_device(root, version=2), [FIXTURES / "tone.mp3"], self.backups)
+        (root / DB).unlink()  # only iTunesSD is left
+        dev = opened()
+        self.assertTrue(dev.synthesized_db)
+        kept = root / dev.library.snapshot.tracks[0].metadata.location
+        before_sd = (root / SD).read_bytes()
+
+        def abort(msg):
+            if msg == "提交曲库…":
+                raise SystemExit()
+
+        def interrupt_adding_a_song():
+            device = opened()
+            with self.assertRaises(SystemExit):
+                transfer(device, [FIXTURES / "aac.m4a"], self.backups, report=abort)
+            self.assertNotEqual((root / SD).read_bytes(), before_sd)  # the new iTunesSD is already in place
+            return device
+
+        def assert_settled():
+            self.assertFalse((root / STAGE).exists())
+            self.assertEqual((root / SD).read_bytes(), before_sd)
+            self.assertTrue(kept.is_file())
+            self.assertEqual(list((root / MUSIC).rglob("*.m4a")), [])
+
+        # Settled with the device as it was read before the batch. The lock holds iTunesSD here, and Windows
+        # would not let the rollback replace it.
+        recover_interrupted(interrupt_adding_a_song(), self.backups)
+        assert_settled()
+
+        # After reconnecting, the device is read from the iTunesSD the batch published, so it lists the song
+        # that is about to be rolled back. Writing on top of that is refused; settling still takes one step.
+        interrupt_adding_a_song()
+        reopened = opened()
+        self.assertEqual(len(reopened.library.snapshot.tracks), 2)
+        with self.assertRaisesRegex(ValueError, "恢复中断操作"):
+            transfer(reopened, [FIXTURES / "lossless.m4a"], self.backups)
+        recover_interrupted(reopened, self.backups)
+        assert_settled()
+
+        fresh = opened()
+        self.assertEqual(len(fresh.library.snapshot.tracks), 1)
+        transfer(fresh, [FIXTURES / "aac.m4a"], self.backups)
+        self.assertEqual(len(shuffle_db.parse_itunessd((root / SD).read_bytes())), 2)
+
     def test_shuffle_3g_and_unidentified_v2_support_alac(self):
         root = self.site / "shuffle3"
         with patch.object(system, "volume_ids", return_value=(r"USB\VID_05AC&PID_1302\SHUF3",)):

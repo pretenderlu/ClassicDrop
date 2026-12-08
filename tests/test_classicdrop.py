@@ -70,6 +70,20 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(export_tracks(self.device, snapshot.tracks, out), 0)
         self.assertEqual({fingerprint(p) for p in out.iterdir()}, {fingerprint(p) for p in files})
 
+    def test_saving_names_each_step_of_building_the_library(self):
+        # A 10,000-song library takes about 45 s to rebuild; one unchanging line gave no sign of progress.
+        import library
+        seen = []
+        self.send([self.audio], report=seen.append)
+        steps = [m for m in seen if m.startswith("生成曲库 · ")]
+        self.assertIn("生成曲库 · 生成新曲库…", steps)
+        self.assertEqual(steps[-1], "生成曲库 · 重新读取并核对新曲库…")
+        self.refresh()
+        seen.clear()
+        with patch.object(library, "LARGE_LIBRARY", 1):
+            self.send([FIXTURES / "aac.m4a"], report=seen.append)
+        self.assertIn("生成曲库 · 重新读取并核对新曲库…（曲库共 2 首，这一步可能要几十秒）", seen)
+
     def test_manage_playlist_and_tags(self):
         self.send([self.audio, FIXTURES / "aac.m4a"])
         snapshot = self.refresh()
@@ -264,6 +278,65 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(len(self.refresh().tracks), 2)
         recover_interrupted(self.device)
         self.assertEqual(self.send(files)[:2], (0, 2))
+
+    def test_cancelling_before_the_commit_leaves_the_device_as_it_was(self):
+        from progress import Cancelled
+        from transfer import transfer_with_duplicates
+        self.send([self.audio])
+        before_db = (self.root / DB).read_bytes()
+        before_files = sorted(p.name for p in (self.root / MUSIC).rglob("*") if p.is_file())
+        wav = self.site / "convert.wav"
+        from test_formats_playlists import write_wave
+        write_wave(wav)
+        files = [FIXTURES / "aac.m4a", FIXTURES / "lossless.m4a", wav]
+        formats = {wav: "alac"}
+
+        def stop_at(prefix, *, after=1):
+            seen = []
+
+            def report(line):
+                seen.append(line)
+
+            def cancelled():
+                return sum(1 for line in seen if line.startswith(prefix)) >= after
+            return report, cancelled, seen
+
+        for prefix, after in (("正在转换", 1), ("检查媒体", 2), ("复制并校验", 2), ("复制并校验", 3)):
+            with self.subTest(stage=prefix, after=after):
+                self.refresh()
+                report, cancelled, seen = stop_at(prefix, after=after)
+                with self.assertRaises(Cancelled):
+                    transfer(self.device, files, self.backups, report, formats=formats, cancelled=cancelled)
+                self.assertFalse(any(getattr(line, "committing", False) for line in seen))
+                self.assertEqual((self.root / DB).read_bytes(), before_db)
+                self.assertFalse((self.root / STAGE).exists())
+                self.assertEqual(sorted(p.name for p in (self.root / MUSIC).rglob("*") if p.is_file()), before_files)
+
+        # Copy lines carry bytes for a speed; the commit line says it can no longer be stopped.
+        self.refresh()
+        seen, asked_after_commit = [], []
+
+        def report(line):
+            seen.append(line)
+
+        def cancelled():
+            if any(getattr(line, "committing", False) for line in seen):
+                asked_after_commit.append(True)
+            return False
+        self.assertEqual(transfer(self.device, files[:2], self.backups, report, cancelled=cancelled)[:2], (2, 0))
+        copying = [line for line in seen if line.startswith("复制并校验")]
+        self.assertTrue(copying and all(line.total_bytes for line in copying))
+        self.assertEqual([str(line) for line in seen if getattr(line, "committing", False)], ["提交曲库…"])
+        self.assertEqual(asked_after_commit, [])
+
+        # The path the window uses, with duplicate handling, passes it on as well.
+        from music_import import scan_inputs
+        snap = self.refresh()
+        songs, errors = scan_inputs([wav], {}, lambda _: None, lambda: False)
+        self.assertEqual(errors, [])
+        with self.assertRaises(Cancelled):
+            transfer_with_duplicates(self.device, {s.key: s for s in songs}, self.backups, cancelled=lambda: True)
+        self.assertEqual(self.refresh(), snap)
 
     def test_dual_signature_and_stale_device(self):
         iv, random = bytes(range(16)), bytes(range(20, 32))

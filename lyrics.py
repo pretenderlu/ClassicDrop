@@ -1,13 +1,13 @@
 """Read, pair, clean LRC timestamps, and write iPod-compatible embedded lyrics (USLT ID3v2.3 / MP4 ©lyr)."""
 
 import json
+import os
 from pathlib import Path
 import re
 
 from mutagen import MutagenError
 from mutagen.aiff import AIFF
 from mutagen.dsf import DSF
-from mutagen.flac import FLAC
 from mutagen.id3 import USLT
 from mutagen.monkeysaudio import MonkeysAudio
 from mutagen.mp3 import MP3
@@ -223,14 +223,51 @@ def _safe_filename(name):
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", (name or "").strip()).strip(" .")
 
 
-def find_sidecar_lyrics(audio_path, *, cue=None):
+def _sidecar_index(folder):
+    """The .lrc and .txt files in folder and its Lyrics subfolder, by (stem.casefold(), extension).
+
+    Matching by casefolded stem works the same on Windows and on case-sensitive volumes. Only names that end
+    like a lyrics file are looked at more closely, so the songs in the folder cost one listing and nothing else.
+    """
+    dirs = [folder]
+    lyrics_sub = folder / "Lyrics"
+    if lyrics_sub.is_dir() and not lyrics_sub.is_symlink():
+        dirs.append(lyrics_sub)
+
+    by_key = {}
+    for d in dirs:
+        try:
+            with os.scandir(d) as entries:
+                for entry in entries:
+                    if not entry.name.lower().endswith((".lrc", ".txt")):
+                        continue
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    path = d / entry.name
+                    ext = path.suffix.lower()
+                    if ext in (".lrc", ".txt"):
+                        by_key.setdefault((path.stem.casefold(), ext), path)
+        except OSError:
+            continue
+    return by_key
+
+
+def find_sidecar_lyrics(audio_path, *, cue=None, index=None):
     """Locate a matching .lrc (preferred) or .txt sidecar lyrics file beside audio_path (or CUE track).
+
+    index is a dict the caller keeps for one batch. A folder listed for one song is not listed again for the
+    next, which matters when hundreds of songs share a folder.
 
     Returns (raw_text, filename) or ("", "").
     """
     audio_path = Path(audio_path)
     folder = cue.cue_path.parent if cue is not None else audio_path.parent
-    if not folder.is_dir():
+    by_key = index.get(folder) if index is not None else None
+    if by_key is None:
+        by_key = _sidecar_index(folder) if folder.is_dir() else {}
+        if index is not None:
+            index[folder] = by_key
+    if not by_key:
         return "", ""
 
     stems = []
@@ -247,27 +284,6 @@ def find_sidecar_lyrics(audio_path, *, cue=None):
             ])
     else:
         stems.append(audio_path.stem)
-
-    if not stems:
-        return "", ""
-
-    # Scan folder once (case-insensitive matching works on both Windows and macOS/Linux).
-    dirs = [folder]
-    lyrics_sub = folder / "Lyrics"
-    if lyrics_sub.is_dir() and not lyrics_sub.is_symlink():
-        dirs.append(lyrics_sub)
-
-    by_key = {}
-    for d in dirs:
-        try:
-            for entry in d.iterdir():
-                if entry.is_symlink() or not entry.is_file():
-                    continue
-                ext = entry.suffix.lower()
-                if ext in (".lrc", ".txt"):
-                    by_key.setdefault((entry.stem.casefold(), ext), entry)
-        except OSError:
-            continue
 
     for ext in (".lrc", ".txt"):
         for stem in stems:

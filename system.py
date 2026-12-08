@@ -34,6 +34,23 @@ def powershell(command, timeout=120):
                           capture_output=True, timeout=timeout, **NO_WINDOW)
 
 
+def flush_to_disk(fd):
+    """Make what has been written to fd survive a power cut.
+
+    On macOS fsync only hands the data to the drive, which may keep it in its own cache; F_FULLFSYNC asks the
+    drive to write it out. Some file systems and USB bridges refuse that request, and then fsync is the best
+    there is.
+    """
+    if MAC:
+        import fcntl
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
+
+
 def junk_file(name):
     return name.startswith("._") or name == ".DS_Store"
 
@@ -66,10 +83,157 @@ def is_readonly(stat_result):
     return not stat_result.st_mode & stat.S_IWUSR
 
 
+class _DeviceNumber(ctypes.Structure):
+    _fields_ = [("DeviceType", wintypes.DWORD), ("DeviceNumber", wintypes.DWORD), ("PartitionNumber", wintypes.DWORD)]
+
+
+class _InterfaceData(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("InterfaceClassGuid", ctypes.c_byte * 16), ("Flags", wintypes.DWORD),
+                ("Reserved", ctypes.c_size_t)]
+
+
+class _DevInfoData(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("ClassGuid", ctypes.c_byte * 16), ("DevInst", wintypes.DWORD),
+                ("Reserved", ctypes.c_size_t)]
+
+
+# {53F56307-B6BF-11D0-94F2-00A0C91EFB8B}, the device interface class of disks, in memory order.
+_DISK_INTERFACE = bytes.fromhex("0763f553bfb6d01194f200a0c91efb8b")
+_USB_NODE = re.compile(r"USB\\VID_([0-9A-F]{4})&PID_[0-9A-F]{4}\\[^\\]+", re.I)
+
+
+def _native_disk_ids(drive):
+    """What _windows_disk_ids returns, asked of Windows directly instead of through PowerShell and WMI.
+
+    Returns None when Windows does not say, so that the caller can fall back. Nothing is read from the disk:
+    the handles are opened without access rights, which is enough to ask the storage stack about it.
+    """
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    setup = ctypes.WinDLL("setupapi", use_last_error=True)
+    cfg = ctypes.WinDLL("cfgmgr32")
+    kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                   wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.DeviceIoControl.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                       ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p)
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    setup.SetupDiGetClassDevsW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD)
+    setup.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    setup.SetupDiEnumDeviceInterfaces.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
+                                                  ctypes.c_void_p)
+    setup.SetupDiGetDeviceInterfaceDetailW.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                                       wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p)
+    setup.SetupDiDestroyDeviceInfoList.argtypes = (ctypes.c_void_p,)
+    cfg.CM_Get_Device_IDW.argtypes = (wintypes.DWORD, wintypes.LPWSTR, wintypes.ULONG, wintypes.ULONG)
+    cfg.CM_Get_Parent.argtypes = (ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, wintypes.ULONG)
+    invalid = wintypes.HANDLE(-1).value
+
+    def device_number(path):
+        handle = kernel.CreateFileW(path, 0, 3, None, 3, 0, None)
+        if handle in (invalid, None):
+            return None, None
+        try:
+            number, returned = _DeviceNumber(), wintypes.DWORD()
+            if not kernel.DeviceIoControl(handle, 0x2D1080, None, 0, ctypes.byref(number), ctypes.sizeof(number),
+                                          ctypes.byref(returned), None):
+                return None, None
+            # STORAGE_PROPERTY_QUERY for StorageDeviceProperty; the answer is a STORAGE_DEVICE_DESCRIPTOR.
+            query = (ctypes.c_byte * 12)()
+            reply = (ctypes.c_char * 1024)()
+            serial = ""
+            if kernel.DeviceIoControl(handle, 0x2D1400, query, 12, reply, 1024, ctypes.byref(returned), None):
+                offset = int.from_bytes(bytes(reply[24:28]), "little")
+                if 0 < offset < returned.value:
+                    serial = bytes(reply[offset:returned.value]).split(b"\0", 1)[0].decode("ascii", "ignore").strip()
+            return (number.DeviceType, number.DeviceNumber), serial
+        finally:
+            kernel.CloseHandle(handle)
+
+    def instance_id(node):
+        buffer = ctypes.create_unicode_buffer(512)
+        return buffer.value if cfg.CM_Get_Device_IDW(node, buffer, len(buffer), 0) == 0 else None
+
+    wanted, serial = device_number(f"\\\\.\\{drive}")
+    if wanted is None:
+        return None
+    guid = (ctypes.c_byte * 16).from_buffer_copy(_DISK_INTERFACE)
+    devices = setup.SetupDiGetClassDevsW(ctypes.byref(guid), None, None, 0x12)  # present device interfaces
+    if devices in (None, invalid):
+        return None
+    disk = None
+    try:
+        index = 0
+        while disk is None:
+            interface = _InterfaceData(cbSize=ctypes.sizeof(_InterfaceData))
+            if not setup.SetupDiEnumDeviceInterfaces(devices, None, ctypes.byref(guid), index, ctypes.byref(interface)):
+                break
+            index += 1
+            needed = wintypes.DWORD()
+            setup.SetupDiGetDeviceInterfaceDetailW(devices, ctypes.byref(interface), None, 0, ctypes.byref(needed), None)
+            if needed.value < 8:
+                continue
+            detail = ctypes.create_string_buffer(needed.value)
+            # SP_DEVICE_INTERFACE_DETAIL_DATA_W: a DWORD size, then the path. Its size counts the padding.
+            ctypes.memmove(detail, ctypes.byref(wintypes.DWORD(8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6)), 4)
+            info = _DevInfoData(cbSize=ctypes.sizeof(_DevInfoData))
+            if not setup.SetupDiGetDeviceInterfaceDetailW(devices, ctypes.byref(interface), detail, needed,
+                                                          None, ctypes.byref(info)):
+                continue
+            path = ctypes.wstring_at(ctypes.addressof(detail) + 4)
+            if device_number(path)[0] == wanted:
+                disk = info.DevInst
+    finally:
+        setup.SetupDiDestroyDeviceInfoList(devices)
+    if disk is None:
+        return None
+    first = instance_id(disk)
+    if first is None:
+        return None
+
+    def parent_of(node):
+        parent = wintypes.DWORD()
+        return None if cfg.CM_Get_Parent(ctypes.byref(parent), node, 0) else parent.value
+
+    found = [value for value in (serial, first) if value]
+    apple = _apple_usb_ancestor(disk, instance_id, parent_of)
+    return tuple(found + ([apple] if apple else []))
+
+
+def _apple_usb_ancestor(node, instance_id, parent_of, hops=12):
+    """Walk up the device tree from node to the first USB device; its instance ID if Apple made it, else None.
+
+    Interfaces of a composite device (…&MI_00) are passed over; any other USB device ends the walk, so that an
+    iPod behind a hub or a card reader is not mistaken for the hub's own identity.
+    """
+    for _ in range(hops):
+        current = instance_id(node) if node is not None else None
+        if current is None:
+            return None
+        usb = _USB_NODE.fullmatch(current)
+        if usb:
+            return current if usb[1].upper() == "05AC" else None
+        node = parent_of(node)
+    return None
+
+
 def _windows_disk_ids(drive):
     """Serial number and USB ancestors of the drive."""
     if not re.fullmatch(r"[A-Z]:", drive, re.I):
         return ()
+    try:
+        native = _native_disk_ids(drive)
+    except (OSError, ValueError, AttributeError):
+        native = None
+    # An iPod disk without its Apple USB parent would turn the iPod read-only; then WMI gets its say as well.
+    ipod_without_parent = native and any("VEN_APPLE&PROD_IPOD" in value.upper() for value in native) and not any(
+        _USB_NODE.fullmatch(value) for value in native)
+    if native and not ipod_without_parent:
+        return native
+    return _powershell_disk_ids(drive) or native or ()
+
+
+def _powershell_disk_ids(drive):
+    """The same through WMI, for when Windows does not answer _native_disk_ids. Can take seconds."""
     query = f"""$v = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='{drive}'"\n""" + r"""
 $p = Get-CimAssociatedInstance -InputObject $v -Association Win32_LogicalDiskToPartition
 if (@($p).Count -ne 1 -or !$p) { return }

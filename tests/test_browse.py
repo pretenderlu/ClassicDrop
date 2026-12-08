@@ -1,5 +1,6 @@
 from dataclasses import replace
 import gc
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
@@ -13,7 +14,7 @@ from test_native_covers import picture
 import app
 import theme
 from library import Device, playlist_edit
-from native_covers import device_covers, load_cover
+from native_covers import COVER_MODES, device_covers, load_cover
 from transfer import transfer
 
 
@@ -193,6 +194,51 @@ class BrowseTests(unittest.TestCase):
         ui.navigate(None)
         self.assertEqual((ui.group, ui.album), (None, "乙"))
 
+    def test_settings_window_saves_every_default_and_survives_a_theme_change(self):
+        self.addCleanup(theme.use, "light")
+        saved = self.site / "settings/settings.json"
+        ui = self.ui
+        ui.settings = saved
+
+        def pick(dialog, name, value):
+            box, options = dialog.boxes[name]
+            box.set(options[value])
+            box.event_generate("<<ComboboxSelected>>")
+            self.window.update()
+
+        dialog = ui.open_settings()
+        self.assertIs(ui.open_settings(), dialog)  # only one at a time
+        for name, value in (("lossless_mode", "cd"), ("duplicate_mode", "skip"), ("cover_mode", "aspect"),
+                            ("cover_region", "jp"), ("lyrics_mode", "keep"), ("video_fit", "fill"),
+                            ("subtitle_size", "large")):
+            pick(dialog, name, value)
+            self.assertEqual(getattr(ui, name), value, name)
+        stored = json.loads(saved.read_text(encoding="utf8"))
+        self.assertEqual({k: stored[k] for k in ("lossless_mode", "duplicate_mode", "cover_mode", "cover_region",
+                                                 "lyrics_mode", "video_fit", "subtitle_size")},
+                         {"lossless_mode": "cd", "duplicate_mode": "skip", "cover_mode": "aspect", "cover_region": "jp",
+                          "lyrics_mode": "keep", "video_fit": "fill", "subtitle_size": "large"})
+
+        # A choice the App refuses (here: while busy) springs back to what is in effect.
+        ui.busy = True
+        pick(dialog, "cover_mode", "black")
+        ui.busy = False
+        self.assertEqual((ui.cover_mode, dialog.boxes["cover_mode"][0].get()), ("aspect", COVER_MODES["aspect"]))
+
+        # The theme rebuilds the window, settings window included; it comes back in the new colours.
+        dialog.theme_buttons["dark"].invoke()
+        self.window.after(50)
+        for _ in range(20):
+            self.window.update()
+        self.assertEqual(theme.CURRENT, "dark")
+        self.assertFalse(dialog.winfo_exists())
+        again = ui.settings_dialog
+        self.assertIsNotNone(again)
+        self.assertEqual(again.boxes["cover_mode"][0].get(), COVER_MODES["aspect"])
+        self.assertEqual(str(again.theme_buttons["dark"]["style"]), "Picked.Tool.TButton")
+        again.close()
+        self.assertIsNone(ui.settings_dialog)
+
     def test_theme_and_browsing_mode_are_remembered_and_rebuild_the_window(self):
         self.addCleanup(theme.use, "light")
         saved = self.site / "settings/settings.json"
@@ -276,7 +322,15 @@ class BrowseTests(unittest.TestCase):
 
     def test_cache_eviction_keeps_active_frame_covers(self):
         flow = self.ui.flow
-        flow.redraw()
+        # Leaning covers are drawn in the background; wait until the frame on screen is complete.
+        end = time.monotonic() + 10
+        while True:
+            flow.redraw()
+            self.window.update()
+            if (not flow.pending and flow.finished.empty() and flow.collector is None
+                    and flow._frame_keys <= set(flow.cache)) or time.monotonic() > end:
+                break
+            time.sleep(0.02)
         active = set(flow._frame_keys)
         self.assertTrue(active)
         for i in range(720):

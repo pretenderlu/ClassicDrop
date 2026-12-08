@@ -258,13 +258,22 @@ class PartialTransferFaultIsolationTests(unittest.TestCase):
                 _settle(self, window, ui)
 
                 # Music queue with 2 good + 1 bad track: 2 written, only bad stays in pending!
+                # The outcome stays in the transfer panel; the failed file is one click away instead of a popup.
                 ui.pending = {s.key: s for s in songs}
                 with patch.object(app.messagebox, "showwarning") as warn:
                     ui.send()
                     _settle(self, window, ui)
+                    warn.assert_not_called()
+                    panel = ui.transfer_panel
+                    self.assertEqual(panel.state, "finished")
+                    self.assertEqual(panel.title["text"], "✓ 传输完成")
+                    self.assertIn("1 项未能传入", panel.failures["text"])
+                    panel.failures.event_generate("<Button-1>")
                     warn.assert_called_once()
                     self.assertEqual(warn.call_args.args[0], "部分文件未能传入")
                     self.assertIn("broken.flac", warn.call_args.args[1])
+                    panel.done_button.invoke()
+                    self.assertFalse(panel.winfo_manager())
                 self.assertEqual(list(ui.pending.keys()), [bad_flac.resolve()])
                 self.assertIn("另有 1 首因源文件异常已跳过", ui.status.get())
                 self.assertEqual(len(Device.open(root).library.snapshot.tracks), 2)
@@ -286,6 +295,90 @@ class PartialTransferFaultIsolationTests(unittest.TestCase):
                     self.assertEqual(err_box.call_args.args[0], "未能传入文件")
                 _, plib = native_photos.load_photo_library(Device.open(root))
                 self.assertEqual(len(plib.photos), 1)
+
+    def test_transfer_panel_follows_the_batch_and_cancel_undoes_it_before_the_commit(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root, backups = site / "ipod", site / "backups"
+            mock_device(root, model="MC293")
+            sources = []
+            for n in range(4):
+                path = site / f"{n}.mp3"
+                shutil.copyfile(FIXTURES / "tone.mp3", path)
+                from mutagen.easyid3 import EasyID3
+                tags = EasyID3(path)
+                tags["title"] = f"歌 {n}"
+                tags.save(path)
+                sources.append(path)
+            songs, errs = scan_inputs(sources, {}, lambda _: None, lambda: False)
+            self.assertEqual(errs, [])
+            window = _make_window(self)
+            ui = app.App(window)
+            panel = ui.transfer_panel
+            with patch.object(app, "BACKUPS", backups):
+                ui.load(root)
+                _settle(self, window, ui)
+                before = (root / DB).read_bytes()
+
+                # Press 取消 as soon as the window shows the second song being copied. Small files copy faster
+                # than the window looks at its queue, so the worker waits at its next check until the press.
+                import threading
+                seen, steps, pressed = [], [], threading.Event()
+                real_update, real_check, real_copied = panel.update_line, tr.check, tr.copied
+
+                def update_line(line):
+                    seen.append(line)
+                    real_update(line)
+                    if str(line).startswith("复制并校验 2/4") and not pressed.is_set():
+                        self.assertEqual(str(panel.cancel_button["state"]), "normal")
+                        panel.cancel_button.invoke()
+                        self.assertEqual(panel.cancel_button["text"], "正在取消…")
+                        pressed.set()
+
+                def copied(text, step, *args):
+                    steps.append(step)
+                    return real_copied(text, step, *args)
+
+                def check(cancelled):
+                    if 2 in steps:
+                        pressed.wait(10)
+                    real_check(cancelled)
+
+                ui.pending = {s.key: s for s in songs}
+                with patch.object(panel, "update_line", side_effect=update_line), \
+                        patch.object(tr, "copied", side_effect=copied), patch.object(tr, "check", side_effect=check):
+                    ui.send()
+                    self.assertTrue(panel.running and panel.winfo_manager())
+                    _settle(self, window, ui)
+                self.assertEqual(panel.state, "finished")
+                self.assertEqual(panel.title["text"], "已取消")
+                self.assertIn("设备没有改动", panel.detail["text"])
+                self.assertEqual((root / DB).read_bytes(), before)
+                self.assertFalse((root / tr.STAGE).exists())
+                self.assertEqual(len(ui.pending), 4)
+                self.assertFalse(any(getattr(line, "committing", False) for line in seen))
+                self.assertFalse(ui.progress.winfo_manager())  # the panel replaces the footer bar
+                panel.done_button.invoke()
+
+                # Uncancelled: the commit line disables 取消, and the summary stays until 完成.
+                states = []
+
+                def watch(line):
+                    real_update(line)
+                    if getattr(line, "committing", False):
+                        states.append((panel.cancel_button["text"], str(panel.cancel_button["state"])))
+
+                with patch.object(panel, "update_line", side_effect=watch):
+                    ui.send()
+                    _settle(self, window, ui)
+                    _settle(self, window, ui)  # the reload that follows a transfer
+                self.assertEqual(states, [("正在提交", "disabled")])
+                self.assertEqual(panel.title["text"], "✓ 传输完成")
+                self.assertIn("已传入 4 首。", panel.detail["text"])  # nothing skipped, so not "跳过 0 首"
+                self.assertFalse(panel.failures.winfo_manager())
+                self.assertEqual(ui.pending, {})
+                self.assertEqual(len(Device.open(root).library.snapshot.tracks), 4)
+                self.assertEqual(str(panel.eject_button["state"]), "disabled")  # a folder, not a USB volume
 
     def test_tkdnd_load_failure_falls_back_to_plain_tk_for_app_and_import_dialog(self):
         from tkinterdnd2 import TkinterDnD

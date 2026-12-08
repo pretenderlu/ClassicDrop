@@ -26,6 +26,34 @@ def completed(stdout=b"", returncode=0):
     return subprocess.CompletedProcess((), returncode, stdout=stdout, stderr=b"")
 
 
+class FlushToDiskTests(unittest.TestCase):
+    """Runs everywhere: macOS's fcntl is replaced by a stand-in that records the request."""
+
+    def flush(self, *, mac, full_fsync_works=True):
+        from types import SimpleNamespace
+        requests, fsyncs = [], []
+
+        def fcntl_call(fd, command):
+            requests.append((fd, command))
+            if not full_fsync_works:
+                raise OSError(45, "Operation not supported")
+
+        fake = SimpleNamespace(F_FULLFSYNC=51, fcntl=fcntl_call)
+        with patch.object(system, "MAC", mac), patch.dict(sys.modules, {"fcntl": fake}), \
+                patch.object(system.os, "fsync", side_effect=fsyncs.append):
+            system.flush_to_disk(7)
+        return requests, fsyncs
+
+    def test_macos_asks_the_drive_to_write_its_cache_out(self):
+        self.assertEqual(self.flush(mac=True), ([(7, 51)], []))
+
+    def test_macos_falls_back_to_fsync_where_the_volume_refuses(self):
+        self.assertEqual(self.flush(mac=True, full_fsync_works=False), ([(7, 51)], [7]))
+
+    def test_windows_uses_fsync(self):
+        self.assertEqual(self.flush(mac=False), ([], [7]))
+
+
 class JunkTests(unittest.TestCase):
     def test_mac_metadata_names_are_junk(self):
         for name in ("._song.mp3", ".DS_Store", "._.DS_Store"):
@@ -194,8 +222,8 @@ class MacVolumeTests(unittest.TestCase):
         instance = f"USB\\VID_05AC&PID_1261\\{SERIAL}"
         calls = []
         with patch.object(system.subprocess, "run",
-                          side_effect=lambda c, **k: calls.append(c) or completed()) as run:
-            system.eject_device(instance, (f"DISK:disk4", instance))
+                          side_effect=lambda c, **k: calls.append(c) or completed()):
+            system.eject_device(instance, ("DISK:disk4", instance))
         self.assertEqual(calls, [["diskutil", "eject", "disk4"]])
 
     def test_eject_failure_raises_the_chinese_error(self):

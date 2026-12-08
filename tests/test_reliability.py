@@ -610,6 +610,46 @@ class BackupRetentionAndUnverifiedGateTests(unittest.TestCase):
         self.assertGreaterEqual(col_w, needed_w)
         self.assertEqual(str(ui.nav.item("0", "values")[0]), "12777")
 
+    def test_ipod_is_noticed_when_plugged_in_and_when_pulled(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root, stick = site / "ipod", site / "usb-stick"
+            mock_device(root, model="MC293")
+            stick.mkdir()
+            window = _make_window(self)
+            ui = app.App(window)
+
+            ui._volumes_changed({stick}, [])  # the first look only records what is there
+            self.assertIsNone(ui.device)
+            ui._volumes_changed({stick, root}, [root])
+            _settle(self, window, ui)
+            self.assertEqual(ui.device.root, root)
+            ui._volumes_changed({stick, root}, [])
+            self.assertEqual(ui.device.root, root)
+            ui._volumes_changed({stick}, [])
+            self.assertIsNone(ui.device)
+            self.assertIn("已断开", ui.status.get())
+
+            # The look itself runs off the interface thread and only inspects the volume that is new.
+            with patch.object(app.system, "volumes", return_value=[stick, root]), \
+                    patch.object(app, "_has_library", wraps=app._has_library) as looked_into:
+                ui._watch_devices()
+                deadline = time.monotonic() + 20
+                while ui.device is None and time.monotonic() < deadline:
+                    window.update()
+                    time.sleep(0.01)
+                _settle(self, window, ui)
+            self.assertEqual(ui.device.root, root)
+            self.assertEqual([call.args[0] for call in looked_into.call_args_list], [root])
+
+            # While work is in progress nothing is recorded, so the change is still seen afterwards.
+            ui.busy = True
+            ui._volumes_changed({stick}, [])
+            self.assertEqual(ui.device.root, root)
+            ui.busy = False
+            ui._volumes_changed({stick}, [])
+            self.assertIsNone(ui.device)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,7 @@ import math
 from queue import Empty, SimpleQueue
 import tkinter as tk
 
-from PIL import Image, ImageFilter, ImageTk
+from PIL import Image, ImageFilter
 
 import theme
 
@@ -255,8 +255,9 @@ class CoverFlow(tk.Canvas):
         width, height = self.winfo_width(), self.winfo_height()
         if not self.items or width < 20 or height < 20:
             return
-        size = max(24, round(height * 0.52))
         middle, top = width // 2, round(height * 0.07)
+        # In a short strip the cover and its reflection have to end above the title.
+        size = max(24, round(min(height * 0.52, (height - self.px(46) - top) / (1 + MIRROR))))
         reach = math.ceil((width / 2 / size - FIRST) / STEP) + 2
         nearest = round(self.position)
         visible = range(max(0, nearest - reach), min(len(self.items), nearest + reach + 1))
@@ -280,8 +281,14 @@ class CoverFlow(tk.Canvas):
         self._trim_cache()
         key, title, detail, _ = self.items[self.target]
         base = height - self.px(34)
-        self.create_text(middle, base, text=title, fill=theme.FLOW_TITLE, font=(theme.FONT, 11, "bold"), width=width - self.px(40))
-        self.create_text(middle, base + self.px(19), text=detail, fill=theme.FLOW_DETAIL, font=(theme.FONT, 9))
+        # One line each: a wrapped title would run into the line below it.
+        room = width - self.px(40)
+        title_font, detail_font = (theme.FONT, 11, "bold"), (theme.FONT, 9)
+        self.create_text(middle, base, text=theme.ellipsize(title, theme.measurer(self, title_font), room),
+                         fill=theme.FLOW_TITLE, font=title_font)
+        self.create_text(middle, base + self.px(19),
+                         text=theme.ellipsize(detail, theme.measurer(self, detail_font), room),
+                         fill=theme.FLOW_DETAIL, font=detail_font)
         if self.timer is None:
             self.wanted([self.items[i][3] for i in sorted(visible, key=lambda i: abs(i - self.target))[:7]])
             # Order ahead what the next few steps will need: both leanings near the front, one further out.

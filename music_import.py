@@ -403,7 +403,7 @@ def _song_choices(path, audio, *, for_cue=False):
 DRM_AUDIO_MESSAGE = "不支持受 Apple DRM 保护的 .m4p 文件，请使用无 DRM 的音频文件"
 
 
-def _read_song(path, folder_covers, *, default_kind="music"):
+def _read_song(path, folder_covers, *, default_kind="music", folder_lyrics=None):
     stamp = _stamp(path)
     audio = source_audio(path)
     if (getattr(audio.info, "codec", "") or "").lower().startswith("drm"):
@@ -422,7 +422,7 @@ def _read_song(path, folder_covers, *, default_kind="music"):
         kind = "music"
     release_date = int(path.stat().st_mtime) if kind == "podcast" else 0
     emb_lyrics = read_embedded_lyrics(path)
-    sidecar_lyrics, sidecar_name = find_sidecar_lyrics(path)
+    sidecar_lyrics, sidecar_name = find_sidecar_lyrics(path, index=folder_lyrics)
     if sidecar_lyrics:
         lyr_text, lyr_src = sidecar_lyrics, sidecar_name
     elif emb_lyrics:
@@ -467,7 +467,7 @@ def _read_video(path, folder_covers, *, default_kind="movie", video_profile=None
     )
 
 
-def _read_cue(cue_path, known, folder_covers, *, default_kind="music"):
+def _read_cue(cue_path, known, folder_covers, *, default_kind="music", folder_lyrics=None):
     slices = parse_cue(cue_path, READERS)
     audio_cache = {}
     songs = []
@@ -498,7 +498,7 @@ def _read_cue(cue_path, known, folder_covers, *, default_kind="music"):
             title = item.title or f"{audio_path.stem} - {item.track_number:02d}"
             artist = item.artist or tag_text(tags, "artist") or tag_text(tags, "albumartist") or folder_artist
             album = item.album or tag_text(tags, "album") or folder_album
-            sidecar_lyrics, sidecar_name = find_sidecar_lyrics(audio_path, cue=item)
+            sidecar_lyrics, sidecar_name = find_sidecar_lyrics(audio_path, cue=item, index=folder_lyrics)
             cue_kind = default_kind if default_kind in ("podcast", "audiobook") else "music"
             cue_release = int(audio_path.stat().st_mtime) if cue_kind == "podcast" else 0
             songs.append(ImportSong(audio_path, stamp, title, artist, album, cover, choices[0], choices,
@@ -510,6 +510,7 @@ def _read_cue(cue_path, known, folder_covers, *, default_kind="music"):
 
 def scan_inputs(inputs, known, report, cancelled, *, default_kind="music", video_profile=None, allow_video=True):
     songs, errors, seen, folder_covers = [], [], set(), {}
+    folder_lyrics = {}  # one listing of sidecar lyrics per folder, shared by every song in it
     natural = lambda s: [int(v) if v.isdecimal() else v.casefold() for v in re.split(r"(\d+)", s)]
 
     def read_cue(cue_path):
@@ -519,7 +520,8 @@ def scan_inputs(inputs, known, report, cancelled, *, default_kind="music", video
                 return
             seen.add(cue_path)
             report(f"正在解析 CUE · {cue_path.name}")
-            expanded, consumed = _read_cue(cue_path, known, folder_covers, default_kind=default_kind)
+            expanded, consumed = _read_cue(cue_path, known, folder_covers, default_kind=default_kind,
+                                           folder_lyrics=folder_lyrics)
             songs.extend(expanded)
             seen.update(consumed)
         except (OSError, ValueError, MutagenError, Image.DecompressionBombError) as exc:
@@ -542,7 +544,8 @@ def scan_inputs(inputs, known, report, cancelled, *, default_kind="music", video
                              else _read_video(path, folder_covers, default_kind=default_kind, video_profile=video_profile))
             else:
                 songs.append(previous if previous and previous.stamp == _stamp(path)
-                             else _read_song(path, folder_covers, default_kind=default_kind))
+                             else _read_song(path, folder_covers, default_kind=default_kind,
+                                             folder_lyrics=folder_lyrics))
         except (OSError, ValueError, MutagenError, Image.DecompressionBombError) as exc:
             errors.append(f"{path}　{diagnostics.friendly_error(exc)}")
 

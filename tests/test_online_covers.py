@@ -12,9 +12,9 @@ from urllib.error import URLError
 
 from PIL import Image
 
-from test_classicdrop import FIXTURES, ROOT, mock_device
+from test_classicdrop import ROOT, mock_device
 from test_formats_playlists import write_wave
-from test_native_covers import ART_DB, FORMATS, picture
+from test_native_covers import ART_DB
 
 sys.path.insert(0, str(ROOT))
 import app

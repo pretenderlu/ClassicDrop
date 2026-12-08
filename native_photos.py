@@ -15,6 +15,7 @@ from PIL import Image, ImageOps
 import cpuarch
 import diagnostics
 import system
+from progress import counted
 cpuarch.import_wasmtime()
 from iPodDB.library import (
     FileDependency,
@@ -36,7 +37,7 @@ from iPodDB.library import (
     encode_photo_thumbnail,
     select_photo_thumbnail,
 )
-from library import MAX_DB, STAGE, fingerprint, inside, write_file
+from library import MAX_DB, fingerprint, inside, write_file
 from native_covers import CLASSIC
 from transfer import backup_bytes, device_lock
 
@@ -252,6 +253,29 @@ def _sha256_prefix(path, length):
     return digest.hexdigest() if remaining == 0 else None
 
 
+def _finish_photo_swap(device, backups, db_dest, before, after):
+    """The Photo Database went missing in the middle of being swapped. Returns the hash now in place, or None.
+
+    FAT drops the old directory entry before the new one arrives. The database is the last file of a batch,
+    so the staged copy completes the batch; without it the PC backup undoes it.
+    """
+    part = _photo_stage_file(device, "photo.part")
+    if part.is_file() and fingerprint(part) == after:
+        os.replace(part, db_dest)
+        return fingerprint(db_dest)
+    if backups is None or not re.fullmatch(r"[0-9a-f]{64}", str(before)):
+        return None
+    source = Path(backups) / device.backup_key / "Photos" / f"Photo Database-{before}"
+    if not source.is_file() or fingerprint(source) != before:
+        return None
+    part.unlink(missing_ok=True)
+    write_file(part, source.read_bytes())
+    if fingerprint(part) != before:
+        raise OSError("从电脑备份还原 Photo Database 时校验失败。")
+    os.replace(part, db_dest)
+    return before
+
+
 def recover_photos(device, backups=None):
     """Under the device lock, settle an interrupted photo write against the actual Photo Database."""
     folder = inside(device.root, PHOTO_STAGE)
@@ -273,6 +297,8 @@ def recover_photos(device, backups=None):
         current = fingerprint(db_dest) if db_dest.is_file() else None
         before = plan.get("before")
         after = plan.get("after")
+        if current is None and before is not None:
+            current = _finish_photo_swap(device, backups, db_dest, before, after)
         committed = (current == after)
         rolled_back = (current == before)
         if not (committed or rolled_back):
@@ -303,7 +329,7 @@ def recover_photos(device, backups=None):
                     with cand.open("r+b") as stream:
                         stream.truncate(old_size)
                         stream.flush()
-                        os.fsync(stream.fileno())
+                        system.flush_to_disk(stream.fileno())
                     if fingerprint(cand) != old_sha:
                         raise OSError(f"回滚照片缩略图分片后校验失败：{rel}")
                 else:
@@ -412,7 +438,7 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
     decoded = []
     for idx, raw_path in enumerate(raw_paths, 1):
         p_raw = Path(raw_path)
-        report(f"处理照片 {idx}/{len(raw_paths)} · {p_raw.name}")
+        report(counted(f"处理照片 {idx}/{len(raw_paths)} · {p_raw.name}", idx, len(raw_paths)))
         try:
             path = p_raw.resolve(strict=True)
             rgb, jpeg = _prepare_rgb_and_jpeg(path)
@@ -457,7 +483,7 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
         pending_records = []  # (photo, orig_rel, used_shard_rels)
 
         for idx, (path, rgb, jpeg, mtime) in enumerate(decoded, 1):
-            report(f"生成照片缩略图 {idx}/{len(decoded)} · {path.name}")
+            report(counted(f"生成照片缩略图 {idx}/{len(decoded)} · {path.name}", idx, len(decoded)))
             shard_snapshot = {fid: (st[0], st[1], len(st[2]), st[3]) for fid, st in shards.items()}
             orig_rel = f"{PHOTO_ORIGINALS}/CD{uuid4().hex[:12].upper()}.jpg"
             try:
@@ -700,7 +726,7 @@ def export_photos(device, photos, directory, report=lambda _: None):
     formats = photo_formats(artwork)
     exported = 0
     for idx, photo in enumerate(photos, 1):
-        report(f"导出照片 {idx}/{len(photos)} · #{photo.photo_id}")
+        report(counted(f"导出照片 {idx}/{len(photos)} · #{photo.photo_id}", idx, len(photos)))
         orig = next((r for r in photo.representations if r.kind is PhotoRepresentationKind.FULL_RESOLUTION), None)
         if orig is not None:
             src = inside(device.root, orig.relative_path)

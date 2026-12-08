@@ -320,7 +320,7 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
                                file_inventory=tuple(inventory.values()), create_file_buffer=lambda: _Buffer(stack),
                                sqlite_sources=tuple(sqlite_sources))
     result = prepared_database(replace(device, library=library), additions, replace(desired, tracks=tuple(tracks)),
-                               target=target, resources=resources)
+                               target=target, resources=resources, report=report)
     if ((result.artwork is None and any(t.artwork_id for t in tracks))
             or any(t.artwork_id and out.artwork_id <= 0
                    for t, out in zip(tracks, result.snapshot.tracks, strict=True))):
@@ -348,7 +348,7 @@ def publish_covers(device, covers):
             for chunk in content_chunks(covers.files[name]):
                 out.write(chunk)
             out.flush()
-            os.fsync(out.fileno())
+            system.flush_to_disk(out.fileno())
         if fingerprint(part) != new or (fingerprint(path) if path.exists() else None) != old:
             raise OSError(f"封面文件在写入前未通过校验：{path.name}")
         if old is None:
@@ -395,6 +395,6 @@ def settle_covers(device, records, backup_dir, committed):
                     raise OSError("原有封面数据已变化，已保留。")
                 stream.truncate(size)
                 stream.flush()
-                os.fsync(stream.fileno())
+                system.flush_to_disk(stream.fileno())
         if (fingerprint(path) if path.exists() else None) != old:
             raise OSError(f"封面恢复后校验失败：{path.name}")

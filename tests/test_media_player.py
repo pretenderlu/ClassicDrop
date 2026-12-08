@@ -10,7 +10,6 @@ import unittest
 from unittest.mock import patch
 
 from imageio_ffmpeg import get_ffmpeg_exe
-from PIL import Image
 
 from test_classicdrop import FIXTURES, ROOT, mock_device
 
@@ -119,6 +118,103 @@ class SubtitleStyleAndMediaPlayerTests(unittest.TestCase):
                 self.assertGreaterEqual(ts, 0.0)
             finally:
                 streamer.close()
+
+
+class ChunkedPlaybackTests(unittest.TestCase):
+    """A long source is decoded a few seconds at a time here, so that the test sees several chunks."""
+
+    def run_until(self, playback, predicate, timeout=20.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            playback.tick()
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.fail(f"timed out in state {playback.state}")
+
+    def test_plays_in_chunks_seeks_outside_them_and_ends(self):
+        with TemporaryDirectory() as tmp, patch.object(mp.system, "WINDOWS", False), \
+                patch.object(mp.system, "MAC", False):
+            site = Path(tmp).resolve()
+            source = _make_video(site / "long.mp4", duration=7)
+            decoded = []
+            real = mp.decode_audio_wav
+
+            def counting(src, dest, **kw):
+                decoded.append((round(kw["start_s"], 2), kw["duration_s"]))
+                return real(src, dest, **kw)
+
+            player = mp.AudioPlayer()
+            with patch.object(mp, "decode_audio_wav", side_effect=counting):
+                playback = mp.ChunkedPlayback(player, source, duration_ms=7000, chunk_s=2.0)
+                playback.start(0)
+                self.assertEqual(playback.state, "loading")
+                self.run_until(playback, lambda: playback.state == "playing")
+                self.assertEqual(decoded, [(0.0, 2.0)])  # only the first chunk before the first sound
+                self.assertEqual(playback.duration_ms, 7000)
+
+                # The next chunk is decoded ahead and follows when this one ends.
+                self.run_until(playback, lambda: len(decoded) == 2)
+                self.assertEqual(decoded[1], (2.0, 2.0))
+                self.run_until(playback, lambda: playback.position_ms >= 2000 and playback.state == "playing")
+
+                # Within the chunk the player just seeks; past it decoding starts again from there.
+                before = len(decoded)
+                playback.seek(playback.position_ms + 100)
+                self.assertEqual(len(decoded), before)
+                playback.seek(5500)
+                self.run_until(playback, lambda: decoded[-1][0] == 5.5)  # recorded by the decoding thread
+                self.assertEqual(decoded[-1], (5.5, 2.0))
+                self.run_until(playback, lambda: playback.state in ("playing", "ended"))
+                self.assertGreaterEqual(playback.position_ms, 5500)
+
+                # Paused while a chunk is still decoding: it loads paused.
+                playback.seek(500)
+                playback.pause()
+                self.run_until(playback, lambda: playback.state == "paused")
+                playback.resume()
+                self.assertEqual(playback.state, "playing")
+
+                playback.seek(6800)
+                self.run_until(playback, lambda: playback.state == "ended", timeout=30)
+                self.assertEqual(playback.position_ms, 7000)
+                playback.close()
+            self.assertEqual(player.state, "stopped")
+
+    def test_a_cue_span_stays_inside_its_bounds_and_an_unknown_length_is_probed(self):
+        with TemporaryDirectory() as tmp, patch.object(mp.system, "WINDOWS", False), \
+                patch.object(mp.system, "MAC", False):
+            decoded = []
+            real = mp.decode_audio_wav
+
+            def counting(src, dest, **kw):
+                decoded.append((round(kw["start_s"], 2), round(kw["duration_s"], 2)))
+                return real(src, dest, **kw)
+
+            source = _make_video(Path(tmp).resolve() / "album.mp4", duration=5)
+            with patch.object(mp, "decode_audio_wav", side_effect=counting):
+                span = mp.ChunkedPlayback(mp.AudioPlayer(), source, start_s=1.0, duration_s=1.5, chunk_s=60.0)
+                span.start(0)
+                self.run_until(span, lambda: span.state == "playing")
+                self.assertEqual((decoded, span.duration_ms), ([(1.0, 1.5)], 1500))
+                span.close()
+
+                whole = mp.ChunkedPlayback(mp.AudioPlayer(), FIXTURES / "tone.mp3", chunk_s=60.0)
+                whole.start(0)
+                self.run_until(whole, lambda: whole.state == "playing")
+                self.assertGreater(whole.duration_ms, 0)
+                whole.close()
+
+    def test_a_source_that_cannot_be_decoded_reports_an_error(self):
+        with TemporaryDirectory() as tmp, patch.object(mp.system, "WINDOWS", False), \
+                patch.object(mp.system, "MAC", False):
+            broken = Path(tmp) / "broken.mp3"
+            broken.write_bytes(b"not audio at all")
+            playback = mp.ChunkedPlayback(mp.AudioPlayer(), broken, duration_ms=3000)
+            playback.start(0)
+            self.run_until(playback, lambda: playback.state == "error")
+            self.assertTrue(playback.error)
+            playback.close()
 
 
 class PlaybackAndSubtitlePreviewUITests(unittest.TestCase):

@@ -330,7 +330,7 @@ class FormatsAndPlaylists(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "先选择"):
                 self.send([], new_playlist_name="新歌")
             prepare.assert_not_called()
-        with patch("transfer.shutil.copyfileobj", side_effect=OSError("模拟写入中断")), self.assertRaisesRegex(OSError, "中断"):
+        with patch("transfer._copy_media", side_effect=OSError("模拟写入中断")), self.assertRaisesRegex(OSError, "中断"):
             self.send([song], new_playlist_name="新歌")
         self.assertEqual((self.root / DB).read_bytes(), before)
         self.assertFalse(any(p.is_file() for p in (self.root / MUSIC).rglob("*")))

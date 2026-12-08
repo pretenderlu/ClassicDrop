@@ -13,6 +13,7 @@ from cover_dialog import _bind_mousewheel, _fit_toplevel
 from library import (MUSIC, editable_playlist, fingerprint, inside, is_audiobook, is_music, is_podcast, is_video,
                      listening)
 import theme
+from progress import counted
 
 DUPLICATE_MODES = {
     "ask": "每次询问（默认）",
@@ -167,7 +168,7 @@ def find_duplicates(device, reviewed, report=None):
 
     for idx, song in enumerate(songs, 1):
         if report and idx % 20 == 1 and len(songs) > 20:
-            report(f"正在检查重复项 {idx}/{len(songs)}…")
+            report(counted(f"正在检查重复项 {idx}/{len(songs)}…", idx, len(songs)))
         matched_track = None
         reason = None
 

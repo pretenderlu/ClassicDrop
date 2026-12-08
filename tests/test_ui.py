@@ -23,7 +23,16 @@ import system
 from import_dialog import MODE_NAMES
 from library import Device, playlist_edit
 from native_covers import COVER_MODES
+from progress import counted, share
 from transfer import transfer
+
+
+def pick(settings, name, value):
+    """Choose value for name in the 设置 window the way a click does."""
+    box, options = settings.boxes[name]
+    box.set(options[value])
+    box.event_generate("<<ComboboxSelected>>")
+    settings.update()
 
 
 class WindowsUITests(unittest.TestCase):
@@ -563,37 +572,39 @@ class WindowsUITests(unittest.TestCase):
 
             def check(d):
                 self.assertEqual(d.cover_mode, "white")
-                self.assertEqual(d.cover_mode_box.get(), COVER_MODES["white"])
+                self.assertIn(COVER_MODES["white"], d.cover_mode_note["text"])
                 self.assertEqual(d.preview_image.width, d.preview_image.height)
                 self.assertEqual(d.preview_image.getpixel((1, d.preview_image.height // 2)), (255, 255, 255))
                 self.assertIn("450×800", d.hint["text"])
                 self.assertIn(COVER_MODES["white"], d.hint["text"])
 
-                d.cover_mode_box.set(COVER_MODES["black"])
-                d.cover_mode_box.event_generate("<<ComboboxSelected>>")
-                window.update()
+                # The default is changed in 设置, opened from the preview, and the preview follows at once.
+                d.settings_link.event_generate("<Button-1>")
+                s = ui.settings_dialog
+                self.assertIsNotNone(s)
+                self.assertEqual(str(s.theme_buttons["dark"].state()), "('disabled',)")
+                pick(s, "cover_mode", "black")
                 self.assertEqual(d.cover_mode, "black")
+                self.assertIn(COVER_MODES["black"], d.cover_mode_note["text"])
                 self.assertEqual(ui.cover_mode, "black")
                 self.assertEqual(json.loads(settings.read_text(encoding="utf8"))["cover_mode"], "black")
                 self.assertEqual(d.preview_image.width, d.preview_image.height)
                 self.assertEqual(d.preview_image.getpixel((1, d.preview_image.height // 2)), (0, 0, 0))
 
-                d.cover_mode_box.set(COVER_MODES["crop"])
-                d.cover_mode_box.event_generate("<<ComboboxSelected>>")
-                window.update()
+                pick(s, "cover_mode", "crop")
                 self.assertEqual(d.preview_image.width, d.preview_image.height)
                 r, g, b = d.preview_image.getpixel((2, 2))
                 self.assertGreater(r, 180)
                 self.assertLess(g, 80)
 
-                d.cover_mode_box.set(COVER_MODES["aspect"])
-                d.cover_mode_box.event_generate("<<ComboboxSelected>>")
-                window.update()
+                pick(s, "cover_mode", "aspect")
                 self.assertLess(d.preview_image.width, d.preview_image.height)
                 self.assertEqual(ui.cover_mode, "aspect")
                 self.assertEqual(json.loads(settings.read_text(encoding="utf8"))["cover_mode"], "aspect")
                 self.assertTrue(any(d.canvas.type(i) == "rectangle" for i in d.canvas.find_all()))
                 self.assertIn(COVER_MODES["aspect"], d.hint["text"])
+                s.close()
+                self.assertIsNone(ui.settings_dialog)
                 d.cancel()
 
             self.review(window, lambda: ui.add_files([track]), check)
@@ -601,20 +612,20 @@ class WindowsUITests(unittest.TestCase):
             # Reopening the dialog starts in the remembered default ("aspect") and previews non-square immediately.
             def reopen(d):
                 self.assertEqual(d.cover_mode, "aspect")
-                self.assertEqual(d.cover_mode_box.get(), COVER_MODES["aspect"])
+                self.assertIn(COVER_MODES["aspect"], d.cover_mode_note["text"])
                 self.assertLess(d.preview_image.width, d.preview_image.height)
                 d.cancel()
 
             self.review(window, lambda: ui.add_files([track]), reopen)
 
-            # Screenless devices disable the cover mode selector.
+            # Screenless devices say so where the cover mode would be.
             ui.device = SimpleNamespace(
                 writable=True, supports_alac=True, supports_covers=False,
                 profile=SimpleNamespace(name="iPod shuffle"),
                 library=SimpleNamespace(snapshot=SimpleNamespace(device_name="iPod shuffle", playlists=())),
             )
             def screenless(d):
-                self.assertEqual(str(d.cover_mode_box["state"]), "disabled")
+                self.assertEqual(d.cover_mode_note["text"], "当前机型不显示封面。")
                 self.assertIn("不支持显示封面", d.hint["text"])
                 d.cancel()
 
@@ -627,7 +638,7 @@ class WindowsUITests(unittest.TestCase):
         window.update()
         try:
             ui._show_progress()
-            ui._track_progress("检查歌曲 1/1 · portrait.m4a")
+            ui._track_progress(counted("检查歌曲 1/1 · portrait.m4a", 1, 1))
             self.assertEqual(str(ui.progress["mode"]), "determinate")
             self.assertEqual(float(ui.progress["maximum"]), 1.0)
             self.assertAlmostEqual(float(ui.progress["value"]), 0.5)
@@ -645,13 +656,19 @@ class WindowsUITests(unittest.TestCase):
             self.assertEqual(float(ui.progress["maximum"]), 100.0)
             self.assertGreaterEqual(float(ui.progress["value"]), before)
 
-            ui._track_progress("正在下载更新 5.0 MB · 42%")
+            ui._track_progress(share("正在下载更新 5.0 MB · 42%", 42, 100))
             self.assertEqual(str(ui.progress["mode"]), "determinate")
             self.assertEqual(float(ui.progress["maximum"]), 100.0)
             self.assertEqual(float(ui.progress["value"]), 42.0)
 
+            # Text alone never moves the bar: a song called "100%" used to fill it.
+            ui._track_progress(counted("复制并校验 3/10 · 100%", 3, 10))
+            self.assertEqual((float(ui.progress["maximum"]), float(ui.progress["value"])), (10.0, 2.5))
+            ui._track_progress("复制并校验 3/10 · 100%")
+            self.assertEqual(str(ui.progress["mode"]), "indeterminate")
+
             # Ending after a small determinate batch must also restore maximum=100 for the next task.
-            ui._track_progress("准备删除 1/1 · track.m4a")
+            ui._track_progress(counted("准备删除 1/1 · track.m4a", 1, 1))
             self.assertEqual(float(ui.progress["maximum"]), 1.0)
             ui._end_progress()
             self.assertEqual(str(ui.progress["mode"]), "indeterminate")
@@ -662,7 +679,6 @@ class WindowsUITests(unittest.TestCase):
             ui._end_progress()
 
     def test_import_dialog_cd_lossless_mode_selector_and_default_persistence(self):
-        from audio_convert import LOSSLESS_MODES
         with TemporaryDirectory() as tmp:
             site = Path(tmp).resolve()
             settings = site / "settings.json"
@@ -686,10 +702,10 @@ class WindowsUITests(unittest.TestCase):
                 self.assertEqual(d.rows[mp3].mode, "copy")
                 self.assertNotIn("alac-cd", d.rows[mp3].choices)
 
-                # Switching default lossless preset to CD immediately updates eligible tracks & persists.
-                d.lossless_mode_box.set(LOSSLESS_MODES["cd"])
-                d.lossless_mode_box.event_generate("<<ComboboxSelected>>")
-                window.update()
+                # Switching default lossless preset to CD in 设置 immediately updates eligible tracks & persists.
+                d.open_settings()
+                s = ui.settings_dialog
+                pick(s, "lossless_mode", "cd")
                 self.assertEqual(d.lossless_mode, "cd")
                 self.assertEqual(ui.lossless_mode, "cd")
                 self.assertEqual(json.loads(settings.read_text(encoding="utf8"))["lossless_mode"], "cd")
@@ -700,6 +716,7 @@ class WindowsUITests(unittest.TestCase):
                 window.update()
                 self.assertEqual(d.mode.get(), MODE_NAMES["alac-cd"])
                 self.assertIn("CD 品质", d.hint["text"])
+                s.close()
                 d.cancel()
 
             self.review(window, lambda: ui.add_files([hires, cd_wav, mp3]), first)
@@ -708,23 +725,23 @@ class WindowsUITests(unittest.TestCase):
             def reopen(d):
                 self.assertEqual(d.lossless_mode, "cd")
                 self.assertEqual(d.rows[hires].mode, "alac-cd")
-                d.lossless_mode_box.set(LOSSLESS_MODES["auto"])
-                d.lossless_mode_box.event_generate("<<ComboboxSelected>>")
-                window.update()
+                d.open_settings()
+                s = ui.settings_dialog
+                pick(s, "lossless_mode", "auto")
                 self.assertEqual(d.rows[hires].mode, "alac-48")
                 self.assertEqual(ui.lossless_mode, "auto")
+                s.close()
                 d.cancel()
 
             self.review(window, lambda: ui.add_files([hires]), reopen)
 
-            # Non-ALAC devices disable the lossless quality selector.
+            # Non-ALAC devices convert to AAC whatever the lossless default is.
             ui.device = SimpleNamespace(
                 writable=True, supports_alac=False, supports_covers=False,
                 profile=SimpleNamespace(name="iPod shuffle 2G"),
                 library=SimpleNamespace(snapshot=SimpleNamespace(device_name="iPod shuffle", playlists=())),
             )
             def no_alac(d):
-                self.assertEqual(str(d.lossless_mode_box["state"]), "disabled")
                 self.assertEqual(d.rows[hires].mode, "aac")
                 d.cancel()
 

@@ -295,11 +295,11 @@ class VideoPodcastUITests(unittest.TestCase):
                 self.assertEqual(dlg.rows[aac_key].media_kind, "podcast")
                 self.assertEqual(dlg.field_labels["album"]["text"], "播客节目")
 
-                # Inspect video: subtitle row visible, lossless_mode_box hidden, switch to tv_show.
+                # Inspect video: subtitle row visible, lyrics row hidden, switch to tv_show.
                 dlg.tree.selection_set(str(vid))
                 window.update()
                 self.assertTrue(dlg.sub_row.winfo_manager())
-                self.assertFalse(dlg.lossless_mode_box.winfo_manager())
+                self.assertFalse(dlg.lyrics_row.winfo_manager())
                 dlg.kind_box.set(MEDIA_KIND_NAMES["tv_show"])
                 dlg.kind_box.event_generate("<<ComboboxSelected>>")
                 window.update()

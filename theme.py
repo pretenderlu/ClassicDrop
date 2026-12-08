@@ -35,6 +35,13 @@ PALETTES = {
 CURRENT = "light"
 ICON = None  # path of the .ico file, set by the application
 
+# The colour names, declared so that they exist for readers and for the linter. use() fills them in.
+NAVY = BLUE = MUTED = LINE = SIDE = SURFACE = BAR = STRIPE = HOVER = FIELD_LINE = FAINT = HOVER_LINE = ""
+NAV_HOVER = SELECTED = SELECTED_TEXT = PRESSED = ACCENT_TEXT = ACCENT_HOVER = ACCENT_PRESSED = OFF_FILL = ""
+OFF_TEXT = THUMB = THUMB_HOVER = THUMB_PRESSED = OK_FILL = OK_TEXT = WARN_FILL = WARN_TEXT = ALERT = ""
+FLOW = FLOW_TITLE = FLOW_DETAIL = ""
+FLOW_MIRROR = FLOW_SHADE = 0.0
+
 
 def use(name):
     """Switch the colours that later drawing reads. Widgets already on screen keep theirs until rebuilt."""
@@ -151,6 +158,95 @@ def wrap_lines(text, measure, width):
     return "\n".join(lines)
 
 
+def measurer(widget, font):
+    """A function giving the pixel width of a text in font on widget's display.
+
+    It asks Tk directly, so no tkinter Font object is left for a background thread to collect.
+    """
+    return lambda text: int(widget.tk.call("font", "measure", font, "-displayof", widget, text))
+
+
+def ellipsize(text, measure, width):
+    """text cut to fit width as measured by measure, with an ellipsis where it was cut."""
+    if width <= 0 or measure(text) <= width:
+        return text
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if measure(text[:middle].rstrip() + "…") <= width:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low].rstrip() + "…"
+
+
+def cell_tips(tree, px, text=None, font=None):
+    """Show a cell's complete text in a tip while the pointer rests on a cell that cuts it off.
+
+    Tk's Treeview clips text at the column edge without an ellipsis. text(row, column) returns what to show,
+    or "" for nothing; left out, the cell's own value is shown when it is wider than the cell.
+    """
+    measure = measurer(tree, font or (FONT, 10))
+    state = {"cell": None, "timer": None, "tip": None}
+
+    def cut_value(row, column):
+        if column == "#0":
+            return ""
+        value, box = str(tree.set(row, column)), tree.bbox(row, column)
+        return value if value and box and measure(value) > box[2] - px(12) else ""
+
+    def hide(_=None):
+        if state["timer"] is not None:
+            try:
+                tree.after_cancel(state["timer"])
+            except tk.TclError:
+                pass
+            state["timer"] = None
+        if state["tip"] is not None:
+            try:
+                state["tip"].destroy()
+            except tk.TclError:
+                pass
+            state["tip"] = None
+
+    def show(row, column, x, y):
+        state["timer"] = None
+        if not tree.winfo_exists() or state["cell"] != (row, column) or not tree.exists(row):
+            return
+        shown = (text or cut_value)(row, column)
+        if not shown:
+            return
+        tip = state["tip"] = tk.Toplevel(tree)
+        tip.wm_overrideredirect(True)
+        try:
+            tip.wm_attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        tip.configure(bg=FIELD_LINE)
+        tk.Label(tip, text=shown, bg=BAR, fg=NAVY, font=(FONT, 9), justify="left", padx=px(7), pady=px(4),
+                 wraplength=px(420)).pack(padx=1, pady=1)
+        tip.update_idletasks()
+        left = min(x + px(12), tip.winfo_screenwidth() - tip.winfo_reqwidth() - px(4))
+        tip.wm_geometry(f"+{max(0, left)}+{y + px(18)}")
+
+    def move(event):
+        row, column = tree.identify_row(event.y), tree.identify_column(event.x)
+        if (row, column) == state["cell"]:
+            return
+        hide()
+        state["cell"] = (row, column)
+        if row and column:
+            state["timer"] = tree.after(450, show, row, column, event.x_root, event.y_root)
+
+    def leave(_=None):
+        hide()
+        state["cell"] = None
+
+    tree.bind("<Motion>", move, add="+")
+    for sequence in ("<Leave>", "<Button-1>", "<Button-2>", "<Button-3>", "<MouseWheel>", "<KeyPress>", "<Destroy>"):
+        tree.bind(sequence, leave, add="+")
+
+
 def scaler(widget):
     # Tk on macOS reports 72 points per inch; Windows is designed at 96 dpi.
     zoom = widget.winfo_fpixels("1i") / (72 if sys.platform == "darwin" else 96)
@@ -196,6 +292,49 @@ def flat_button(style, name, *, padding, fill, edge, hover, text=None, off_fill=
               foreground=[("disabled", off_text or FAINT)])
 
 
+def _scale_art(px, background):
+    """Pictures for a slider on the given background: the rail, then the knob at rest, under the pointer and off."""
+    fine, height = 4, px(16)  # drawn large and shrunk, so the round edges stay smooth
+    rail = Image.new("RGB", (height * fine, height * fine), background)
+    thick = px(4) * fine
+    ImageDraw.Draw(rail).rounded_rectangle(
+        (0, (height * fine - thick) // 2, height * fine - 1, (height * fine + thick) // 2 - 1),
+        radius=thick // 2, fill=LINE)
+    art = [rail]
+    for fill in (BLUE, ACCENT_HOVER, THUMB):
+        knob = Image.new("RGB", (height * fine, height * fine), background)
+        size = px(13) * fine
+        edge = (height * fine - size) // 2
+        ImageDraw.Draw(knob).ellipse((edge, edge, edge + size - 1, edge + size - 1), fill=fill)
+        art.append(knob)
+    return [image.resize((height, height), Image.Resampling.LANCZOS) for image in art]
+
+
+def _flat_scales(root, style, px):
+    """Sliders as a thin rail with a round knob, in place of clam's bevelled trough and ridged handle.
+
+    Tk draws image elements opaque, so there is one set per background a slider sits on: the default style on
+    the window's own colour and Bar.Horizontal.TScale on the bars. The pictures are repainted when the theme
+    changes; elements cannot be created twice.
+    """
+    first = not hasattr(root, "scale_pictures")
+    if first:
+        root.scale_pictures = {}
+    for prefix, background in (("", SURFACE), ("Bar.", BAR)):
+        art = _scale_art(px, background)
+        if first:
+            rail, knob, hover, off = root.scale_pictures[prefix] = [ImageTk.PhotoImage(a, master=root) for a in art]
+            style.element_create(prefix + "Flat.Scale.trough", "image", rail, border=(px(6), 0), sticky="we")
+            style.element_create(prefix + "Flat.Scale.slider", "image", knob, ("disabled", off), ("active", hover),
+                                 sticky="")
+        else:
+            for picture, image in zip(root.scale_pictures[prefix], art):
+                picture.paste(image)
+        style.layout(prefix + "Horizontal.TScale", [(prefix + "Flat.Scale.trough", {"sticky": "we", "children": [
+            (prefix + "Flat.Scale.slider", {"side": "left", "sticky": ""})]})])
+        style.configure(prefix + "Horizontal.TScale", background=background)
+
+
 def apply(root, px):
     """Configure every ttk style for the current theme. Safe to call again after use()."""
     style = ttk.Style(root)
@@ -227,6 +366,10 @@ def apply(root, px):
                     lightcolor=THUMB, darkcolor=THUMB, gripcount=0, arrowsize=px(9), relief="flat")
     thumb = [("disabled", SURFACE), ("pressed", THUMB_PRESSED), ("active", THUMB_HOVER)]
     style.map("Vertical.TScrollbar", background=thumb, lightcolor=thumb, darkcolor=thumb)
+    # The same scrollbar on the sidebar's own colour.
+    style.configure("Side.Vertical.TScrollbar", troughcolor=SIDE, bordercolor=SIDE)
+    side_thumb = [("disabled", SIDE), ("pressed", THUMB_PRESSED), ("active", THUMB_HOVER)]
+    style.map("Side.Vertical.TScrollbar", background=side_thumb, lightcolor=side_thumb, darkcolor=side_thumb)
     style.configure("Treeview", background=SURFACE, fieldbackground=SURFACE, foreground=NAVY,
                     rowheight=px(32), borderwidth=0, bordercolor=LINE, lightcolor=SURFACE, darkcolor=SURFACE)
     style.map("Treeview", background=[("selected", SELECTED)], foreground=[("selected", SELECTED_TEXT)],
@@ -259,6 +402,7 @@ def apply(root, px):
     style.configure("TProgressbar", troughcolor=LINE, background=BLUE, bordercolor=LINE, lightcolor=BLUE,
                     darkcolor=BLUE, thickness=px(6))
     style.configure("TSeparator", background=LINE, lightcolor=LINE, darkcolor=LINE, bordercolor=LINE)
+    _flat_scales(root, style, px)
     return style
 
 

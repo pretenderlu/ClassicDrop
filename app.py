@@ -3,7 +3,6 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from queue import Empty, Queue
-import re
 import shutil
 import subprocess
 import sys
@@ -18,7 +17,7 @@ if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(BASE / "vendor"))
 
 from PIL import Image, ImageTk
-from tkinterdnd2 import DND_FILES, TkinterDnD
+from tkinterdnd2 import TkinterDnD  # noqa: F401  (the tests create their windows through app.TkinterDnD)
 from audio_convert import DEFAULT_LOSSLESS_MODE, LABELS, LOSSLESS_MODES
 from cover_dialog import BatchCoverDialog, CoverSearchDialog
 from coverflow import CoverFlow
@@ -29,12 +28,14 @@ from duplicates import DEFAULT_DUPLICATE_MODE, DUPLICATE_MODES, DuplicateResolut
 import encoders
 import mac_update
 from import_dialog import ALL_MEDIA_TYPES, AUDIO_TYPES, ImportDialog, MEDIA_KIND_NAMES, NewPlaylist, playlist_targets
-from media_player import AudioPlayer, VideoPreviewDialog, decode_audio_wav, format_clock
+from media_player import AudioPlayer, ChunkedPlayback, VideoPreviewDialog, format_clock
 import native_photos
-from online_covers import AlbumTarget, DEFAULT_COVER_REGION, normalize_region
+from online_covers import AlbumTarget, normalize_region
 from photo_panel import PhotoPanel
 from podcast_dialog import PodcastFeedDialog
 from ratings import RatingMixin
+from settings_dialog import SettingsDialog
+from transfer_panel import TransferPanel
 import theme
 from library import (CDB, DB, SD, UNSIGNABLE_REASONS, Device, MediaType, PlaylistKind, editable_playlist,
                      inside, is_audiobook, is_managed_media, is_music, is_podcast, is_video, listening,
@@ -42,14 +43,16 @@ from library import (CDB, DB, SD, UNSIGNABLE_REASONS, Device, MediaType, Playlis
                      reclassify_tracks, rename_device, rename_playlist)
 from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_MODES, read_embedded_lyrics, supports_embedded_lyrics)
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, device_covers, load_cover, square_cover
-from transfer import (MANUAL_BACKUP_KEEP, STAGE, apply_device_covers, backup_summary, clear_device_covers,
-                      export_tracks, format_bytes, has_pending_recovery, prune_backups, recover_interrupted,
-                      scan_device_lyrics, transfer, transfer_with_duplicates, update_device_lyrics)
+from transfer import (MANUAL_BACKUP_KEEP, apply_device_covers, backup_summary, export_tracks, format_bytes,
+                      has_pending_recovery, library_swap_pending, prune_backups, recover_interrupted,
+                      repair_missing_database, scan_device_lyrics, transfer, transfer_with_duplicates,
+                      update_device_lyrics)
 from updates import PROJECT_URL, Release, check_for_updates, download_update, issue_url, plain_notes, release_history, version_key
 from version import __version__
 from video_convert import (CLASSIC_VIDEO, DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE,
                            DEFAULT_VIDEO_FIT, SUBTITLE_SIZES, VIDEO_FIT_MODES, cleanup_video_cache)
 import cpuarch
+from progress import Cancelled, share as progress_share
 import system
 
 BACKUPS = system.DATA / "Backups"
@@ -66,7 +69,9 @@ def _asset_path(*parts):
 
 
 def _has_library(path):
-    return (path / DB).is_file() or (path / CDB).is_file() or (path / SD).is_file()
+    # A commit cut off while swapping the library leaves none of the three, only its journal.
+    return ((path / DB).is_file() or (path / CDB).is_file() or (path / SD).is_file()
+            or library_swap_pending(path))
 
 
 def discover():
@@ -97,14 +102,35 @@ def _media_batch_kind(songs):
     return "music"
 
 
+# How a batch of each kind is counted and named in messages.
+BATCH_WORDS = {
+    "music": ("首", "歌曲"),
+    "video": ("部", "视频"),
+    "podcast": ("期", "播客"),
+    "audiobook": ("条", "有声书"),
+    "mixed": ("项", "内容"),
+}
+
+
+def _counted(kind, count):
+    """'3 部视频' or '2 条有声书'. Songs and mixed batches go without the noun: '5 首', '4 项'."""
+    unit, noun = BATCH_WORDS[kind]
+    return f"{count} {unit}" + ("" if kind in ("music", "mixed") else noun)
+
+
 class App(RatingMixin):
-    def __init__(self, window, browse="all", settings=None, check_updates=False):
+    def __init__(self, window, browse="all", settings=None, check_updates=False, watch_devices=False):
         """settings is the file that remembers the theme and browsing mode. Without it nothing is read or saved.
 
-        check_updates asks GitHub for a newer release shortly after start.
+        check_updates asks GitHub for a newer release shortly after start. watch_devices notices an iPod being
+        plugged in or pulled without the user pressing 刷新.
         """
         self.window = window
+        self._watching = watch_devices
+        self._volumes_seen = None
+        self._looking_at_volumes = False
         self.latest_update = self.update_dialog = self.feedback_dialog = self.support_dialog = None
+        self.settings_dialog = None
         self.history_stamp = 0
         self.settings = settings
         saved = {}
@@ -159,8 +185,7 @@ class App(RatingMixin):
         self.video_fit = video_fit
         self.confirmed_unverified = confirmed_unverified
         self.audio_player = AudioPlayer()
-        self._play_cancel = Event()
-        self._play_gen = 0
+        self._playback = None  # the ChunkedPlayback feeding audio_player
         self._play_meta = None
         self._play_dragging = False
         self._video_dialog = None
@@ -172,6 +197,7 @@ class App(RatingMixin):
         self.group_art_rows = {}
         self.group_loaded_iids = set()
         self.group_paint_after = None
+        self.nav_full, self.group_full = {}, {}  # complete texts of the sidebar and album-list rows that are cut
         self.covers, self.cover_reads, self.sharp_covers, self.cover_thumbs = {}, {}, {}, {}
         self.nav_shown = self.columns_shown = self.usage = None
         self.listening = {}
@@ -197,6 +223,8 @@ class App(RatingMixin):
         window.after(120, theme.title_bar, window)
         if check_updates:
             window.after(1500, self.check_updates)
+        if watch_devices:
+            window.after(2000, self._watch_devices)
         window.protocol("WM_DELETE_WINDOW", self.close)
         window.report_callback_exception = self._callback_error
 
@@ -248,14 +276,23 @@ class App(RatingMixin):
         self.eject_button = ttk.Button(device_actions, text="弹出设备", command=self.eject)
         self.eject_button.grid(row=1, columnspan=2, sticky="ew", pady=px(5, 0))
         tk.Label(side, text="资料库", font=(theme.FONT, 9), bg=theme.SIDE, fg=theme.MUTED).grid(row=2, sticky="w", padx=px(20), pady=px(16, 0))
-        self.nav = ttk.Treeview(side, style="Nav.Treeview", show="tree", selectmode="browse", columns=("count",))
+        nav_box = tk.Frame(side, bg=theme.SIDE)
+        nav_box.grid(row=3, sticky="nsew", padx=px(10), pady=px(5, 10))
+        nav_box.columnconfigure(0, weight=1)
+        nav_box.rowconfigure(0, weight=1)
+        self.nav = ttk.Treeview(nav_box, style="Nav.Treeview", show="tree", selectmode="browse", columns=("count",))
         self.nav.column("#0", stretch=True, minwidth=px(60))
         self.nav.column("count", width=px(54), stretch=False, anchor="e")
         self._nav_count_font = tkfont.Font(root=w, font=(theme.FONT, 10))
         self.nav.tag_configure("group", foreground=theme.MUTED, font=(theme.FONT, 9))
-        self.nav.grid(row=3, sticky="nsew", padx=px(10), pady=px(5, 10))
+        self.nav.grid(row=0, column=0, sticky="nsew")
+        # Many playlists or a short window: without a scrollbar nothing shows that the list goes on.
+        self.nav_scroll = ttk.Scrollbar(nav_box, orient="vertical", style="Side.Vertical.TScrollbar",
+                                        command=self.nav.yview)
+        self.nav.configure(yscrollcommand=self._on_nav_yscroll)
         self.nav.bind("<<TreeviewSelect>>", self.navigate)
         theme.hover_rows(self.nav, theme.NAV_HOVER)
+        theme.cell_tips(self.nav, px, text=lambda row, _column: self.nav_full.get(row, ""))
         self.new_list = ttk.Button(side, text="＋ 新建播放列表", command=self.change_playlist)
         self.new_list.grid(row=4, sticky="ew", padx=px(18), pady=px(0, 4))
         self.tools_button = ttk.Button(side, text="工具与备份 ▾", command=self.tools_menu)
@@ -340,6 +377,7 @@ class App(RatingMixin):
         else:
             self.groups.bind("<Button-3>", self.group_context_click)
         theme.hover_rows(self.groups, theme.STRIPE)
+        theme.cell_tips(self.groups, px, text=lambda row, _column: self.group_full.get(row, ""))
         self.no_cover = ImageTk.PhotoImage(theme.blank_cover(px(40)), master=w)
         right = tk.Frame(content, bg=theme.SURFACE)
         right.grid(row=0, column=1, sticky="nsew")
@@ -347,6 +385,7 @@ class App(RatingMixin):
         right.rowconfigure(1, weight=1)
         self.flow = CoverFlow(right, px, picture=self._flow_picture, on_pick=self.choose_album, wanted=self._want_covers)
         self.flow.grid(row=0, sticky="ew", pady=px(0, 10))
+        content.bind("<Configure>", self._fit_flow, add="+")
         holder = tk.Frame(right, bg=theme.LINE, padx=1, pady=1)
         holder.grid(row=1, sticky="nsew")
         holder.columnconfigure(0, weight=1)
@@ -371,11 +410,13 @@ class App(RatingMixin):
         self.tree.bind("<Delete>", self.delete_key)
         self.tree.bind("<space>", self._space_play)
         self.tree.bind("<<TreeviewSelect>>", self._picked)
+        theme.cell_tips(self.tree, px)
         w.bind(f"<{MOD}-f>", lambda _: self.find.focus_set())
         w.bind(f"<{MOD}-o>", lambda _: self.pick_files())
         w.bind(f"<{MOD}-Return>", lambda _: self.send())
         w.bind("<F5>", lambda _: self.refresh())
         w.bind("<F2>", lambda _: self.change_device_name())
+        w.bind(f"<{MOD}-comma>", lambda _: self.open_settings())
         theme.enable_file_drop((w, self.tree, self.empty), self.drop_files)
         self.player_bar = tk.Frame(body, bg=theme.BAR, highlightthickness=1, highlightbackground=theme.LINE,
                                    padx=px(10), pady=px(6))
@@ -390,7 +431,8 @@ class App(RatingMixin):
         self.player_title.grid(row=0, column=2, sticky="ew", padx=px(0, 10))
         self.player_pos_var = tk.DoubleVar(w, 0.0)
         self.player_slider = ttk.Scale(self.player_bar, from_=0.0, to=1.0, variable=self.player_pos_var,
-                                       orient="horizontal", length=px(200), command=self._on_player_slide)
+                                       orient="horizontal", length=px(200), command=self._on_player_slide,
+                                       style="Bar.Horizontal.TScale")
         self.player_slider.grid(row=0, column=3, padx=px(0, 10))
         self.player_slider.bind("<ButtonPress-1>", self._player_drag_start)
         self.player_slider.bind("<ButtonRelease-1>", self._player_drag_end)
@@ -398,8 +440,14 @@ class App(RatingMixin):
                                      font=(theme.FONT, 9))
         self.player_clock.grid(row=0, column=4)
         self.player_bar.grid_remove()
+        self.transfer_panel = TransferPanel(body, px, on_cancel=self._cancel_transfer,
+                                            on_done=lambda: self.transfer_panel.hide(),
+                                            on_eject=self._eject_after_transfer,
+                                            on_failures=self._show_transfer_failures)
+        self.transfer_panel.grid(row=4, sticky="ew", pady=px(8, 0))
+        self.transfer_panel.grid_remove()
         foot = tk.Frame(body, bg=theme.SURFACE)
-        foot.grid(row=4, sticky="ew", pady=px(12, 0))
+        foot.grid(row=5, sticky="ew", pady=px(12, 0))
         ttk.Button(foot, text="添加歌曲", command=self.pick_files).pack(side="left")
         ttk.Button(foot, text="导入文件夹", command=self.pick_folder).pack(side="left", padx=px(6, 0))
         self.podcast_button = ttk.Button(foot, text="播客订阅", command=self.open_podcast_rss)
@@ -438,6 +486,26 @@ class App(RatingMixin):
         self.update_dot.bind("<Button-1>", lambda _: self.open_versions())
         self._offer_update()
 
+    def _on_nav_yscroll(self, first, last):
+        """Show the sidebar's scrollbar only while the list is longer than its room."""
+        self.nav_scroll.set(first, last)
+        if float(first) <= 0.0 and float(last) >= 1.0:
+            self.nav_scroll.grid_remove()
+        else:
+            self.nav_scroll.grid(row=0, column=1, sticky="ns")
+
+    def _fit_flow(self, event=None):
+        """Let the cover strip shrink in a short window so that the song table keeps about seven rows."""
+        if event is not None and event.widget is not self.media_content:
+            return
+        room = self.media_content.winfo_height()
+        if room <= 1:
+            return
+        px = self.px
+        height = max(px(104), min(px(236), room - px(10) - px(262)))
+        if int(self.flow.cget("height")) != height:
+            self.flow.configure(height=height)
+
     def _search_changed(self, *_):
         if self.search_after:
             self.window.after_cancel(self.search_after)
@@ -449,14 +517,21 @@ class App(RatingMixin):
     def _commit_ratings(self, dev, report, ratings):
         transfer(dev, [], BACKUPS, report, ratings=ratings)
 
-    def _work(self, status, function, done):
+    def _work(self, status, function, done, *, panel_title=None):
+        """Run function(report) in the background and done(result) on the interface thread.
+
+        With panel_title the transfer panel opens and follows the work instead of the small bar in the footer.
+        """
         if self.busy:
             return
         self.stop_playback()
         self.busy = True
         self.status.set(status)
         self._buttons()
-        self.progress_after = self.window.after(300, self._show_progress)
+        if panel_title:
+            self.transfer_panel.start(panel_title)
+        else:
+            self.progress_after = self.window.after(300, self._show_progress)
         diagnostics.log.info("%s", status)
         def report(text):
             diagnostics.log.info("%s", text)
@@ -492,15 +567,14 @@ class App(RatingMixin):
             self.progress.start(18)
 
     def _track_progress(self, text):
-        step = re.match(r"\D*(\d+)/(\d+) · ", text)
-        share = re.search(r" · (\d+)%$", text)
-        if share:
+        """The bar follows the numbers a Progress line carries; any other line makes it run indeterminate."""
+        fraction, step, total = (getattr(text, name, None) for name in ("fraction", "step", "total"))
+        if fraction is not None:
             self.progress.stop()
-            self.progress.configure(mode="determinate", maximum=100, value=max(0, min(int(share[1]), 100)))
-        elif step and int(step[2]):
-            total = int(step[2])
+            self.progress.configure(mode="determinate", maximum=100, value=round(fraction * 100))
+        elif step is not None and total:
             self.progress.stop()
-            self.progress.configure(mode="determinate", maximum=total, value=max(0.0, min(int(step[1]) - 0.5, total)))
+            self.progress.configure(mode="determinate", maximum=total, value=max(0.0, min(step - 0.5, total)))
         else:
             if str(self.progress["mode"]) != "indeterminate" or float(self.progress["maximum"]) != 100:
                 self.progress.stop()
@@ -523,11 +597,17 @@ class App(RatingMixin):
                     kind, data = self.events.get_nowait()
                     if kind == "status":
                         self.status.set(data)
-                        self._track_progress(data)
+                        if self.transfer_panel.running:
+                            self.transfer_panel.update_line(data)
+                        else:
+                            self._track_progress(data)
                     elif kind == "update":
                         self._update_checked(*data)
                     elif kind == "history":
                         self._history_arrived(*data)
+                    elif kind == "volumes":
+                        self._looking_at_volumes = False
+                        self._volumes_changed(*data)
                     elif kind == "cover":
                         stamp, art, image = data
                         self.cover_pending.discard(art)
@@ -535,13 +615,6 @@ class App(RatingMixin):
                             self.sharp_covers[art] = image
                             if image:
                                 self.flow.refresh(art)
-                    elif kind == "play_ready":
-                        self._finish_audio_load(*data)
-                    elif kind == "play_error":
-                        gen, message = data
-                        if gen == self._play_gen:
-                            self.stop_playback()
-                            self.status.set(f"试听失败：{message}")
                     else:
                         self.busy = False
                         self._end_progress()
@@ -552,6 +625,8 @@ class App(RatingMixin):
                             callback(result)
                         else:
                             self.status.set("操作未完成，请查看提示。")
+                            if self.transfer_panel.running:
+                                self.transfer_panel.finish("传输未完成", data, ok=False)
                             self._show_error("ClassicDrop", data)
             except Empty:
                 pass
@@ -562,7 +637,9 @@ class App(RatingMixin):
 
     def _buttons(self):
         writable = self.device and self.device.writable and not self.busy
-        self.eject_button.configure(state="normal" if self.device and self.device.usb_instance and not self.busy else "disabled")
+        can_eject = bool(self.device and self.device.usb_instance and not self.busy)
+        self.eject_button.configure(state="normal" if can_eject else "disabled")
+        self.transfer_panel.set_eject_state(can_eject)
         allowed = writable and self.pending
         self.send_button.configure(text=f"传入 iPod  ({len(self.pending)})" if self.pending else "传入 iPod",
                                    state="normal" if allowed else "disabled")
@@ -617,6 +694,50 @@ class App(RatingMixin):
                     after()
             self._work("正在查找 iPod…", lambda _: discover(), found)
 
+    def _watch_devices(self):
+        """Every two seconds, see in the background which volumes there are and whether a new one is an iPod.
+
+        Listing volumes does not touch the disks. Only a volume that has just appeared is looked into.
+        """
+        try:
+            if not (self.busy or _disabled(self.window) or self._looking_at_volumes):
+                self._looking_at_volumes = True
+                seen = self._volumes_seen
+
+                def look():
+                    try:
+                        volumes = set(system.volumes())
+                        found = [v for v in sorted(volumes - seen) if _has_library(v)] if seen is not None else []
+                    except Exception:  # a volume vanishing in the middle of the listing is not worth a report
+                        volumes, found = None, []
+                    self.events.put(("volumes", (volumes, found)))
+
+                Thread(target=look, daemon=True).start()
+        finally:
+            if self._watching and self.window.winfo_exists():
+                self.window.after(2000, self._watch_devices)
+
+    def _volumes_changed(self, volumes, found):
+        """volumes is what is mounted now; found are the iPods among the volumes that were not there before."""
+        if volumes is None or self.busy or _disabled(self.window):
+            return  # not recorded, so the same change shows again on the next look
+        seen, self._volumes_seen = self._volumes_seen, volumes
+        dev = self.device
+        if dev is None:
+            if len(found) == 1:
+                self.load(found[0])
+        elif seen is not None and dev.root in seen and dev.root not in volumes:
+            name = dev.library.snapshot.device_name or "iPod"
+            self.stop_playback()
+            self.pending_ratings = {}
+            self._cancel_rating_timer()
+            self._show_pending()
+            self.device = None
+            if not isinstance(self.queue_target, NewPlaylist):
+                self.queue_target = None
+            self.render()
+            self.status.set(f"「{name}」已断开。")
+
     def pick_device(self):
         if not self.busy:
             folder = filedialog.askdirectory(title="选择包含 iPod_Control 的设备根目录", parent=self.window)
@@ -663,6 +784,8 @@ class App(RatingMixin):
         self._buttons()
         side = self.px(40)
         def read(_):
+            # A power cut inside the final library swap leaves no library to open. Put it back first.
+            repaired = repair_missing_database(folder, BACKUPS)
             device = None
             if light:
                 device = old.reload()
@@ -704,9 +827,9 @@ class App(RatingMixin):
                 except Exception as exc:
                     diagnostics.log.warning("读取 iPod 照片库失败：%s", exc)
                     photo_lib = None
-            return device, usage, covers_bundle, listening(device), photo_lib
+            return device, usage, covers_bundle, listening(device), photo_lib, repaired
         def loaded(result):
-            device, usage, covers_bundle, heard, photo_lib = result
+            device, usage, covers_bundle, heard, photo_lib, repaired = result
             self._hide_device(device)
             self.device = device
             self.photo_lib = photo_lib
@@ -726,6 +849,10 @@ class App(RatingMixin):
                            "每次改动前的曲库都会备份在电脑上，传歌后请在 iPod 上核对。")
             if not device.writable:
                 message = readonly_message(device)
+            if repaired == "forward":
+                message = "上次写入在替换曲库的最后一步中断，已把校验过的新曲库放回原位。"
+            elif repaired == "back":
+                message = "上次写入在替换曲库的最后一步中断，已用电脑上的备份还原原曲库。"
             if has_pending_recovery(device.root):
                 message += " 检测到中断记录，请先点「工具与备份 → 恢复中断操作」。"
             self.status.set(message)
@@ -874,9 +1001,28 @@ class App(RatingMixin):
         if not from_dialog:
             self.status.set(f"歌词处理已设为：{LYRICS_MODES[mode]}（对后续传入的歌曲生效）。")
 
+    def open_settings(self, import_dialog=None):
+        """The 设置 window, over the main window or over the import preview it was opened from."""
+        dialog = self.settings_dialog
+        if dialog is not None and dialog.winfo_exists():
+            dialog.lift()
+            dialog.focus_set()
+            return dialog
+        if import_dialog is None and _disabled(self.window):
+            return None  # another window has the main one disabled; it opens 设置 itself when it can
+        parent = import_dialog if import_dialog is not None else self.window
+
+        def closed():
+            self.settings_dialog = None
+
+        self.settings_dialog = SettingsDialog(parent, self, import_dialog=import_dialog, on_close=closed)
+        return self.settings_dialog
+
     def set_theme(self, name):
         if name == theme.CURRENT or name not in theme.THEMES or self.busy or _disabled(self.window):
             return
+        reopen = self.settings_dialog is not None and self.settings_dialog.winfo_exists()
+        self.settings_dialog = None
         self.stop_playback()
         self._cancel_group_paint()
         self.cover_images.clear()
@@ -893,6 +1039,8 @@ class App(RatingMixin):
         self.render()
         self._show_pending()
         theme.title_bar(self.window)
+        if reopen:
+            self.open_settings()  # it went with the old widgets; bring it back in the new colours
 
     def _picked(self, _):
         self._buttons()
@@ -1090,14 +1238,22 @@ class App(RatingMixin):
             self.group_arts = {}
             self.group_art_rows = {}
             self.group_loaded_iids = set()
+            self.group_full = {}
+            # Room for a line: the pane's fixed width less its border, scrollbar, cover and padding.
+            room = self.px(236 - 2 - 14 - 40 - 14 - 4)
+            measure = theme.measurer(self.groups, (theme.FONT, 10))
             if not by_album:
                 self.groups.insert("", "end", image=self.no_cover, text=f"  全部歌手\n  {len(listed)} 位，{len(rows)} 首")
             for name, members in listed.items():
                 tracks = [row[0] for row in members]
                 detail = (self._album_detail(tracks) if by_album
                           else f"{len({t.album.strip() for t in tracks})} 张专辑 · {len(tracks)} 首")
-                iid = self.groups.insert("", "end", image=self.no_cover,
-                                         text=f"  {name or ('未知专辑' if by_album else '未知歌手')}\n  {detail}")
+                label = name or ("未知专辑" if by_album else "未知歌手")
+                lines = "  " + label, "  " + detail
+                shown = tuple(theme.ellipsize(line, measure, room) for line in lines)
+                iid = self.groups.insert("", "end", image=self.no_cover, text="\n".join(shown))
+                if shown != lines:
+                    self.group_full[iid] = f"{label}\n{detail}"
                 art = self._art(tracks)
                 if art:
                     self.group_arts[iid] = art
@@ -1194,14 +1350,22 @@ class App(RatingMixin):
             top = self.nav.yview()[0]
             all_counts = [str(cnt) for _, _, cnt in sidebar[0] if cnt != ""] + [str(cnt) for _, cnt in sidebar[1]]
             widest = max((self._nav_count_font.measure(txt) for txt in all_counts), default=0)
-            self.nav.column("count", width=max(self.px(54), widest + self.px(18)))
+            count_width = max(self.px(54), widest + self.px(18))
+            self.nav.column("count", width=count_width)
+            # Room for a name: the sidebar's fixed width less its margins, the count column and a scrollbar.
+            room = self.px(210 - 20 - 18 - 12) - count_width
+            measure = theme.measurer(self.nav, (theme.FONT, 10))
+            self.nav_full = {}
             self.nav.delete(*self.nav.get_children())
             for i, (_, lbl, cnt) in enumerate(sidebar[0]):
                 self.nav.insert("", "end", iid=str(i), text=lbl, values=(cnt,))
             if lists:
                 self.nav.insert("", "end", iid="group", text="播放列表", tags=("group",))
             for i, (name, count) in enumerate(sidebar[1], len(sidebar[0])):
-                self.nav.insert("", "end", iid=str(i), text=name, values=(count,))
+                shown = theme.ellipsize(name, measure, room)
+                if shown != name:
+                    self.nav_full[str(i)] = name
+                self.nav.insert("", "end", iid=str(i), text=shown, values=(count,))
             self.nav.yview_moveto(top)
         chosen = (str(self.keys.index(self.view)),) if self.view in self.keys else ()
         if self.nav.selection() != chosen:
@@ -1321,6 +1485,7 @@ class App(RatingMixin):
             self.browse_bar.grid_remove()
         self.album_rows = {}
         if browsing and not video_view and self.browse != "all":
+            listed = bool(data)
             data = self._show_groups(data, (self.view, self.browse, query, id(snap)))
             if podcast_view:
                 data = [(row[0], (str(i), *row[1][:2], *row[1][3:]), row[2]) for i, row in enumerate(data, 1)]
@@ -1332,8 +1497,13 @@ class App(RatingMixin):
                 data = [(row[0], ((f"{place(row)[0]}-{row[0].track_number}" if len(discs) > 1 else row[0].track_number)
                                   if row[0].track_number else "", *row[1][:2], *row[1][3:]), row[2])
                         for row in sorted(data, key=place)]
-            self.group_pane.grid()
-            self.flow.grid()
+            if listed:
+                self.group_pane.grid()
+                self.flow.grid()
+            else:
+                # Nothing to list: only the hint in the table shows, not an empty album list and an empty strip.
+                self.group_pane.grid_remove()
+                self.flow.grid_remove()
         elif browsing and data:
             # Every song/video stays listed. The strip follows the selected item and jumps to it when clicked.
             self.group = None
@@ -1364,7 +1534,7 @@ class App(RatingMixin):
         if not data:
             empty = ("没有匹配的条目" if query else "把音乐、有声书、播客或视频文件拖到这里" if queue_view else
                      "这里还没有有声书\n可直接拖入 M4B、MP3 或其他音频，在导入预览中选择「有声书」" if audiobook_view else
-                     "这里还没有播客\n可点下方「播客 RSS」订阅下载，或直接拖入音频" if podcast_view else
+                     "这里还没有播客\n可点下方「播客订阅」搜索并下载，或直接拖入音频" if podcast_view else
                      "这里还没有视频\n可直接把 MP4 / MKV / MOV 视频拖到这里" if video_view else
                      "连接 iPod 以查看曲库\n也可以先拖入音乐文件或文件夹" if not dev else "这里还没有歌曲")
             self.empty.configure(text=empty)
@@ -1601,9 +1771,7 @@ class App(RatingMixin):
                          allow_alac=dev.supports_alac if dev else True,
                          cover_mode=self.cover_mode,
                          supports_covers=dev.supports_covers if dev else True,
-                         on_cover_mode=lambda mode: self.set_cover_mode(mode, from_dialog=True),
                          lossless_mode=self.lossless_mode,
-                         on_lossless_mode=lambda mode: self.set_lossless_mode(mode, from_dialog=True),
                          allow_podcasts=getattr(dev, "supports_podcasts", True) if dev else True,
                          allow_video=getattr(dev, "supports_video", False) if dev else True,
                          video_profile=getattr(dev, "video_profile", None) if dev else None,
@@ -1616,10 +1784,10 @@ class App(RatingMixin):
                          video_fit=self.video_fit,
                          on_video_fit=lambda mode: self.set_video_fit(mode, from_dialog=True),
                          lyrics_mode=self.lyrics_mode,
-                         on_lyrics_mode=lambda mode: self.set_lyrics_mode(mode, from_dialog=True),
                          supports_lyrics=getattr(dev, "supports_lyrics", True) if dev else True,
                          cover_region=self.cover_region,
-                         on_cover_region=self.set_cover_region)
+                         on_cover_region=self.set_cover_region,
+                         on_open_settings=lambda dialog: self.open_settings(import_dialog=dialog))
         except Exception:
             system.WINDOWS and self.window.attributes("-disabled", False)
             raise
@@ -1651,12 +1819,7 @@ class App(RatingMixin):
             self.send(batch, previous_target=previous_target)
         else:
             qkind = _media_batch_kind(self.pending.values())
-            q_label = {
-                "video": f"待传 {len(self.pending)} 部视频",
-                "podcast": f"待传 {len(self.pending)} 期播客",
-                "mixed": f"待传 {len(self.pending)} 项",
-            }.get(qkind, f"待传 {len(self.pending)} 首")
-            self.status.set(f"{q_label}。点「传入 iPod」开始。")
+            self.status.set(f"待传 {_counted(qkind, len(self.pending))}。点「传入 iPod」开始。")
 
     def remove_pending(self):
         if self.busy or self.view != "queue":
@@ -1732,9 +1895,16 @@ class App(RatingMixin):
     def _execute_send(self, dev, reviewed, target, *, previous_target=None, decisions=None, match_existing=None):
         new_name = target.name if isinstance(target, NewPlaylist) else None
         bkind = _media_batch_kind(reviewed.values())
-        unit = {"video": "部", "podcast": "期", "mixed": "项"}.get(bkind, "首")
+        unit, noun = BATCH_WORDS[bkind]
+
+        cancel = self._transfer_cancel = Event()
 
         def done(result):
+            if result is None:  # cancelled before the commit: nothing changed, the queue stays as it was
+                self.render()
+                self.status.set("已取消本次传输，设备没有改动。")
+                self.transfer_panel.finish("已取消", "设备没有改动，待传列表保持不变。", ok=False)
+                return
             added, skipped, replaced, backup, failed = result
             failed_keys = {k for k, _, _ in failed}
             for path in reviewed:
@@ -1742,34 +1912,33 @@ class App(RatingMixin):
                     self.pending.pop(path, None)
             self._prune_video_cache()
             self.search.set("")
+            self._transfer_failures = (failed, added + replaced or skipped)
             if added == 0 and replaced == 0 and backup is None:
-                unit_dup = {"video": "部重复视频", "podcast": "期重复播客", "mixed": "项重复内容"}.get(bkind, "首重复歌曲")
+                unit_dup = f"{unit}重复{noun}"
                 self.queue_target = previous_target if self.pending and previous_target != target else None
                 self.render()
                 if failed and skipped == 0:
-                    self.status.set(f"本次未能传入（共 {len(failed)} {unit}源文件异常），未改动设备。")
-                    self._show_partial_failures(failed, succeeded=0)
+                    message = f"本次未能传入（共 {len(failed)} {unit}源文件异常），未改动设备。"
+                    title = "未能传入"
                 elif failed:
-                    self.status.set(f"已跳过 {skipped} {unit_dup}，另有 {len(failed)} {unit}因源文件异常未能传入，未改动设备。")
-                    self._show_partial_failures(failed, succeeded=skipped)
+                    message = f"已跳过 {skipped} {unit_dup}，另有 {len(failed)} {unit}因源文件异常未能传入，未改动设备。"
+                    title = "没有传入新内容"
                 else:
-                    self.status.set(f"已跳过 {skipped} {unit_dup}，未改动设备。")
+                    message = f"已跳过 {skipped} {unit_dup}，未改动设备。"
+                    title = "都已在 iPod 上"
+                self.status.set(message)
+                self.transfer_panel.finish(title, message, failures=len(failed), ok=not failed)
                 return
             if replaced:
-                dup_name = {"video": "重复视频", "podcast": "重复播客", "mixed": "重复内容"}.get(bkind, "重复歌曲")
                 parts = []
                 if added:
                     parts.append(f"已传入 {added} {unit}")
                 parts.append(f"已替换 {replaced} {unit}" if not parts else f"替换 {replaced} {unit}")
                 if skipped:
-                    parts.append(f"跳过 {skipped} {unit}{dup_name}")
+                    parts.append(f"跳过 {skipped} {unit}重复{noun}")
                 message = "，".join(parts) + "。"
             else:
-                message = {
-                    "video": f"已传入 {added} 部视频，跳过 {skipped} 部重复视频。",
-                    "podcast": f"已传入 {added} 期播客，跳过 {skipped} 期重复播客。",
-                    "mixed": f"已传入 {added} 项，跳过 {skipped} 项重复内容。",
-                }.get(bkind, f"已传入 {added} 首，跳过 {skipped} 首重复歌曲。")
+                message = f"已传入 {_counted(bkind, added)}" + (f"，跳过 {skipped} {unit}重复{noun}" if skipped else "") + "。"
             if failed:
                 message += f"另有 {len(failed)} {unit}因源文件异常已跳过。"
             if new_name is not None:
@@ -1782,12 +1951,13 @@ class App(RatingMixin):
                 if new_name is not None:
                     saved = next((p.playlist_id for p in self.device.library.snapshot.playlists if p.name == new_name), None)
                 self.queue_target = previous_target if self.pending and previous_target != target else saved
-                default_view = "videos" if bkind == "video" else "podcasts" if bkind == "podcast" else "library"
+                default_view = {"video": "videos", "podcast": "podcasts", "audiobook": "audiobooks"}.get(bkind, "library")
                 self.view = saved if saved is not None else default_view
                 self.render()
-                if failed:
-                    self._show_partial_failures(failed, succeeded=added + replaced)
 
+            if cancel.is_set():
+                message += "取消时已经开始提交，这一批已经写入。"
+            self.transfer_panel.finish("传输完成", message + "可以安全弹出设备。", failures=len(failed))
             self.load(dev.root, _guid_hex(dev), message + "可以安全弹出设备。", show_target)
 
         cover_mode = self.cover_mode
@@ -1795,21 +1965,41 @@ class App(RatingMixin):
         start_msg = {
             "video": "正在准备导入视频…",
             "podcast": "正在准备导入播客…",
+            "audiobook": "正在准备导入有声书…",
             "mixed": "正在准备导入媒体…",
         }.get(bkind, "准备传歌…")
 
         def run_send(report):
             failed = []
-            added, skipped, replaced, backup = transfer_with_duplicates(
-                dev, reviewed, BACKUPS, report,
-                decisions=decisions, match_existing=match_existing,
-                playlist_id=target if new_name is None else None,
-                new_playlist_name=new_name, cover_mode=cover_mode,
-                failed_out=failed, lyrics_mode=lyrics_mode,
-            )
+            try:
+                added, skipped, replaced, backup = transfer_with_duplicates(
+                    dev, reviewed, BACKUPS, report,
+                    decisions=decisions, match_existing=match_existing,
+                    playlist_id=target if new_name is None else None,
+                    new_playlist_name=new_name, cover_mode=cover_mode,
+                    failed_out=failed, lyrics_mode=lyrics_mode, cancelled=cancel.is_set,
+                )
+            except Cancelled:
+                return None
             return added, skipped, replaced, backup, failed
 
-        self._work(start_msg, run_send, done)
+        panel_title = {"video": "正在传入视频", "podcast": "正在传入播客", "audiobook": "正在传入有声书"}.get(
+            bkind, "正在传入 iPod")
+        self._work(start_msg, run_send, done, panel_title=panel_title)
+
+    def _cancel_transfer(self):
+        """取消 in the panel. The batch stops at its next check and is undone, unless the commit has begun."""
+        cancel = getattr(self, "_transfer_cancel", None)
+        if cancel is not None:
+            cancel.set()
+
+    def _show_transfer_failures(self):
+        failed, succeeded = getattr(self, "_transfer_failures", ((), 0))
+        self._show_partial_failures(failed, succeeded=succeeded)
+
+    def _eject_after_transfer(self):
+        self.transfer_panel.hide()
+        self.eject()
 
     def _save(self, desired, message, after_load=None):
         dev = self.device
@@ -2397,37 +2587,9 @@ class App(RatingMixin):
                                                     lambda _: self.load(dev.root, _guid_hex(dev), "中断记录已处理。")),
                          state="normal" if has_interrupted else "disabled")
         menu.add_separator()
-        looks = tk.Menu(menu, tearoff=False)
-        self.theme_choice = tk.StringVar(self.window, theme.CURRENT)
-        for name, label in theme.THEMES.items():
-            # Rebuild the window after the menu has closed.
-            looks.add_radiobutton(label=label, value=name, variable=self.theme_choice,
-                                  command=lambda name=name: self.window.after(20, self.set_theme, name))
-        menu.add_cascade(label="主题", menu=looks, state="disabled" if self.busy else "normal")
-        cover_menu = tk.Menu(menu, tearoff=False)
-        self.cover_mode_choice = tk.StringVar(self.window, self.cover_mode)
-        for mode, label in COVER_MODES.items():
-            cover_menu.add_radiobutton(label=label, value=mode, variable=self.cover_mode_choice,
-                                       command=lambda mode=mode: self.set_cover_mode(mode))
-        menu.add_cascade(label="非正方形封面", menu=cover_menu, state="disabled" if self.busy else "normal")
-        lossless_menu = tk.Menu(menu, tearoff=False)
-        self.lossless_mode_choice = tk.StringVar(self.window, self.lossless_mode)
-        for mode, label in LOSSLESS_MODES.items():
-            lossless_menu.add_radiobutton(label=label, value=mode, variable=self.lossless_mode_choice,
-                                          command=lambda mode=mode: self.set_lossless_mode(mode))
-        menu.add_cascade(label="无损默认规格", menu=lossless_menu, state="disabled" if self.busy else "normal")
-        dup_menu = tk.Menu(menu, tearoff=False)
-        self.duplicate_mode_choice = tk.StringVar(self.window, self.duplicate_mode)
-        for mode, label in DUPLICATE_MODES.items():
-            dup_menu.add_radiobutton(label=label, value=mode, variable=self.duplicate_mode_choice,
-                                     command=lambda mode=mode: self.set_duplicate_mode(mode))
-        menu.add_cascade(label="重复歌曲处理", menu=dup_menu, state="disabled" if self.busy else "normal")
-        lyr_menu = tk.Menu(menu, tearoff=False)
-        self.lyrics_mode_choice = tk.StringVar(self.window, self.lyrics_mode)
-        for mode, label in LYRICS_MODES.items():
-            lyr_menu.add_radiobutton(label=label, value=mode, variable=self.lyrics_mode_choice,
-                                     command=lambda mode=mode: self.set_lyrics_mode(mode))
-        menu.add_cascade(label="歌词处理", menu=lyr_menu, state="disabled" if self.busy else "normal")
+        # The defaults (theme, formats, covers, lyrics, duplicates, video) live in the 设置 window.
+        menu.add_command(label="设置…", accelerator="Cmd+," if system.MAC else "Ctrl+,",
+                         command=lambda: self.window.after(20, self.open_settings))
         menu.add_command(label="检查更新", command=lambda: self.check_updates(asked=True))
         menu.add_command(label="使用说明", command=lambda: messagebox.showinfo(
             "ClassicDrop " + __version__, dialogs.help_text(BACKUPS), parent=self.window))
@@ -2651,7 +2813,8 @@ class App(RatingMixin):
             messagebox.showwarning("无法更新", "请等待当前操作完成后再更新。", parent=self.window)
             return False
         if self.pending:
-            messagebox.showwarning("无法更新", f"待传列表里还有 {len(self.pending)} 首歌曲，请先传入或移除后再更新。",
+            unit, noun = BATCH_WORDS[_media_batch_kind(self.pending.values())]
+            messagebox.showwarning("无法更新", f"待传列表里还有 {len(self.pending)} {unit}{noun}，请先传入或移除后再更新。",
                                    parent=self.window)
             return False
         return True
@@ -2798,8 +2961,8 @@ class App(RatingMixin):
                 share = done * 100 // total if total else 0
                 if share != shown[0]:
                     shown[0] = share
-                    report(f"正在下载更新 {done / 2**20:.1f} MB · {share}%" if total
-                           else f"正在下载更新 {done / 2**20:.1f} MB")
+                    report(progress_share(f"正在下载更新 {done / 2**20:.1f} MB · {share}%" if total
+                                          else f"正在下载更新 {done / 2**20:.1f} MB", done, total))
             try:
                 package = download_update(info, destination, progress)
                 if system.MAC:
@@ -2918,122 +3081,89 @@ class App(RatingMixin):
         )
 
     def _start_audio_playback(self, path, title, *, key, start_s=0.0, duration_s=None, duration_ms=0):
+        """Play an audio file, or a span of it, a few minutes at a time (see ChunkedPlayback)."""
         self.stop_playback()
-        self._play_gen += 1
-        gen = self._play_gen
-        self._play_cancel = Event()
-        self._play_meta = {"key": key, "title": title, "duration_ms": duration_ms, "wav": None}
+        self._play_meta = {"key": key, "title": title}
         self.player_title.configure(text=f"正在准备：{title}")
         self.player_toggle_btn.configure(text="准备中…", state="disabled")
         self.player_slider.configure(state="disabled", to=1.0)
         self.player_pos_var.set(0.0)
         self.player_clock.configure(text="0:00 / " + (format_clock(duration_ms / 1000.0) if duration_ms else "--:--"))
         self.player_bar.grid()
-        tmp = tempfile.TemporaryDirectory(prefix="ClassicDrop-play-")
-        self.audio_player.set_temp_dir(tmp)
-        wav_path = Path(tmp.name) / "play.wav"
-        cancel, events = self._play_cancel, self.events
-
-        def worker():
-            try:
-                ok = decode_audio_wav(path, wav_path, start_s=start_s, duration_s=duration_s, cancelled=cancel.is_set)
-                if ok and not cancel.is_set():
-                    events.put(("play_ready", (gen, wav_path, title, duration_ms, key)))
-            except Exception as exc:
-                if not cancel.is_set():
-                    events.put(("play_error", (gen, diagnostics.friendly_error(exc))))
-
-        Thread(target=worker, daemon=True).start()
-
-    def _finish_audio_load(self, gen, wav_path, title, duration_ms, key):
-        if gen != self._play_gen or not self._play_meta or self._play_meta.get("key") != key:
-            return
-        try:
-            self.audio_player.load_wav(wav_path, duration_ms=duration_ms, autoplay=True)
-        except Exception as exc:
-            self.stop_playback()
-            self.status.set(f"试听不可用：{exc}")
-            return
-        actual_ms = self.audio_player.duration_ms or duration_ms
-        self._play_meta["duration_ms"] = actual_ms
-        self._play_meta["wav"] = wav_path
-        self.player_title.configure(text=title)
-        self.player_toggle_btn.configure(text="⏸ 暂停", state="normal")
-        self.player_slider.configure(state="normal", to=max(0.1, actual_ms / 1000.0))
-        self.player_pos_var.set(0.0)
-        self.player_clock.configure(text=f"0:00 / {format_clock(actual_ms / 1000.0)}")
+        self._playback = ChunkedPlayback(self.audio_player, path, start_s=start_s, duration_s=duration_s,
+                                         duration_ms=duration_ms)
+        self._playback.start(0)
 
     def toggle_playback(self):
-        if not self._play_meta:
+        playback = self._playback
+        if playback is None:
             return
-        st = self.audio_player.state
-        if st == "playing":
-            self.audio_player.pause()
-            self.player_toggle_btn.configure(text="▶ 继续")
-        elif st == "paused":
-            self.audio_player.resume()
-            self.player_toggle_btn.configure(text="⏸ 暂停")
-        elif self._play_meta.get("wav") and Path(self._play_meta["wav"]).is_file():
-            try:
-                self.audio_player.load_wav(
-                    self._play_meta["wav"],
-                    duration_ms=self._play_meta.get("duration_ms", 0),
-                    start_ms=0, autoplay=True,
-                )
-                self.player_toggle_btn.configure(text="⏸ 暂停")
-            except Exception as exc:
-                self.status.set(f"重播失败：{exc}")
+        state = playback.state
+        if state == "ended":
+            playback.start(0)
+        elif state == "paused" or (state == "loading" and playback.wants_pause):
+            playback.resume()
+        elif state in ("playing", "loading"):
+            playback.pause()
+        self._show_player_state()
 
     def _player_drag_start(self, _):
         self._play_dragging = True
 
     def _on_player_slide(self, val):
-        if self._play_dragging and self._play_meta:
-            total = (self.audio_player.duration_ms or self._play_meta.get("duration_ms", 0)) / 1000.0
-            self.player_clock.configure(text=f"{format_clock(float(val))} / {format_clock(total)}")
+        if self._play_dragging and self._playback is not None:
+            total = self._playback.duration_ms / 1000.0
+            self.player_clock.configure(text=f"{format_clock(float(val))} / "
+                                             + (format_clock(total) if total else "--:--"))
 
     def _player_drag_end(self, _):
         self._play_dragging = False
-        if not self._play_meta:
-            return
-        target_ms = int(float(self.player_pos_var.get()) * 1000)
-        if self.audio_player.state in ("playing", "paused"):
-            self.audio_player.seek(target_ms)
-        elif self._play_meta.get("wav") and Path(self._play_meta["wav"]).is_file():
-            try:
-                self.audio_player.load_wav(
-                    self._play_meta["wav"],
-                    duration_ms=self._play_meta.get("duration_ms", 0),
-                    start_ms=target_ms, autoplay=True,
-                )
-                self.player_toggle_btn.configure(text="⏸ 暂停")
-            except Exception:
-                pass
+        if self._playback is not None and self._playback.ready:
+            self._playback.seek(int(float(self.player_pos_var.get()) * 1000))
+            self._show_player_state()
+
+    def _show_player_state(self):
+        """The player bar as the playback stands: button, slider range and clock."""
+        playback = self._playback
+        state = playback.state
+        if not playback.ready:
+            return  # still preparing the first chunk
+        if self._play_meta.get("title_shown") is None:
+            self._play_meta["title_shown"] = True
+            self.player_title.configure(text=self._play_meta["title"])
+            self.player_slider.configure(state="normal")
+        label = {"playing": "⏸ 暂停", "paused": "▶ 继续", "ended": "▶ 重播"}.get(state)
+        if label is None:  # between two chunks, or after a seek: the button keeps doing what it did
+            label = "▶ 继续" if playback.wants_pause else "⏸ 暂停"
+        if self.player_toggle_btn["text"] != label or str(self.player_toggle_btn["state"]) != "normal":
+            self.player_toggle_btn.configure(text=label, state="normal")
+        total_s = playback.duration_ms / 1000.0
+        if total_s and abs(float(self.player_slider.cget("to")) - total_s) > 0.05:
+            self.player_slider.configure(to=max(0.1, total_s))
+        if not self._play_dragging:
+            pos_s = playback.position_ms / 1000.0
+            self.player_pos_var.set(min(pos_s, total_s) if total_s else pos_s)
+            self.player_clock.configure(text=f"{format_clock(pos_s)} / "
+                                             + (format_clock(total_s) if total_s else "--:--"))
 
     def _tick_player(self):
-        if not self._play_meta:
+        playback = self._playback
+        if playback is None:
             return
-        st = self.audio_player.state
-        if st in ("playing", "paused"):
-            pos_s = self.audio_player.position_ms / 1000.0
-            dur_s = (self.audio_player.duration_ms or self._play_meta.get("duration_ms", 0)) / 1000.0
-            if not self._play_dragging:
-                self.player_pos_var.set(min(pos_s, dur_s) if dur_s > 0 else pos_s)
-                self.player_clock.configure(text=f"{format_clock(pos_s)} / {format_clock(dur_s)}")
-        elif self._play_meta.get("wav") is not None:
-            # Playback reached end naturally; keep bar visible with Replay button.
-            if self.player_toggle_btn["text"] != "▶ 重播":
-                dur_s = (self.audio_player.duration_ms or self._play_meta.get("duration_ms", 0)) / 1000.0
-                self.player_toggle_btn.configure(text="▶ 重播")
-                if not self._play_dragging:
-                    self.player_pos_var.set(dur_s)
-                    self.player_clock.configure(text=f"{format_clock(dur_s)} / {format_clock(dur_s)}")
+        playback.tick()
+        if playback.error:
+            message = playback.error
+            self.stop_playback()
+            self.status.set(f"试听失败：{message}")
+            return
+        self._show_player_state()
 
     def stop_playback(self):
-        self._play_gen += 1
-        self._play_cancel.set()
         self._play_meta = None
         self._play_dragging = False
+        if self._playback is not None:
+            self._playback.close()
+            self._playback = None
         self.audio_player.stop()
         if self._video_dialog is not None:
             try:
@@ -3076,7 +3206,7 @@ def main():
     diagnostics.setup()
     diagnostics.log.info("ClassicDrop %s 启动 · %s · 架构 %s", __version__, system.os_label(), cpuarch.describe())
     window = theme.create_root_window()
-    app = App(window, browse="album", settings=SETTINGS, check_updates=True)
+    app = App(window, browse="album", settings=SETTINGS, check_updates=True, watch_devices=True)
     if system.MAC:
         window.createcommand("tk::mac::Quit", app.close)
     paths = [Path(value) for value in sys.argv[1:]]

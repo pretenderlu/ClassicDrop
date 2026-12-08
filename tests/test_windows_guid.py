@@ -64,6 +64,53 @@ class WindowsGuidTests(unittest.TestCase):
                 self.assertEqual(list(filter(None, _device_guids(Path(__file__).parent, ids))), expected)
                 self.assertEqual(_ipod_usb_instance(ids), ejectable)
 
+    def test_native_walk_stops_where_the_powershell_query_stops(self):
+        # The same chains as above, walked the way _native_disk_ids walks the real device tree.
+        disk = r"USBSTOR\DISK&VEN_APPLE&PROD_IPOD\GENERIC&0"
+        interface = r"USB\VID_05AC&PID_1261&MI_00\7&ABC&0"
+        apple = "USB\\VID_05AC&PID_1261\\" + GUID.hex()
+        invalid_serial = r"USB\VID_05AC&PID_1261\INVALID"
+        cases = (
+            ([disk, interface, apple], apple),
+            ([disk, r"USB\VID_1234&PID_5678\DISK", apple], None),
+            ([disk, interface, invalid_serial, apple], invalid_serial),
+            ([disk, interface], None),
+            ([r"SCSI\DISK&VEN_NVME&PROD_SSD\5&1&0&000000", r"PCI\VEN_144D&DEV_A80A\4&2&0&0008"], None),
+        )
+        for chain, expected in cases:
+            with self.subTest(chain=chain):
+                found = system._apple_usb_ancestor(
+                    0, lambda node: chain[node] if node < len(chain) else None,
+                    lambda node: node + 1 if node + 1 < len(chain) else None)
+                self.assertEqual(found, expected)
+
+    def test_native_answer_is_used_and_powershell_only_backs_it_up(self):
+        disk = r"USBSTOR\DISK&VEN_APPLE&PROD_IPOD\000A27001A2B3C4D&0"
+        apple = "USB\\VID_05AC&PID_1261\\" + GUID.hex()
+        with patch.object(system, "_native_disk_ids", return_value=("000A27001A2B3C4D", disk, apple)), \
+                patch.object(system, "_powershell_disk_ids") as wmi:
+            self.assertEqual(_windows_disk_ids("Q:"), ("000A27001A2B3C4D", disk, apple))
+        wmi.assert_not_called()
+        # An iPod disk whose Apple parent the walk did not find: WMI is asked as well.
+        with patch.object(system, "_native_disk_ids", return_value=("000A27001A2B3C4D", disk)), \
+                patch.object(system, "_powershell_disk_ids", return_value=("000A27001A2B3C4D", disk, apple)):
+            self.assertEqual(_windows_disk_ids("Q:"), ("000A27001A2B3C4D", disk, apple))
+        with patch.object(system, "_native_disk_ids", side_effect=OSError("no setupapi")), \
+                patch.object(system, "_powershell_disk_ids", return_value=(disk,)):
+            self.assertEqual(_windows_disk_ids("Q:"), (disk,))
+
+    def test_native_lookup_matches_powershell_on_this_pc(self):
+        checked = 0
+        for volume in system.volumes():
+            if (volume / "iPod_Control").exists():
+                continue  # never touch a real iPod from the tests
+            native = system._native_disk_ids(volume.drive)
+            if native:
+                self.assertEqual(native, system._powershell_disk_ids(volume.drive), volume)
+                checked += 1
+                if checked == 2:
+                    break
+
     def test_parent_timeout_keeps_disk_identifier(self):
         timeout = subprocess.TimeoutExpired("powershell", 12, output=(GUID.hex() + "\r\n").encode("ascii"))
         with patch("system.subprocess.run", side_effect=timeout):

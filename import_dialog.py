@@ -11,15 +11,14 @@ from tkinter import filedialog, messagebox, ttk
 
 from mutagen import MutagenError
 from PIL import Image, ImageTk
-from tkinterdnd2 import DND_FILES
 from audio_convert import ALAC_MODES, DEFAULT_LOSSLESS_MODE, DSD_FILES, LABELS, LOSSLESS_MODES, READERS
 from cover_dialog import BatchCoverDialog, CoverSearchDialog
 import dialogs
 import diagnostics
 from library import editable_playlist, validate_playlist_name
-from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_FILETYPES, LYRICS_MODES, clean_lyrics, has_timestamps,
-                    read_lyrics_file, resolve_lyrics)
-from media_player import (AudioPlayer, VideoFrameStreamer, VideoPreviewDialog,
+from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_FILETYPES, LYRICS_MODES, has_timestamps,
+                    read_lyrics_file)
+from media_player import (AudioPlayer, ChunkedPlayback, VideoFrameStreamer, VideoPreviewDialog,
                           decode_audio_wav, format_clock, format_size)
 from music_import import Cover, FIELDS, cover_size, scan_inputs
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, square_cover
@@ -85,13 +84,14 @@ def playlist_targets(snapshot, selected=None):
 class ImportDialog(tk.Toplevel):
     def __init__(self, parent, *, on_close, paths=(), initial=(), known=None, device_name="", snapshot=None,
                  target=None, new_playlist=False, allow_alac=True, cover_mode=DEFAULT_COVER_MODE,
-                 on_cover_mode=None, supports_covers=True, lossless_mode=DEFAULT_LOSSLESS_MODE,
-                 on_lossless_mode=None, allow_podcasts=True, allow_video=True, video_profile=None,
+                 supports_covers=True, lossless_mode=DEFAULT_LOSSLESS_MODE,
+                 allow_podcasts=True, allow_video=True, video_profile=None,
                  default_kind="music", subtitle_font=DEFAULT_SUBTITLE_FONT,
                  subtitle_size=DEFAULT_SUBTITLE_SIZE, on_subtitle_style=None,
                  video_fit=DEFAULT_VIDEO_FIT, on_video_fit=None,
-                 lyrics_mode=DEFAULT_LYRICS_MODE, on_lyrics_mode=None, supports_lyrics=True,
-                 cover_region=DEFAULT_COVER_REGION, on_cover_region=None):
+                 lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True,
+                 cover_region=DEFAULT_COVER_REGION, on_cover_region=None, on_open_settings=None):
+        """on_open_settings(dialog) opens the 设置 window over this one; without it the link is not shown."""
         super().__init__(parent)
         self.withdraw()
         self.title("导入预览")
@@ -106,12 +106,10 @@ class ImportDialog(tk.Toplevel):
         self.video_profile = video_profile or (CLASSIC_VIDEO if allow_video else None)
         self.default_kind = default_kind if default_kind in ("music", "audiobook", "podcast") else "music"
         self.cover_mode = cover_mode if cover_mode in COVER_MODES else DEFAULT_COVER_MODE
-        self.on_cover_mode = on_cover_mode
         self.supports_covers = supports_covers
         self.lossless_mode = lossless_mode if lossless_mode in LOSSLESS_MODES else DEFAULT_LOSSLESS_MODE
-        self.on_lossless_mode = on_lossless_mode
         self.lyrics_mode = lyrics_mode if lyrics_mode in LYRICS_MODES else DEFAULT_LYRICS_MODE
-        self.on_lyrics_mode = on_lyrics_mode
+        self.on_open_settings = on_open_settings
         self.supports_lyrics = supports_lyrics
         self.cover_region = normalize_region(cover_region)
         self.on_cover_region = on_cover_region
@@ -133,6 +131,7 @@ class ImportDialog(tk.Toplevel):
         self._video_photo = None
         self._cover_size = None
         self._player = AudioPlayer()
+        self._audition = None  # the ChunkedPlayback of the song being auditioned
         self._play_cancel = Event()
         self._play_queue = Queue()
         self._play_timer = None
@@ -237,6 +236,7 @@ class ImportDialog(tk.Toplevel):
         self.tree.bind(f"<{system.MOD}-a>", self.select_all)
         self.tree.bind("<Delete>", self.remove_selected)
         self.tree.bind("<space>", self._space_preview)
+        theme.cell_tips(self.tree, px)
 
         edit = self.edit = ttk.Frame(content, padding=px(16, 0, 4, 0), style="Import.TFrame")
         edit.grid(row=0, column=1, sticky="ns")
@@ -266,14 +266,11 @@ class ImportDialog(tk.Toplevel):
         self.replace_button.pack(side="left", padx=px(0, 6))
         self.clear_button = ttk.Button(art, text="移除封面", command=lambda: self.set_cover(None))
         self.clear_button.pack(side="left")
-        ttk.Label(cover_head, text="非正方形封面（默认）", style="Import.TLabel", foreground=theme.MUTED,
-                  font=(theme.FONT, 9)).grid(row=2, column=1, sticky="w", pady=px(2, 2))
-        self.cover_mode_box = ttk.Combobox(
-            cover_head, width=14, state="readonly" if self.supports_covers else "disabled",
-            values=list(COVER_MODES.values()))
-        self.cover_mode_box.grid(row=3, column=1, sticky="ew")
-        self.cover_mode_box.set(COVER_MODES[self.cover_mode])
-        self.cover_mode_box.bind("<<ComboboxSelected>>", self.change_cover_mode)
+        # The default is changed in 设置; here it only says what the preview on the left follows.
+        self.cover_mode_note = ttk.Label(cover_head, style="Import.TLabel", foreground=theme.MUTED,
+                                         font=(theme.FONT, 9), wraplength=px(170))
+        self.cover_mode_note.grid(row=2, column=1, rowspan=2, sticky="nw", pady=px(2, 2))
+        self._show_cover_mode_note()
 
         # Dedicated live iPod-screen video preview header (shown instead of cover_head when a video is selected).
         self.video_head = ttk.Frame(edit, style="Import.TFrame")
@@ -395,18 +392,11 @@ class ImportDialog(tk.Toplevel):
         self.lyrics_edit_btn.grid(row=0, column=1, padx=px(6, 4))
         self.lyrics_import_btn = ttk.Button(lyr_top, text="导入 .lrc", command=self.pick_lyrics_file)
         self.lyrics_import_btn.grid(row=0, column=2)
-        self.lyrics_mode_box = ttk.Combobox(self.lyrics_row, state="readonly", values=list(LYRICS_MODES.values()))
-        self.lyrics_mode_box.grid(row=1, sticky="ew", pady=px(3, 0))
-        self.lyrics_mode_box.set(LYRICS_MODES[self.lyrics_mode])
-        self.lyrics_mode_box.bind("<<ComboboxSelected>>", self.change_lyrics_mode)
-        self.lossless_label = ttk.Label(edit, text="无损默认规格（记住为默认）", style="Import.TLabel",
-                                        foreground=theme.MUTED, font=(theme.FONT, 9))
-        self.lossless_label.grid(row=6, sticky="w", pady=px(4, 1))
-        self.lossless_mode_box = ttk.Combobox(edit, state="readonly" if self.allow_alac else "disabled",
-                                              values=list(LOSSLESS_MODES.values()))
-        self.lossless_mode_box.grid(row=7, sticky="ew")
-        self.lossless_mode_box.set(LOSSLESS_MODES[self.lossless_mode])
-        self.lossless_mode_box.bind("<<ComboboxSelected>>", self.change_lossless_mode)
+        self.settings_link = tk.Label(edit, text="默认规格、封面方式和歌词处理在「设置」里更改", bg=theme.SURFACE,
+                                      fg=theme.BLUE, cursor="hand2", font=(theme.FONT, 9), anchor="w")
+        self.settings_link.bind("<Button-1>", lambda _: self.open_settings())
+        if self.on_open_settings is not None:
+            self.settings_link.grid(row=6, sticky="w", pady=px(6, 0))
         self.hint_box = tk.Frame(edit, bg=theme.BAR, padx=px(10), pady=px(6))
         self.hint_box.grid(row=8, sticky="ew", pady=px(6, 0))
         self.hint = tk.Label(self.hint_box, wraplength=px(416 if self._inspector_video else 296),
@@ -698,14 +688,13 @@ class ImportDialog(tk.Toplevel):
                 self.cover_head.grid_remove()
                 self.video_head.grid()
                 self.lyrics_row.grid_remove()
-                self.lossless_label.grid_remove()
-                self.lossless_mode_box.grid_remove()
+                self.settings_link.grid_remove()  # a video's framing and subtitles are set right here
             else:
                 self.video_head.grid_remove()
                 self.cover_head.grid()
                 self.lyrics_row.grid()
-                self.lossless_label.grid()
-                self.lossless_mode_box.grid()
+                if self.on_open_settings is not None:
+                    self.settings_link.grid()
                 if self._playing_video:
                     self._stop_playback()
                 self._show_lyrics_status(songs)
@@ -1196,42 +1185,29 @@ class ImportDialog(tk.Toplevel):
         song = self.rows[self.selected_paths[0]]
         if song.is_video:
             return
-        if self._playing_key == song.key and not self._playing_video:
-            if self._player.state == "playing":
-                self._player.pause()
+        audition = self._audition
+        if self._playing_key == song.key and not self._playing_video and audition is not None:
+            if audition.state == "playing":
+                audition.pause()
                 self.audition_button.configure(text="▶ 继续")
                 return
-            if self._player.state == "paused":
-                self._player.resume()
+            if audition.state == "paused":
+                audition.resume()
                 self.audition_button.configure(text="⏸ 暂停")
                 return
         self._stop_playback()
         self._playing_key = song.key
         self._playing_video = False
-        self._play_gen += 1
-        gen = self._play_gen
-        self._play_cancel = Event()
         self.audition_button.configure(text="准备中…", state="disabled")
         self.audition_clock.configure(text="")
-        tmp = tempfile.TemporaryDirectory(prefix="ClassicDrop-aud-")
-        self._player.set_temp_dir(tmp)
-        wav_path = Path(tmp.name) / "aud.wav"
-        start_s = song.cue.start_seconds if song.cue else 0.0
         dur_s = None
-        if song.cue and song.cue.end_frames is not None:
-            dur_s = max(0.5, song.cue.end_frames / 75.0 - song.cue.start_seconds)
-        cancel, q = self._play_cancel, self._play_queue
-
-        def worker():
-            try:
-                if decode_audio_wav(song.path, wav_path, start_s=start_s, duration_s=dur_s,
-                                    cancelled=cancel.is_set) and not cancel.is_set():
-                    q.put(("audio_ready", gen, song.key, wav_path))
-            except Exception as exc:
-                if not cancel.is_set():
-                    q.put(("audio_err", gen, diagnostics.friendly_error(exc)))
-
-        Thread(target=worker, daemon=True).start()
+        if song.cue:
+            dur_s = (max(0.5, song.cue.end_frames / 75.0 - song.cue.start_seconds)
+                     if song.cue.end_frames is not None else None)
+        # A few minutes at a time, so a long audiobook or podcast starts at once instead of after a full decode.
+        self._audition = ChunkedPlayback(self._player, song.path, start_s=song.cue.start_seconds if song.cue else 0.0,
+                                         duration_s=dur_s)
+        self._audition.start(0)
         self._ensure_play_timer()
 
     def _ensure_play_timer(self):
@@ -1248,19 +1224,7 @@ class ImportDialog(tk.Toplevel):
                 kind, gen = msg[0], msg[1]
                 if gen != self._play_gen:
                     continue
-                if kind == "audio_ready":
-                    _, _, key, wav_path = msg
-                    if self._playing_key == key and not self._playing_video:
-                        try:
-                            self._player.load_wav(wav_path, autoplay=True)
-                            self.audition_button.configure(state="normal", text="⏸ 暂停")
-                        except Exception as exc:
-                            self.audition_button.configure(state="normal", text="▶ 试听")
-                            self.status.set(f"试听不可用：{exc}")
-                elif kind == "audio_err":
-                    self.audition_button.configure(state="normal", text="▶ 试听")
-                    self.status.set(msg[2])
-                elif kind == "video_wav":
+                if kind == "video_wav":
                     _, _, key, media_path, wav_path, start_s = msg
                     song = self.rows.get(key)
                     if self._playing_video and self._playing_key == key and song is not None:
@@ -1324,24 +1288,37 @@ class ImportDialog(tk.Toplevel):
                     self._stop_playback(keep_video_wav=True)
                     self.video_play_btn.configure(text="▶ 试看")
                     active = False
-        elif self._playing_key is not None:
-            st = self._player.state
-            if st in ("playing", "paused"):
-                active = True
-                self.audition_clock.configure(
-                    text=f"{format_clock(self._player.position_ms / 1000)} / {format_clock(self._player.duration_ms / 1000)}")
-            elif str(self.audition_button["state"]) == "disabled":
-                active = True
-            else:
-                self._playing_key = None
-                self.audition_button.configure(text="▶ 试听")
+        elif self._playing_key is not None and self._audition is not None:
+            audition = self._audition
+            audition.tick()
+            st = audition.state
+            if st == "error":
+                self.status.set(audition.error)
+                self._stop_playback()
+                self.audition_button.configure(state="normal", text="▶ 试听")
                 self.audition_clock.configure(text="")
+            elif st == "ended":
+                self._stop_playback()
+                self.audition_button.configure(state="normal", text="▶ 试听")
+                self.audition_clock.configure(text="")
+            else:
+                active = True
+                if audition.ready:
+                    if str(self.audition_button["state"]) == "disabled":
+                        self.audition_button.configure(state="normal", text="⏸ 暂停")
+                    total = audition.duration_ms / 1000
+                    self.audition_clock.configure(
+                        text=f"{format_clock(audition.position_ms / 1000)} / "
+                             + (format_clock(total) if total else "--:--"))
 
         if active and self.winfo_exists():
             self._play_timer = self.after(35, self._play_tick)
 
     def _stop_playback(self, *, keep_video_wav=False):
         self._play_cancel.set()
+        if self._audition is not None:
+            self._audition.close()
+            self._audition = None
         if self._video_streamer is not None:
             self._video_streamer.close()
             self._video_streamer = None
@@ -1451,23 +1428,38 @@ class ImportDialog(tk.Toplevel):
         )
         self._show_lyrics_status([self.rows[key]])
 
-    def change_lyrics_mode(self, _=None):
-        selected = next((k for k, v in LYRICS_MODES.items() if v == self.lyrics_mode_box.get()), None)
-        if not selected:
-            return
-        self.lyrics_mode = selected
-        if self.on_lyrics_mode:
-            self.on_lyrics_mode(selected)
-        if self.selected_paths:
-            self._show_lyrics_status([self.rows[p] for p in self.selected_paths])
+    def open_settings(self):
+        if self.on_open_settings is not None and not self.loading:
+            self.on_open_settings(self)
 
-    def change_lossless_mode(self, _=None):
-        selected = next((k for k, v in LOSSLESS_MODES.items() if v == self.lossless_mode_box.get()), None)
-        if not selected:
-            return
+    def apply_setting(self, name, value):
+        """A default changed in the 设置 window opened from here; the songs listed here follow it now."""
+        if name == "cover_mode" and value in COVER_MODES:
+            self._apply_cover_mode(value)
+        elif name == "lossless_mode" and value in LOSSLESS_MODES:
+            self._apply_lossless_mode(value)
+        elif name == "lyrics_mode" and value in LYRICS_MODES:
+            self.lyrics_mode = value
+            if self.selected_paths:
+                self._show_lyrics_status([self.rows[p] for p in self.selected_paths])
+        elif name == "video_fit" and value in VIDEO_FIT_MODES:
+            self.video_fit = value  # for videos added from now on; those listed keep their own framing
+        elif name == "subtitle_font":
+            self.subtitle_font = value
+        elif name == "subtitle_size" and value in SUBTITLE_SIZES:
+            self.subtitle_size = value
+        elif name == "cover_region":
+            self.cover_region = value
+
+    def _show_cover_mode_note(self):
+        if not self.supports_covers:
+            text = "当前机型不显示封面。"
+        else:
+            text = f"非正方形封面：{COVER_MODES[self.cover_mode]}"
+        self.cover_mode_note.configure(text=text)
+
+    def _apply_lossless_mode(self, selected):
         self.lossless_mode = selected
-        if self.on_lossless_mode:
-            self.on_lossless_mode(selected)
         for p, song in list(self.rows.items()):
             if selected == "cd" and "alac-cd" in song.choices and song.mode != "aac":
                 self.rows[p] = replace(song, mode="alac-cd")
@@ -1477,13 +1469,9 @@ class ImportDialog(tk.Toplevel):
                 self._row(self.rows[p])
         self._selection()
 
-    def change_cover_mode(self, _=None):
-        selected = next((k for k, v in COVER_MODES.items() if v == self.cover_mode_box.get()), None)
-        if not selected:
-            return
+    def _apply_cover_mode(self, selected):
         self.cover_mode = selected
-        if self.on_cover_mode:
-            self.on_cover_mode(selected)
+        self._show_cover_mode_note()
         songs = [self.rows[p] for p in self.selected_paths]
         self._show_cover(songs)
         self._hint(songs)

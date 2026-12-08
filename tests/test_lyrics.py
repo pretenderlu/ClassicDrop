@@ -5,7 +5,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -27,7 +26,7 @@ import dialogs
 from import_dialog import ImportDialog
 from iPodDB.iTunesDB.writer.signature import verify_hash58
 from iPodDB.library import WriteChecksum
-from library import DB, SQLITE_DIR, Device, fingerprint
+from library import DB, SQLITE_DIR, SQLITE_NAMES, Device, fingerprint
 import lyrics as lyr
 from music_import import scan_inputs
 import transfer as tr
@@ -144,6 +143,33 @@ class LyricsEngineAndDeviceTests(unittest.TestCase):
             (site / "readme.txt").write_text("Album info", encoding="utf8")
             self.assertEqual(lyr.find_sidecar_lyrics(readme_song), ("", ""))
 
+    def test_scan_lists_each_folder_once_for_sidecar_lyrics(self):
+        # Every song used to list and stat its whole folder again, which is quadratic in songs per folder.
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            album = site / "合集"
+            (album / "Lyrics").mkdir(parents=True)
+            for n in range(12):
+                shutil.copyfile(FIXTURES / "tone.mp3", album / f"{n:02} 歌.mp3")
+            (album / "03 歌.lrc").write_text("[00:01.00]同目录歌词\n", encoding="utf8")
+            (album / "Lyrics" / "07 歌.LRC").write_text("[00:01.00]子目录歌词\n", encoding="utf8")
+            other = site / "另一张"
+            other.mkdir()
+            shutil.copyfile(FIXTURES / "aac.m4a", other / "单曲.m4a")
+
+            with patch.object(lyr, "_sidecar_index", wraps=lyr._sidecar_index) as listed:
+                songs, errors = scan_inputs([site], {}, lambda _: None, lambda: False)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(songs), 13)
+            self.assertEqual(sorted(call.args[0] for call in listed.call_args_list), sorted([album, other]))
+            found = {song.path.name: (song.lyrics_source, song.lyrics) for song in songs}
+            self.assertEqual(found["03 歌.mp3"][0], "03 歌.lrc")
+            self.assertIn("同目录歌词", found["03 歌.mp3"][1])
+            self.assertEqual(found["07 歌.mp3"][0], "07 歌.LRC")
+            self.assertIn("子目录歌词", found["07 歌.mp3"][1])
+            self.assertEqual(found["05 歌.mp3"], ("", ""))
+            self.assertEqual(found["单曲.m4a"], ("", ""))
+
     def test_import_lyrics_across_mp3_flac_classic_nano5_and_unsupported_mini(self):
         with TemporaryDirectory() as tmp:
             site = Path(tmp).resolve()
@@ -201,7 +227,6 @@ class LyricsEngineAndDeviceTests(unittest.TestCase):
             self.assertFalse(lyr.mp3_needs_v23_lyrics(classic_root / tracks[2].metadata.location))
 
             # 4) lyrics_mode="none" suppresses lyrics completely.
-            mp3_none = site / "no_lyr.mp3"
             shutil.copyfile(FIXTURES / "aac.m4a", site / "no_lyr.m4a")
             (site / "no_lyr.lrc").write_text("[00:01.00]不应导入\n", encoding="utf8")
             tr.transfer(classic_after, [site / "no_lyr.m4a"], backups, lyrics_mode="none")
@@ -304,6 +329,36 @@ class LyricsEngineAndDeviceTests(unittest.TestCase):
                 tr.recover_interrupted(Device.open(root), backups)
             (stage_dir / "stray.tmp").unlink()
             stage_dir.rmdir()
+
+    def test_interrupted_lyrics_update_on_a_nano_restores_its_companion_databases(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "nano5"
+            backups = site / "backups"
+            tr.transfer(make_cdb_device(root, "MC027", WriteChecksum.HASH72), [FIXTURES / "tone.mp3"], backups,
+                        lyrics_mode="none")
+            dev = Device.open(root)
+            track = dev.library.snapshot.tracks[0]
+            audio = root / track.metadata.location
+            audio_before = audio.read_bytes()
+
+            def companions():
+                return {name: (root / SQLITE_DIR / name).read_bytes() for name in SQLITE_NAMES}
+
+            def abort_before_commit(message):
+                if message == "提交曲库…":
+                    raise SystemExit()
+
+            before = companions()
+            with self.assertRaises(SystemExit):
+                tr.update_device_lyrics(dev, {track.track_id: "第一句\n第二句"}, backups, report=abort_before_commit)
+            self.assertNotEqual(companions(), before)
+
+            # The restore used to be staged in the music stage folder, which a lyrics update never creates.
+            tr.recover_interrupted(dev, backups)
+            self.assertFalse((root / tr.LYRICS_STAGE).exists())
+            self.assertEqual(companions(), before)
+            self.assertEqual(audio.read_bytes(), audio_before)
 
     def test_ui_lyrics_dialog_import_preview_settings_and_organize(self):
         with TemporaryDirectory() as tmp:

@@ -1,0 +1,8 @@
+# Lint gate, run in CI as `ruff check .`
+target-version = "py312"
+line-length = 120
+extend-exclude = ["vendor", "build", "dist"]
+
+[lint]
+# Pyflakes and syntax errors only: unused imports and names, undefined names, broken f-strings.
+select = ["F", "E9"]
