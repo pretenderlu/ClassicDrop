@@ -1,3 +1,4 @@
+# Modified by the ClassicDrop project (2026-12-04); see vendor/PATCHES.md. Upstream: iOpenPod 5e48bd7.
 """Bounded encoders for the declared iTHMB raster layouts, with no file I/O."""
 
 from io import BytesIO

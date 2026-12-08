@@ -120,6 +120,23 @@ def self_test(output):
 
     check("tkdnd", tkdnd_check)
 
+    def licenses_check():
+        # A bundle has to ship these; the build scripts copy them into licenses/.
+        import sys
+        if getattr(sys, "frozen", False):
+            folder = Path(sys._MEIPASS) / "licenses"
+            wanted = [folder / name for name in ("LICENSE", "COPYING.md", "PATCHES.md", "calcHashAB.NOTICE")]
+        else:
+            root = Path(__file__).resolve().parent
+            wanted = [root / "LICENSE", root / "vendor/COPYING.md", root / "vendor/PATCHES.md",
+                      root / "vendor/iPodDB/iTunesDB/writer/calcHashAB.NOTICE"]
+        missing = [path.name for path in wanted if not path.is_file()]
+        if missing:
+            raise ValueError("缺少许可文件：" + "、".join(missing))
+        return f"{len(wanted)} files"
+
+    check("licenses", licenses_check)
+
     report = {
         "version": __version__,
         "process_arch": cpuarch.process_arch(),

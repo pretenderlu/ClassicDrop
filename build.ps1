@@ -24,6 +24,8 @@ $argsList = @(
     "--add-data", ((Join-Path $projectPath "assets\support_qr.png") + ";assets"),
     "--add-data", ((Join-Path $projectPath "LICENSE") + ";licenses"),
     "--add-data", ((Join-Path $projectPath "vendor/COPYING.md") + ";licenses"),
+    "--add-data", ((Join-Path $projectPath "vendor/PATCHES.md") + ";licenses"),
+    "--add-data", ((Join-Path $projectPath "vendor/iPodDB/iTunesDB/writer/calcHashAB.NOTICE") + ";licenses"),
     "--add-data", ((Join-Path $projectPath "vendor/iPodDB/iTunesDB/writer/calcHashAB.wasm.b64") + ";iPodDB/iTunesDB/writer"),
     "--add-binary", ($encoder + ";imageio_ffmpeg/binaries"), "--hidden-import", "imageio_ffmpeg.binaries",
     "--add-binary", ((Join-Path $qaac "qaac64.exe") + ";qaac"),

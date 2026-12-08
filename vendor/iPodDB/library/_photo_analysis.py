@@ -1,3 +1,4 @@
+# Modified by the ClassicDrop project (2026-12-06); see vendor/PATCHES.md. Upstream: iOpenPod 5e48bd7.
 """Validate Photo Library draft changes before retained-document reconciliation."""
 
 from iPodDB.device_time import TimeConversion, unix_to_mac

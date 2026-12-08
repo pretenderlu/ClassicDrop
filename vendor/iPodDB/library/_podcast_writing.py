@@ -1,3 +1,4 @@
+# Modified by the ClassicDrop project (2026-12-06); see vendor/PATCHES.md. Upstream: iOpenPod 5e48bd7.
 """Retain podcast group ownership while reconciling affected album groups.
 
 Group MHIPs use a nonzero marker byte at 0x11. Episode positions agree across

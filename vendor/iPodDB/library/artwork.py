@@ -1,3 +1,4 @@
+# Modified by the ClassicDrop project (2026-12-04); see vendor/PATCHES.md. Upstream: iOpenPod 5e48bd7.
 """Byte-only cover selection and decoding for callers that own persistence."""
 
 from dataclasses import dataclass, field

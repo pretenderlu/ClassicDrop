@@ -1,3 +1,4 @@
+# Modified by the ClassicDrop project (2026-12-06); see vendor/PATCHES.md. Upstream: iOpenPod 5e48bd7.
 """MHOD 52/36 album traversal, measured against captured iTunesDB indexes.
 
 Indices address Master Playlist occurrences. Albums are contiguous, ordered by

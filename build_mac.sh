@@ -42,6 +42,8 @@ PYI_ARGS=(
     --add-data "$ROOT/assets/support_qr.png:assets"
     --add-data "$ROOT/LICENSE:licenses"
     --add-data "$ROOT/vendor/COPYING.md:licenses"
+    --add-data "$ROOT/vendor/PATCHES.md:licenses"
+    --add-data "$ROOT/vendor/iPodDB/iTunesDB/writer/calcHashAB.NOTICE:licenses"
     --add-data "$ROOT/vendor/iPodDB/iTunesDB/writer/calcHashAB.wasm.b64:iPodDB/iTunesDB/writer"
     --add-binary "$ENCODER:imageio_ffmpeg/binaries"
     --hidden-import imageio_ffmpeg.binaries

@@ -113,7 +113,7 @@ class SelfTestTests(unittest.TestCase):
         if sys.platform == "win32":
             self.assertIn("win32-x86_64", report["wasmtime_dll"])
         encoder = "afconvert" if sys.platform == "darwin" else "refalac"
-        for name in ("wasmtime", "ffmpeg", encoder, "certs", "tkdnd"):
+        for name in ("wasmtime", "ffmpeg", encoder, "certs", "tkdnd", "licenses"):
             self.assertTrue(report["checks"][name]["ok"], report["checks"][name])
 
 

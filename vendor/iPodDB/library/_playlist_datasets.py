@@ -1,3 +1,4 @@
+# Modified by the ClassicDrop project (2026-12-06); see vendor/PATCHES.md. Upstream: iOpenPod 5e48bd7.
 """Dataset ownership and supported structural rules, private to the Library adapter."""
 
 from collections import Counter

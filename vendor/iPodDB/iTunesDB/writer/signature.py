@@ -1,3 +1,4 @@
+# Modified by the ClassicDrop project (2026-11-25); see vendor/PATCHES.md. Upstream: iOpenPod 5e48bd7.
 """Pure database signature finalization and verification.
 
 Database field locations come from the shared definition. HASHAB scheme and

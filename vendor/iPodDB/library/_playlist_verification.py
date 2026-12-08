@@ -1,3 +1,4 @@
+# Modified by the ClassicDrop project (2026-12-08); see vendor/PATCHES.md. Upstream: iOpenPod 5e48bd7.
 """Check reparsed playlist artifacts, including structures hidden by the projection."""
 
 from collections import Counter
@@ -430,12 +431,18 @@ def verify_playlists(
                         kind,
                         chunk,
                     )
-            for child in chunk.children:
-                retained_index = baseline is not None and any(
-                    _bytes(child, output_bytes) == _bytes(c, original_bytes)
+            # Gathered once per playlist; comparing every child with every baseline child is quadratic.
+            baseline_other = (
+                frozenset(
+                    _bytes(c, original_bytes)
                     for c in baseline.chunk.children
                     if not isinstance(c.header, MhipHeader)
                 )
+                if baseline is not None
+                else frozenset()
+            )
+            for child in chunk.children:
+                retained_index = _bytes(child, output_bytes) in baseline_other
                 if isinstance(
                     child.payload, MhodLibraryIndexPayload | MhodLibraryJumpTablePayload
                 ):

@@ -1,3 +1,4 @@
+# Modified by the ClassicDrop project (2026-12-04, 2026-12-06); see vendor/PATCHES.md. Upstream: iOpenPod 5e48bd7.
 """Coordinated, append-only artwork preparation over caller-supplied assets."""
 
 import logging

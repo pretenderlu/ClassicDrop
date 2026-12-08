@@ -1,3 +1,4 @@
+# Modified by the ClassicDrop project (2026-12-06); see vendor/PATCHES.md. Upstream: iOpenPod 5e48bd7.
 """Private reconciliation of semantic changes with retained iTunesDB records."""
 
 import logging

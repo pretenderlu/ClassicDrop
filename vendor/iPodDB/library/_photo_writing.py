@@ -1,3 +1,4 @@
+# Modified by the ClassicDrop project (2026-12-06); see vendor/PATCHES.md. Upstream: iOpenPod 5e48bd7.
 """Reconcile supported Photo Library edits over one retained PhotosDB document."""
 
 from collections import defaultdict, deque

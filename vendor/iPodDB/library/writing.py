@@ -1,3 +1,4 @@
+# Modified by the ClassicDrop project (2026-12-04); see vendor/PATCHES.md. Upstream: iOpenPod 5e48bd7.
 """Immutable inputs and results for pure, source-bound Library preparation."""
 
 from __future__ import annotations
