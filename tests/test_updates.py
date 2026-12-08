@@ -66,9 +66,13 @@ def latest(payload):
 class CheckTests(unittest.TestCase):
     def test_version_key(self):
         self.assertGreater(version_key("v1.6.10"), version_key("1.6.9"))
-        self.assertEqual(version_key("1.7"), (1, 7, 0, 0))
-        self.assertEqual(version_key("v2.0.1-beta.3"), (2, 0, 1, 0))
-        self.assertEqual(version_key("nonsense"), (0, 0, 0, 0))
+        self.assertEqual(version_key("1.7"), (1, 7, 0, 0, 1, 0))
+        self.assertEqual(version_key("v2.0.1-beta.3"), (2, 0, 1, 0, 0, 3))
+        self.assertEqual(version_key("nonsense"), (0, 0, 0, 0, 1, 0))
+        # A beta sorts below its release and above the one before, so beta testers are offered the release.
+        ordered = ["2.0.1", "v2.1.0-beta.1", "2.1.0-beta.2", "v2.1.0-beta.10", "2.1.0", "2.1.1"]
+        self.assertEqual(sorted(ordered, key=version_key), ordered)
+        self.assertEqual(version_key("v2.1.0"), version_key("2.1.0"))
 
     def test_newer_release_with_digest_offers_the_installer(self):
         with latest(release("v9.9.9")) as opened:
@@ -304,10 +308,11 @@ class DownloadTests(unittest.TestCase):
 
 class ReleaseConsistencyTests(unittest.TestCase):
     def test_version_is_stated_once_and_matches_the_documents(self):
-        self.assertRegex(__version__, r"^\d+\.\d+\.\d+$")
+        # A release is three numbers; a pre-release adds -alpha.N, -beta.N or -rc.N.
+        self.assertRegex(__version__, r"^\d+\.\d+\.\d+(-(alpha|beta|rc)\.\d+)?$")
         readme = (PROJECT / "README.md").read_text(encoding="utf8")
         self.assertTrue(readme.startswith(f"# ClassicDrop {__version__}\n"))
-        self.assertEqual(set(re.findall(r"ClassicDropSetup-v([\d.]+)\.exe", readme)), {__version__})
+        self.assertEqual(set(re.findall(r"ClassicDropSetup-v([\d.]+(?:-[a-z]+\.\d+)?)\.exe", readme)), {__version__})
         for name in ("app.py", "import_dialog.py", "updates.py"):
             self.assertNotIn(__version__, (PROJECT / name).read_text(encoding="utf8"), name)
 

@@ -67,7 +67,8 @@ with open(path, "rb") as f:
 volumes = "ClassicDrop 需要读写 iPod 上的曲库和歌曲。"
 folders = "用于选择要传入 iPod 的音乐文件。"
 info.update(CFBundleIdentifier="io.github.pretenderlu.classicdrop", CFBundleShortVersionString=version,
-            CFBundleVersion=version, CFBundleDisplayName="ClassicDrop", NSHighResolutionCapable=True,
+            CFBundleVersion=version.split("-")[0],  # numbers only; the short version keeps "-beta.1"
+            CFBundleDisplayName="ClassicDrop", NSHighResolutionCapable=True,
             LSMinimumSystemVersion=min_macos, NSRemovableVolumesUsageDescription=volumes,
             NSDocumentsFolderUsageDescription=folders, NSDownloadsFolderUsageDescription=folders,
             NSDesktopFolderUsageDescription=folders)

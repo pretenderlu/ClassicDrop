@@ -8,6 +8,12 @@
 #ifndef SourceDir
   #define SourceDir "..\dist\ClassicDrop"
 #endif
+; The Windows version resource takes four numbers only, so "2.1.0-beta.1" is recorded there as 2.1.0.0.
+#if Pos("-", MyAppVersion) > 0
+  #define MyAppNumericVersion Copy(MyAppVersion, 1, Pos("-", MyAppVersion) - 1)
+#else
+  #define MyAppNumericVersion MyAppVersion
+#endif
 #define MyAppName "ClassicDrop"
 #define MyAppPublisher "pretenderlu"
 #define MyAppURL "https://github.com/pretenderlu/ClassicDrop"
@@ -21,7 +27,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
-VersionInfoVersion={#MyAppVersion}.0
+VersionInfoVersion={#MyAppNumericVersion}.0
 DefaultDirName={localappdata}\Programs\ClassicDrop
 DefaultGroupName=ClassicDrop
 DisableProgramGroupPage=yes

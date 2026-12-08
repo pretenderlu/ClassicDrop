@@ -88,13 +88,20 @@ def plain_notes(markdown):
 
 
 def version_key(value):
+    """A sortable key: 1.4.0-beta.1 < 1.4.0-beta.2 < 1.4.0 < 1.4.1.
+
+    The last two places rank a pre-release below its release, so that someone on a beta is offered the release.
+    """
+    core, _, suffix = value.strip().lstrip("vV").partition("-")
     numbers = []
-    for part in value.strip().lstrip("vV").split("-", 1)[0].split("."):
+    for part in core.split("."):
         match = re.match(r"\d+", part)
         if not match:
             break
         numbers.append(int(match.group(0)))
-    return tuple(numbers + [0] * (4 - len(numbers)))
+    pre = re.search(r"(\d+)\s*$", suffix)
+    stage = (0, int(pre.group(1)) if pre else 0) if suffix else (1, 0)
+    return tuple(numbers[:4] + [0] * (4 - len(numbers[:4]))) + stage
 
 
 def _ssl_context():
