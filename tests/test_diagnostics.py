@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -123,8 +124,42 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("只读", text)
         self.assertIn("原因=guid_mismatch", text)
         self.assertIn("candidates=1", text)
+        self.assertIn("serial=16hex", text)
         for secret in ("0011223344556677", "ZZ1234567AB", "SN987654321", "小明的 iPod"):
             self.assertNotIn(secret, text)
+
+    def test_readonly_line_describes_each_usb_serial_by_length_and_kind_only(self):
+        from types import SimpleNamespace
+        import library
+        self.assertEqual([library.serial_shape(v) for v in ("000A27001A2B3C4D", "A1B2C3", "YM8270AB12X", "", None, "ab-1")],
+                         ["16hex", "6hex", "11alnum", "0", "0", "4other"])
+        device = SimpleNamespace(root=self.site, usb_instance=r"USB\VID_05AC&PID_1261\YM8270AB12X",
+                                 readonly_reason="invalid_usb_serial", mac_usb_count=2,
+                                 mac_usb_shapes=("16hex", "11alnum"))
+        with patch.object(system, "MAC", True):
+            detail = library.readonly_log_detail(device)
+        self.assertIn("serial=11alnum", detail)
+        self.assertIn("mac_usb=2（16hex/11alnum）", detail)
+        self.assertNotIn("YM8270AB12X", detail)
+
+    def test_a_run_of_one_warning_is_written_three_times_and_then_counted(self):
+        diagnostics.setup(self.site / "logs")
+        engine = logging.getLogger("iPodDB.ArtworkDB.shared.artwork_index")
+        for n in range(40):
+            engine.warning("Ambiguous ArtworkDB reverse Track identity %#x; retaining images", n + 1)
+        diagnostics.log.info("已识别设备：iPod classic")
+        engine.warning("Ambiguous ArtworkDB reverse Track identity %#x; retaining images", 99)
+        lines = self.file().read_text(encoding="utf8").splitlines()
+        self.assertEqual(sum("Ambiguous" in line for line in lines), 4)
+        self.assertIn("同类消息又出现了 37 次，未逐条记录。", lines[3])
+        self.assertIn("已识别设备", lines[4])
+        # Different messages are never merged, and a run still going is counted before the report reads the log.
+        for n in range(5):
+            diagnostics.log.info("正在读取 iPod 曲库…")
+        self.assertIn("又出现了 2 次", diagnostics.report())
+        for n in range(5):
+            diagnostics.log.info("正在下载更新 %.1f MB", n)  # same template, different text: all kept
+        self.assertEqual(self.file().read_text(encoding="utf8").count("正在下载更新"), 5)
 
     def test_friendly_error_translates_os_network_format_and_preserves_custom_messages(self):
         import errno

@@ -23,6 +23,10 @@ MIRROR_HOST = "https://cnb.cool"
 MIRROR_RELEASES_URL = f"{MIRROR_HOST}/{REPOSITORY}/-/releases"
 CNB_WEB_ACCEPT = "application/vnd.cnb.web+json"
 DOWNLOAD_TIMEOUT = 25
+# A connection that keeps a trickle going never hits DOWNLOAD_TIMEOUT; less than this much in STALL_SECONDS
+# counts as stuck and the next address is tried, continuing from what has arrived.
+STALL_SECONDS = 60
+STALL_BYTES = 256 * 1024
 
 
 def environment_lines(device=""):
@@ -53,6 +57,10 @@ class UpdateError(RuntimeError):
 
 class _IncompleteDownload(Exception):
     """The stream ended before the expected size; usually a dropped connection, so worth retrying."""
+
+
+class _StalledDownload(Exception):
+    """Data stopped arriving, or arrives too slowly to finish; worth another address."""
 
 
 @dataclass(frozen=True)
@@ -116,8 +124,8 @@ def _ssl_context():
     return ssl.create_default_context()
 
 
-def _open(url, accept, timeout):
-    request = Request(url, headers={"Accept": accept, "User-Agent": f"ClassicDrop/{__version__}"})
+def _open(url, accept, timeout, headers=None):
+    request = Request(url, headers={"Accept": accept, "User-Agent": f"ClassicDrop/{__version__}", **(headers or {})})
     return urlopen(request, timeout=timeout, context=_ssl_context())
 
 
@@ -241,24 +249,58 @@ def _cnb_update_info(payload, current_version, repository=REPOSITORY):
 def _retryable(error):
     if isinstance(error, HTTPError):
         return error.code == 429 or error.code >= 500
-    return isinstance(error, (URLError, TimeoutError, ConnectionError, _IncompleteDownload))
+    return isinstance(error, (URLError, TimeoutError, ConnectionError, _IncompleteDownload, _StalledDownload))
+
+
+def _resumed_from(reply, offset):
+    """True when the server answered a Range request with the rest of the file from offset."""
+    if not offset or getattr(reply, "status", 200) != 206:
+        return False
+    match = re.match(r"bytes\s+(\d+)-", str(reply.headers.get("Content-Range", "") or ""))
+    return bool(match and int(match.group(1)) == offset)
 
 
 def _fetch(info, url, temporary, progress):
-    digest = hashlib.sha256()
-    downloaded = 0
-    with _open(url, "application/octet-stream", DOWNLOAD_TIMEOUT) as reply:
-        total = info.size or int(reply.headers.get("Content-Length", 0) or 0)
-        with temporary.open("wb") as output:
-            while chunk := reply.read(1024 * 1024):
+    """Download url into temporary, continuing a partial file when the server supports it.
+
+    Every address serves the same file, so what one address delivered is kept for the next; the SHA-256 over
+    the whole file at the end decides whether it is used.
+    """
+    offset = temporary.stat().st_size if temporary.is_file() else 0
+    if info.size and offset >= info.size:
+        offset = 0
+    headers = {"Range": f"bytes={offset}-"} if offset else None
+    with _open(url, "application/octet-stream", DOWNLOAD_TIMEOUT, headers) as reply:
+        if offset and not _resumed_from(reply, offset):
+            offset = 0  # the server sent the whole file again
+        total = info.size or (offset + int(reply.headers.get("Content-Length", 0) or 0))
+        downloaded = offset
+        if offset:
+            diagnostics.log.info("从 %.1f MB 处继续下载。", offset / 2**20)
+        window_start, window_bytes = time.monotonic(), 0
+        read = getattr(reply, "read1", reply.read)  # read1 returns what has arrived instead of waiting for 1 MB
+        with temporary.open("ab" if offset else "wb") as output:
+            while chunk := read(1024 * 1024):
                 output.write(chunk)
-                digest.update(chunk)
                 downloaded += len(chunk)
+                window_bytes += len(chunk)
                 if progress:
                     progress(downloaded, total)
+                now = time.monotonic()
+                if now - window_start >= STALL_SECONDS:
+                    if window_bytes < STALL_BYTES:
+                        raise _StalledDownload(f"{window_bytes} B in {now - window_start:.0f} s")
+                    window_start, window_bytes = now, 0
     if info.size and downloaded != info.size:
         raise _IncompleteDownload(f"{downloaded}/{info.size}")
+    digest = hashlib.sha256()
+    with temporary.open("rb") as written:
+        while block := written.read(1024 * 1024):
+            digest.update(block)
     if digest.hexdigest() != info.sha256.lower():
+        if offset:  # the joined pieces are wrong; start over rather than give up
+            temporary.unlink(missing_ok=True)
+            raise _IncompleteDownload("续传后校验失败，重新下载")
         raise UpdateError("更新包校验失败，已阻止安装。")
 
 
@@ -276,6 +318,14 @@ def download_update(info, destination, progress=None):
         urls = [info.download_url, info.mirror_url, *([info.alternate_url] if info.alternate_url else []), info.mirror_url]
     else:
         urls = [info.download_url, info.download_url, *([info.alternate_url] if info.alternate_url else []), info.download_url]
+    temporary.unlink(missing_ok=True)  # a leftover from an earlier run is not trusted to resume from
+    try:
+        return _download_from(info, urls, destination, temporary, progress)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _download_from(info, urls, destination, temporary, progress):
     last = None
     missing_mirrors = set()
     attempted = 0
@@ -303,10 +353,13 @@ def download_update(info, destination, progress=None):
                 continue
             if not _retryable(exc):
                 raise UpdateError(f"下载失败：{diagnostics.friendly_error(exc)}") from exc
-            diagnostics.log.info("下载更新失败（%s），将尝试下一个地址。", exc)
+            if isinstance(exc, _StalledDownload):
+                diagnostics.log.info("下载更新卡住（%s），将换一个地址继续。", exc)
+            else:
+                diagnostics.log.info("下载更新失败（%s），将尝试下一个地址。", exc)
             last = exc
-        finally:
-            temporary.unlink(missing_ok=True)
+    if isinstance(last, _StalledDownload):
+        raise UpdateError("更新包下载速度过慢，请稍后重试，或前往发布页手动下载。") from last
     if isinstance(last, _IncompleteDownload):
         raise UpdateError("更新包下载不完整，请重试。") from last
     raise UpdateError(f"下载失败：{diagnostics.friendly_error(last)}")

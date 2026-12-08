@@ -68,6 +68,55 @@ class _Scrubbed(logging.Formatter):
         return scrub(super().format(record))
 
 
+REPEAT_LIMIT = 3  # a run of the same message is written this many times, then counted
+
+
+class _CollapsingFileHandler(RotatingFileHandler):
+    """A rotating log that writes a run of one kind of message a few times and then a single count.
+
+    The engine can warn once per track (40 identical "Ambiguous ArtworkDB" lines per device open were seen), which
+    would leave nothing else in the feedback report's last LOG_TAIL lines.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._run_key, self._run_length, self._run_record = None, 0, None
+
+    def _flush_run(self):
+        hidden = self._run_length - REPEAT_LIMIT
+        if hidden > 0:
+            last = self._run_record
+            summary = logging.LogRecord(last.name, last.levelno, last.pathname, last.lineno,
+                                        "同类消息又出现了 %d 次，未逐条记录。", (hidden,), None)
+            summary.created, summary.msecs = last.created, last.msecs
+            super().handle(summary)
+        self._run_key, self._run_length, self._run_record = None, 0, None
+
+    def handle(self, record):
+        with self.lock:
+            # The engine repeats one warning per track with only an ID changed, so its runs are matched by
+            # template; ClassicDrop's own lines (download progress, say) only when the text is the same.
+            text = str(record.msg) if record.name.startswith("iPodDB") else record.getMessage()
+            key = (record.name, record.levelno, text)
+            if key != self._run_key:
+                self._flush_run()
+                self._run_key = key
+            self._run_length += 1
+            self._run_record = record
+            if self._run_length > REPEAT_LIMIT:
+                return False
+        return super().handle(record)
+
+    def write_pending(self):
+        """Write the count of a run still in progress, before the log is read or closed."""
+        with self.lock:
+            self._flush_run()
+
+    def close(self):
+        self.write_pending()
+        super().close()
+
+
 def setup(folder=LOGS):
     """Attach one shared rotating file handler to the ClassicDrop and iPodDB loggers. Safe to call twice."""
     global _log_file
@@ -79,7 +128,7 @@ def setup(folder=LOGS):
         shared = next((h for h in logging.getLogger(name).handlers
                        if isinstance(h, RotatingFileHandler) and getattr(h, "_classicdrop", False)), shared)
     if shared is None:
-        shared = RotatingFileHandler(_log_file, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+        shared = _CollapsingFileHandler(_log_file, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
         shared._classicdrop = True
         shared.setFormatter(_Scrubbed("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     for name, level in (("ClassicDrop", logging.INFO), ("iPodDB", logging.WARNING)):
@@ -129,6 +178,9 @@ def report(device=""):
     lines += ["## 最近的日志", ""]
     tail = []
     file = _log_file or LOGS / LOG_FILE
+    for handler in {h for name in ("ClassicDrop", "iPodDB") for h in logging.getLogger(name).handlers}:
+        if isinstance(handler, _CollapsingFileHandler):
+            handler.write_pending()
     try:
         tail = file.read_text(encoding="utf-8", errors="replace").splitlines()[-LOG_TAIL:]
     except OSError:

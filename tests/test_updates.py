@@ -272,6 +272,53 @@ class DownloadTests(unittest.TestCase):
         self.assertIn("下载失败", str(result))
         self.assertEqual((opened.call_count, self.leftovers()), (1, []))
 
+    def test_a_stalled_download_moves_on_and_continues_from_what_arrived(self):
+        class Trickle(Reply):
+            """Half the file at full speed, then 1 KB per minute: never hits the socket timeout."""
+            def __init__(self, data, clock):
+                super().__init__(data)
+                self.clock = clock
+
+            def read1(self, size=-1):
+                if self.tell() >= 5000:
+                    self.clock[0] += 61
+                    return super().read1(1024)
+                return super().read1(5000 - self.tell())
+
+        class Rest(Reply):
+            status = 206
+
+            def __init__(self, data, offset):
+                super().__init__(data[offset:])
+                self.headers = {"Content-Range": f"bytes {offset}-{len(data) - 1}/{len(data)}"}
+
+        clock = [0.0]
+        with patch.object(updates.time, "monotonic", side_effect=lambda: clock[0]):
+            result, opened, steps = self.run_download([Trickle(self.content, clock), Rest(self.content, 6024)])
+        self.assertEqual(result.read_bytes(), self.content)
+        self.assertEqual(opened.call_count, 2)
+        self.assertEqual(opened.call_args_list[1].args[0].get_header("Range"), "bytes=6024-")
+        self.assertEqual(steps[-1], (len(self.content),) * 2)
+        self.assertEqual(self.leftovers(), ["setup.exe"])
+
+    def test_a_server_that_ignores_range_restarts_and_a_bad_join_is_fetched_again(self):
+        # 200 instead of 206: the whole file comes again and replaces the partial one.
+        result, opened, _ = self.run_download([Reply(self.content[:4000]), Reply(self.content)])
+        self.assertEqual(result.read_bytes(), self.content)
+        self.target.unlink()
+
+        class WrongRest(Reply):
+            status = 206
+
+            def __init__(self, offset):
+                super().__init__(b"x" * (len(self.content_ref) - offset))
+                self.headers = {"Content-Range": f"bytes {offset}-{len(self.content_ref) - 1}/{len(self.content_ref)}"}
+        WrongRest.content_ref = self.content
+        # A joined file that fails the checksum is thrown away and downloaded again in full, not installed.
+        result, opened, _ = self.run_download([Reply(self.content[:4000]), WrongRest(4000), Reply(self.content)])
+        self.assertEqual(result.read_bytes(), self.content)
+        self.assertEqual(opened.call_args_list[2].args[0].get_header("Range"), None)
+
     def test_download_needs_an_installer_and_a_checksum(self):
         for info, text in ((UpdateInfo("v9.9.9", "https://github.com/x"), "没有可自动安装"),
                            (UpdateInfo("v9.9.9", "https://github.com/x", "https://dl.invalid/setup.exe"), "缺少安装包校验")):

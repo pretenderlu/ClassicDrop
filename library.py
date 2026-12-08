@@ -215,7 +215,7 @@ def _mac_online_ipod_usb_candidates():
     cryptographically against the 160-bit iTunesDB signature before acceptance.
     """
     if not system.MAC:
-        return (), 0
+        return (), 0, ()
     devices = system.mac_usb_apple_devices()
     ipods = [item for item in devices if item[0].upper() in IPOD_USB_PIDS]
     out = []
@@ -226,7 +226,26 @@ def _mac_online_ipod_usb_candidates():
             if cand not in seen:
                 seen.add(cand)
                 out.append((cand, inst))
-    return tuple(out), len(ipods)
+    return tuple(out), len(ipods), tuple(serial_shape(serial) for _, serial, _ in ipods)
+
+
+def serial_shape(serial):
+    """Length and kind of a USB serial for the run log, never the value: "16hex", "11alnum", "0"."""
+    text = str(serial or "").strip()
+    if not text:
+        return "0"
+    if re.fullmatch(r"[0-9a-fA-F]+", text):
+        kind = "hex"
+    elif text.isascii() and text.isalnum():
+        kind = "alnum"
+    else:
+        kind = "other"
+    return f"{len(text)}{kind}"
+
+
+def _usb_serial(usb_instance):
+    """The serial at the end of an instance path such as USB\\VID_05AC&PID_1261\\000A2700…"""
+    return str(usb_instance or "").split("\\")[-1].split("&")[0].strip()
 
 
 def _scsi_guids(root, usb_instance):
@@ -434,6 +453,7 @@ class Device:
     scsi_bytes: int = 0
     scsi_guids: int = 0
     mac_usb_count: int = 0
+    mac_usb_shapes: tuple = ()  # serial_shape() of every Apple iPod on USB, for the log
 
     @property
     def writable(self):
@@ -598,14 +618,14 @@ class Device:
             reason = "unsupported_signature"
 
         # Verify GUID & signing material for signed models.
-        mac_usb_count = 0
+        mac_usb_count, mac_usb_shapes = 0, ()
         if checksum is WriteChecksum.NONE:
             guid = direct_candidates[0] if direct_candidates else None
         elif not reason:
             verifier = (verify_hashab if checksum is WriteChecksum.HASHAB else verify_hash58)
             guid = next((g for g in all_candidates() if verifier(original, g)), None)
             if guid is None and not manual_guid and system.MAC and system.is_volume_root(root):
-                mac_pairs, mac_usb_count = _mac_online_ipod_usb_candidates()
+                mac_pairs, mac_usb_count, mac_usb_shapes = _mac_online_ipod_usb_candidates()
                 for cand, inst in mac_pairs:
                     if verifier(original, cand):
                         guid = cand
@@ -642,6 +662,7 @@ class Device:
             root, original, version, library, guid, usb_instance, profile, disk_ids, device_secrets(files),
             reason, scheme, len(direct_candidates), len(files), db_relative, checksum, is_cdb, uses_sqlite,
             hash72_material, shuffle_version, synthesized_db, scsi_bytes, len(scsi_candidates), mac_usb_count,
+            mac_usb_shapes,
         )
 
     def reload(self):
@@ -756,7 +777,15 @@ def readonly_explanation(device):
 def readonly_log_detail(device):
     """Privacy-safe diagnostic summary for the run log (counts and flags only, never serials or GUIDs)."""
     reason = getattr(device, "readonly_reason", "") or "unknown"
-    extra = f"，mac_usb={getattr(device, 'mac_usb_count', 0)}" if system.MAC else ""
+    # A serial is logged as its length and kind (serial=16hex): enough to tell a short or non-hex USB serial
+    # from a GUID that does not match the library, without the value.
+    usb = getattr(device, "usb_instance", None)
+    extra = f"，serial={serial_shape(_usb_serial(usb))}" if usb else ""
+    if system.MAC:
+        extra += f"，mac_usb={getattr(device, 'mac_usb_count', 0)}"
+        shapes = getattr(device, "mac_usb_shapes", ())
+        if shapes:
+            extra += f"（{'/'.join(shapes)}）"
     return (f"原因={reason}，scheme={getattr(device, 'signature_scheme', '?')}，"
             f"cdb={getattr(device, 'is_cdb', False)}，volume={system.is_volume_root(device.root)}，"
             f"sysinfo={getattr(device, 'sysinfo_files', 0)}，disk_ids={len(getattr(device, 'disk_ids', ()))}，"

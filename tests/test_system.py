@@ -207,6 +207,7 @@ class MacDiskIdTests(unittest.TestCase):
                 dev_ro = Device.open(root)
                 self.assertFalse(dev_ro.writable)
                 self.assertEqual(dev_ro.mac_usb_count, 1)
+                self.assertEqual(dev_ro.mac_usb_shapes, ("16hex",))
 
         # Manual GUID parser tolerates spaces/colons/dashes while rejecting 11-char chassis serials.
         spaced = " ".join(SERIAL[i:i + 4] for i in range(0, 16, 4))
