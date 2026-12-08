@@ -95,7 +95,8 @@ def _guid(value):
     if isinstance(value, int) and not isinstance(value, bool) and -(1 << 63) <= value < (1 << 64):
         value = f"{value & ((1 << 64) - 1):016x}"
     if isinstance(value, str):
-        match = re.fullmatch(r"(?:0x)?([0-9a-f]{16})", value.strip(), re.I)
+        cleaned = re.sub(r"[\s:\-]", "", value.strip())
+        match = re.fullmatch(r"(?:0x)?([0-9a-f]{16})", cleaned, re.I)
         if match and int(match[1], 16):
             return bytes.fromhex(match[1])
     return None
@@ -196,9 +197,32 @@ def _mac_ipod_plist_guids():
         return getattr(connected, "timestamp", lambda: 0.0)()
     for key, info in sorted(devices.items(), key=sort_key, reverse=True):
         if isinstance(info, dict):
-            yield _guid(info.get("ID"))
-            yield _guid(info.get("FireWireGUID"))
-        yield _guid(key)
+            yield from _guid_candidates(info.get("ID"), allow_short_hex=True)
+            yield from _guid_candidates(info.get("FireWireGUID"), allow_short_hex=True)
+            yield from _guid_candidates(info.get("FireWireID"), allow_short_hex=True)
+        yield from _guid_candidates(key, allow_short_hex=True)
+
+
+def _mac_online_ipod_usb_candidates():
+    """Return list of (guid_bytes, usb_instance) from online Apple iPod USB devices on macOS.
+
+    Used only as a fallback when macOS IORegistry / system_profiler did not link a BSD disk name under the
+    USB device subtree (e.g. USB4/dock storage bridges on newer macOS). Every candidate is still verified
+    cryptographically against the 160-bit iTunesDB signature before acceptance.
+    """
+    if not system.MAC:
+        return (), 0
+    devices = system.mac_usb_apple_devices()
+    ipods = [item for item in devices if item[0].upper() in IPOD_USB_PIDS]
+    out = []
+    seen = set()
+    for pid_hex, serial, _bsds in ipods:
+        inst = f"USB\\VID_05AC&PID_{pid_hex.upper()}\\{serial}"
+        for cand in _guid_candidates(serial, allow_short_hex=True):
+            if cand not in seen:
+                seen.add(cand)
+                out.append((cand, inst))
+    return tuple(out), len(ipods)
 
 
 def _scsi_guids(root, usb_instance):
@@ -405,6 +429,7 @@ class Device:
     synthesized_db: bool = False
     scsi_bytes: int = 0
     scsi_guids: int = 0
+    mac_usb_count: int = 0
 
     @property
     def writable(self):
@@ -569,19 +594,25 @@ class Device:
             reason = "unsupported_signature"
 
         # Verify GUID & signing material for signed models.
+        mac_usb_count = 0
         if checksum is WriteChecksum.NONE:
             guid = direct_candidates[0] if direct_candidates else None
         elif not reason:
-            if checksum is WriteChecksum.HASH58:
-                guid = next((g for g in all_candidates() if verify_hash58(original, g)), None)
-            elif checksum is WriteChecksum.HASHAB:
-                guid = next((g for g in all_candidates() if verify_hashab(original, g)), None)
-            elif checksum is WriteChecksum.HASH72:
-                guid = next((g for g in all_candidates() if verify_hash58(original, g)), None)
-                if guid is not None:
-                    hash72_material = _recover_hash72(root, original, guid, scheme)
-                    if hash72_material is None:
-                        reason = "missing_hash72"
+            verifier = (verify_hashab if checksum is WriteChecksum.HASHAB else verify_hash58)
+            guid = next((g for g in all_candidates() if verifier(original, g)), None)
+            if guid is None and not manual_guid and system.MAC and system.is_volume_root(root):
+                mac_pairs, mac_usb_count = _mac_online_ipod_usb_candidates()
+                for cand, inst in mac_pairs:
+                    if verifier(original, cand):
+                        guid = cand
+                        if not usb_instance:
+                            usb_instance = inst
+                            profile = identify(root, usb_instance, files=files, scsi_data=scsi_data)
+                        break
+            if guid is not None and checksum is WriteChecksum.HASH72:
+                hash72_material = _recover_hash72(root, original, guid, scheme)
+                if hash72_material is None:
+                    reason = "missing_hash72"
             if manual_guid and not guid:
                 if not direct_candidates:
                     raise ValueError("请输入 16 位十六进制 FireWire GUID。")
@@ -606,7 +637,7 @@ class Device:
         return cls(
             root, original, version, library, guid, usb_instance, profile, disk_ids, device_secrets(files),
             reason, scheme, len(direct_candidates), len(files), db_relative, checksum, is_cdb, uses_sqlite,
-            hash72_material, shuffle_version, synthesized_db, scsi_bytes, len(scsi_candidates),
+            hash72_material, shuffle_version, synthesized_db, scsi_bytes, len(scsi_candidates), mac_usb_count,
         )
 
     def reload(self):
@@ -626,9 +657,16 @@ class Device:
             raise ValueError("弹出需要通过 USB 连接的 iPod 卷。")
         current_ids = system.volume_ids(self.root)
         current = _ipod_usb_instance(current_ids)
-        if not current or current.casefold() != self.usb_instance.casefold():
-            raise OSError("设备对应的 iPod 已断开或改变，请刷新设备。")
-        system.eject_device(current, current_ids)
+        if current and current.casefold() == self.usb_instance.casefold():
+            system.eject_device(current, current_ids)
+            return
+        if system.MAC and not current:
+            prev_disk = next((i for i in self.disk_ids if i.startswith("DISK:")), None)
+            cur_disk = next((i for i in current_ids if i.startswith("DISK:")), None)
+            if prev_disk and cur_disk == prev_disk:
+                system.eject_device(self.usb_instance, current_ids)
+                return
+        raise OSError("设备对应的 iPod 已断开或改变，请刷新设备。")
 
 
 def readonly_message(device):
@@ -653,8 +691,10 @@ def readonly_explanation(device):
     reason = getattr(device, "readonly_reason", "")
     root_word = "盘符根目录（例如 H:\\）" if system.WINDOWS else "宗卷根目录（例如 /Volumes/IPOD）"
     mac_plist_tip = (
-        "· 若在 Mac 访达（Finder）中可正常同步，可先用访达连接一次再点「刷新」（ClassicDrop 会自动从系统同步记录读取），"
-        "或在终端运行 plutil -p ~/Library/Preferences/com.apple.iPod.plist，把 ID 后的 16 位字符填入「工具与备份 → 填写设备 GUID」。"
+        "· 按住键盘 Option (⌥) 键点屏幕左上角  菜单 →「系统信息」→「USB」找到「iPod」，"
+        "复制其中的 16 位十六进制「序列号」（不是机身背面的 11 位序列号），填入「工具与备份 → 填写设备 GUID」；\n"
+        "· 也可在 Mac 访达（Finder）中连接同步一次再点「刷新」，或在终端运行 "
+        "plutil -p ~/Library/Preferences/com.apple.iPod.plist 查看 ID 后的 16 位字符。"
         if system.MAC else
         "· 可先用官方 iTunes 连接同步一次，或在「工具与备份 → 填写设备 GUID」手动填入这台 iPod 的 16 位十六进制 FireWire GUID。"
     )
@@ -701,8 +741,9 @@ def readonly_explanation(device):
         "no_apple_usb": (
             "程序读取到了磁盘信息，但没有检测到直连的 Apple iPod USB 设备标识。\n\n"
             "常见原因：拆出硬盘/SD 卡通过读卡器连接电脑，或经过了会遮蔽 USB 设备树的扩展坞/虚拟机。\n\n"
-            "解决方法：请将 iPod 用数据线直连电脑后点「刷新」，或在「工具与备份 → 填写设备 GUID」"
-            "手动填入这台 iPod 的 16 位十六进制 FireWire GUID。"
+            "解决方法：\n"
+            "· 将 iPod 用数据线直连电脑（或更换直通数据的 USB 转接头）后点「刷新」；\n"
+            + mac_plist_tip
         ),
     }
     return guide.get(reason, "当前处于只读模式，可以浏览曲库和导出音频，或在「工具与备份」手动填写设备 GUID。")
@@ -711,11 +752,12 @@ def readonly_explanation(device):
 def readonly_log_detail(device):
     """Privacy-safe diagnostic summary for the run log (counts and flags only, never serials or GUIDs)."""
     reason = getattr(device, "readonly_reason", "") or "unknown"
+    extra = f"，mac_usb={getattr(device, 'mac_usb_count', 0)}" if system.MAC else ""
     return (f"原因={reason}，scheme={getattr(device, 'signature_scheme', '?')}，"
             f"cdb={getattr(device, 'is_cdb', False)}，volume={system.is_volume_root(device.root)}，"
             f"sysinfo={getattr(device, 'sysinfo_files', 0)}，disk_ids={len(getattr(device, 'disk_ids', ()))}，"
             f"apple_usb={bool(getattr(device, 'usb_instance', None))}，candidates={getattr(device, 'guid_candidates', 0)}，"
-            f"scsi_bytes={getattr(device, 'scsi_bytes', 0)}，scsi_guids={getattr(device, 'scsi_guids', 0)}")
+            f"scsi_bytes={getattr(device, 'scsi_bytes', 0)}，scsi_guids={getattr(device, 'scsi_guids', 0)}{extra}")
 
 
 def _merge_play_counts(device, *, strict):

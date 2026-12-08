@@ -97,10 +97,45 @@ for ($hop = 0; $node -and $hop -lt 12; $hop++) {
     return tuple(line.strip() for line in output.decode("ascii", "ignore").splitlines() if line.strip())
 
 
+_XML_CTRL_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_HEX_INT_RE = re.compile(r"0x([0-9a-f]+)", re.I)
+
+
+def _loads_plist(raw):
+    """Parse binary or XML plist bytes, stripping illegal XML 1.0 control bytes from dirty USB descriptors."""
+    if not raw:
+        return None
+    try:
+        return plistlib.loads(raw)
+    except Exception:
+        if b"<plist" not in raw:
+            return None
+        cleaned = _XML_CTRL_RE.sub(b"", raw)
+        try:
+            return plistlib.loads(cleaned)
+        except Exception:
+            return None
+
+
+def _parse_usb_int(value):
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lower() == "apple_vendor_id":
+            return 0x05AC
+        match = _HEX_INT_RE.search(text)
+        if match:
+            return int(match.group(1), 16)
+        if text.isdigit():
+            return int(text)
+    return None
+
+
 def _bsd_names(node):
     if isinstance(node, dict):
         for key, value in node.items():
-            if key == "BSD Name":
+            if key in ("BSD Name", "bsd_name") and isinstance(value, str) and value:
                 yield value
             else:
                 yield from _bsd_names(value)
@@ -109,18 +144,128 @@ def _bsd_names(node):
             yield from _bsd_names(item)
 
 
-def _mac_usb_ids():
-    """IOUSBHostDevice (then IOUSBDevice) registry entries as parsed plists."""
-    for device_class in ("IOUSBHostDevice", "IOUSBDevice"):
+def _mac_usb_identity(node):
+    """Return (product_int, serial_str) when node is an Apple USB device (VID 0x05AC), else None."""
+    if not isinstance(node, dict):
+        return None
+    vendor = _parse_usb_int(
+        node.get("idVendor") if "idVendor" in node else (
+            node.get("USB Vendor ID") if "USB Vendor ID" in node else node.get("vendor_id")
+        )
+    )
+    if vendor != 0x05AC:
+        return None
+    product = _parse_usb_int(
+        node.get("idProduct") if "idProduct" in node else (
+            node.get("USB Product ID") if "USB Product ID" in node else node.get("product_id")
+        )
+    )
+    serial = (
+        node.get("USB Serial Number")
+        or node.get("kUSBSerialNumberString")
+        or node.get("Serial Number")
+        or node.get("serial_num")
+    )
+    if isinstance(serial, str):
+        serial = serial.strip()
+    if product is not None and serial:
+        return product, serial
+    return None
+
+
+def _find_deepest_apple_usb(node, target_disks):
+    """Recursively locate the deepest Apple USB device whose subtree contains any BSD name in target_disks.
+
+    Searching children before the parent ensures an iPod plugged through a USB-C hub, dock, or Apple multiport
+    adapter always resolves to the iPod itself rather than the upstream hub/adapter.
+    """
+    if isinstance(node, list):
+        for item in node:
+            hit = _find_deepest_apple_usb(item, target_disks)
+            if hit is not None:
+                return hit
+        return None
+    if not isinstance(node, dict):
+        return None
+    for value in node.values():
+        if isinstance(value, (dict, list)):
+            hit = _find_deepest_apple_usb(value, target_disks)
+            if hit is not None:
+                return hit
+    ident = _mac_usb_identity(node)
+    if ident is not None and (target_disks & set(_bsd_names(node))):
+        return ident
+    return None
+
+
+def _collect_apple_usb_devices(node, out):
+    if isinstance(node, list):
+        for item in node:
+            _collect_apple_usb_devices(item, out)
+        return
+    if not isinstance(node, dict):
+        return
+    ident = _mac_usb_identity(node)
+    if ident is not None:
+        product, serial = ident
+        out.append((f"{product:04X}", serial, frozenset(_bsd_names(node))))
+    for value in node.values():
+        if isinstance(value, (dict, list)):
+            _collect_apple_usb_devices(value, out)
+
+
+def _mac_ioreg_trees():
+    """Yield parsed IORegistry USB trees across IOUSBHostDevice, IOUSBDevice and the IOUSB plane."""
+    for cmd in (
+        ["ioreg", "-a", "-r", "-c", "IOUSBHostDevice", "-l"],
+        ["ioreg", "-a", "-r", "-c", "IOUSBDevice", "-l"],
+        ["ioreg", "-p", "IOUSB", "-a", "-l"],
+    ):
         try:
-            output = subprocess.run(["ioreg", "-a", "-r", "-c", device_class, "-l"],
-                                    capture_output=True, timeout=12).stdout
-            devices = plistlib.loads(output)
+            output = subprocess.run(cmd, capture_output=True, timeout=12).stdout
+            tree = _loads_plist(output)
         except Exception:
             continue
-        if devices:
-            return devices
+        if tree:
+            yield tree
+
+
+def _mac_usb_ids():
+    """First non-empty parsed IOUSBHostDevice/IOUSBDevice plist tree (kept for compatibility)."""
+    for tree in _mac_ioreg_trees():
+        return tree
     return ()
+
+
+def _mac_profiler_trees():
+    """Fallback USB trees from macOS system_profiler (covers USB4/USB-C hosts on macOS 15/26)."""
+    for dtype in ("SPUSBDataType", "SPUSBHostDataType"):
+        try:
+            output = subprocess.run(["system_profiler", dtype, "-xml"],
+                                    capture_output=True, timeout=15).stdout
+            tree = _loads_plist(output)
+        except Exception:
+            continue
+        if tree:
+            yield tree
+
+
+def mac_usb_apple_devices():
+    """List online Apple USB devices as (pid_hex, serial, bsd_names) on macOS for cryptographic fallback."""
+    if not MAC:
+        return ()
+    found = []
+    seen = set()
+    for source in (_mac_ioreg_trees, _mac_profiler_trees):
+        for tree in source():
+            batch = []
+            _collect_apple_usb_devices(tree, batch)
+            for pid_hex, serial, bsds in batch:
+                key = (pid_hex, serial.casefold())
+                if key not in seen:
+                    seen.add(key)
+                    found.append((pid_hex, serial, bsds))
+    return tuple(found)
 
 
 def _mac_disk_ids(root):
@@ -128,18 +273,22 @@ def _mac_disk_ids(root):
     try:
         info = subprocess.run(["diskutil", "info", "-plist", str(root)],
                               capture_output=True, timeout=12).stdout
-        whole = plistlib.loads(info).get("ParentWholeDisk")
+        parsed = _loads_plist(info) or {}
     except Exception:
         return ()
+    if not isinstance(parsed, dict):
+        return ()
+    whole = parsed.get("ParentWholeDisk") or parsed.get("DeviceIdentifier")
+    dev_id = parsed.get("DeviceIdentifier")
     if not whole:
         return ()
-    for device in _mac_usb_ids():
-        if device.get("idVendor") != 1452 or whole not in set(_bsd_names(device)):
-            continue
-        serial = device.get("USB Serial Number") or device.get("kUSBSerialNumberString")
-        product = device.get("idProduct")
-        if serial and product is not None:
-            return (f"DISK:{whole}", f"USB\\VID_05AC&PID_{product:04X}\\{serial}")
+    targets = {x for x in (whole, dev_id) if isinstance(x, str) and x}
+    for source in (_mac_ioreg_trees, _mac_profiler_trees):
+        for tree in source():
+            hit = _find_deepest_apple_usb(tree, targets)
+            if hit is not None:
+                product, serial = hit
+                return (f"DISK:{whole}", f"USB\\VID_05AC&PID_{product:04X}\\{serial}")
     return (f"DISK:{whole}",)
 
 

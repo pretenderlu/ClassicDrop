@@ -85,6 +85,108 @@ class MacDiskIdTests(unittest.TestCase):
         with patch.object(system.subprocess, "run", return_value=completed(b"not a plist")):
             self.assertEqual(system._mac_disk_ids(Path("/Volumes/IPOD")), ())
 
+    def test_nested_hub_and_apple_adapter_resolve_deepest_ipod(self):
+        nested = [{
+            "idVendor": 0x0BDA, "idProduct": 0x5411, "USB Serial Number": "HUB123",
+            "IORegistryEntryChildren": [{
+                "idVendor": 0x05AC, "idProduct": 0x1463, "USB Serial Number": "ADAPTER999",
+                "IORegistryEntryChildren": [{
+                    "idVendor": 0x05AC, "idProduct": 0x1261, "USB Serial Number": SERIAL,
+                    "IORegistryEntryChildren": [{"BSD Name": "disk4s2"}],
+                }],
+            }],
+        }]
+        def run(command, **kwargs):
+            if command[0] == "diskutil":
+                return completed(plistlib.dumps({"ParentWholeDisk": "disk4", "DeviceIdentifier": "disk4s2"}))
+            return completed(plistlib.dumps(nested))
+        with patch.object(system.subprocess, "run", side_effect=run):
+            ids = system._mac_disk_ids(Path("/Volumes/IPOD"))
+        self.assertEqual(ids, ("DISK:disk4", f"USB\\VID_05AC&PID_1261\\{SERIAL}"))
+
+    def test_dirty_xml_control_bytes_in_ioreg_still_parse_ipod(self):
+        xml = plistlib.dumps(IOREG, fmt=plistlib.FMT_XML)
+        # Inject an illegal XML 1.0 control byte inside a sibling string (as cheap USB hubs do).
+        dirty = xml.replace(b"</array>", b"<dict><key>Note</key><string>bad\x01\x07hub</string></dict></array>")
+        def run(command, **kwargs):
+            if command[0] == "diskutil":
+                return completed(plistlib.dumps({"ParentWholeDisk": "disk4"}))
+            return completed(dirty)
+        with patch.object(system.subprocess, "run", side_effect=run):
+            ids = system._mac_disk_ids(Path("/Volumes/IPOD"))
+        self.assertEqual(ids, ("DISK:disk4", f"USB\\VID_05AC&PID_1261\\{SERIAL}"))
+
+    def test_system_profiler_spusbhost_fallback_resolves_ipod(self):
+        sp_tree = [{
+            "_items": [{
+                "_name": "USB4 Hub",
+                "vendor_id": "0x2109",
+                "_items": [{
+                    "_name": "iPod",
+                    "vendor_id": "0x05ac (Apple Inc.)",
+                    "product_id": "0x1261",
+                    "serial_num": SERIAL,
+                    "Media": [{"bsd_name": "disk6", "volumes": [{"bsd_name": "disk6s2"}]}],
+                }],
+            }],
+        }]
+        def run(command, **kwargs):
+            if command[0] == "diskutil":
+                return completed(plistlib.dumps({"ParentWholeDisk": "disk6", "DeviceIdentifier": "disk6s2"}))
+            if command[0] == "ioreg":
+                return completed(b"")
+            if command[0] == "system_profiler" and command[1] == "SPUSBHostDataType":
+                return completed(plistlib.dumps(sp_tree, fmt=plistlib.FMT_XML))
+            return completed(b"")
+        with patch.object(system.subprocess, "run", side_effect=run):
+            ids = system._mac_disk_ids(Path("/Volumes/IPOD"))
+        self.assertEqual(ids, ("DISK:disk6", f"USB\\VID_05AC&PID_1261\\{SERIAL}"))
+
+    def test_mac_online_ipod_crypto_fallback_unlocks_identifies_and_ejects(self):
+        from library import Device, _guid
+        with TemporaryDirectory() as tmp:
+            root = mock_device(Path(tmp) / "iPod").root
+            # Strip SysInfo files so GUID cannot come from files.
+            for name in ("SysInfo", "SysInfoExtended"):
+                (root / "iPod_Control/Device" / name).unlink(missing_ok=True)
+            # Simulate macOS 26 where diskutil yields DISK:disk4 but BSD Name is detached from USB tree.
+            with patch.object(system, "MAC", True), \
+                 patch.object(system, "WINDOWS", False), \
+                 patch.object(system, "is_volume_root", return_value=True), \
+                 patch.object(system, "volume_ids", return_value=("DISK:disk4",)), \
+                 patch.object(system, "mac_usb_apple_devices", return_value=(
+                     ("1261", "1111222233334444", frozenset()),
+                     ("1261", SERIAL, frozenset()),
+                 )), \
+                 patch.object(system, "eject_device") as mock_eject:
+                dev = Device.open(root)
+                self.assertTrue(dev.writable)
+                self.assertEqual(dev.guid, GUID)
+                self.assertIsNotNone(dev.profile)
+                self.assertEqual(dev.profile.family, "iPod Classic")
+                self.assertEqual(dev.usb_instance, f"USB\\VID_05AC&PID_1261\\{SERIAL}")
+                dev.eject()
+                mock_eject.assert_called_once_with(dev.usb_instance, ("DISK:disk4",))
+
+            # Unmatched serial stays safely read-only (zero false positives).
+            with patch.object(system, "MAC", True), \
+                 patch.object(system, "WINDOWS", False), \
+                 patch.object(system, "is_volume_root", return_value=True), \
+                 patch.object(system, "volume_ids", return_value=("DISK:disk4",)), \
+                 patch.object(system, "mac_usb_apple_devices", return_value=(
+                     ("1261", "1111222233334444", frozenset()),
+                 )):
+                dev_ro = Device.open(root)
+                self.assertFalse(dev_ro.writable)
+                self.assertEqual(dev_ro.mac_usb_count, 1)
+
+        # Manual GUID parser tolerates spaces/colons/dashes while rejecting 11-char chassis serials.
+        spaced = " ".join(SERIAL[i:i + 4] for i in range(0, 16, 4))
+        dashed = "-".join(SERIAL[i:i + 4] for i in range(0, 16, 4))
+        self.assertEqual(_guid(spaced), GUID)
+        self.assertEqual(_guid(dashed), GUID)
+        self.assertIsNone(_guid("8K9451239ZU"))
+
 
 @unittest.skipIf(system.WINDOWS, "macOS volume enumeration")
 class MacVolumeTests(unittest.TestCase):
