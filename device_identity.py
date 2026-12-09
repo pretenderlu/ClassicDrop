@@ -39,6 +39,9 @@ _NO_ALAC = {
     ("iPod Shuffle", "1st Gen"), ("iPod Shuffle", "2nd Gen"),
 }
 
+# Besides every iPod classic: models tested on real hardware (a 30 GB iPod video 5.5th gen, a shuffle 4th gen).
+_PROVEN = {("iPod", "5.5th Gen"), ("iPod Shuffle", "4th Gen")}
+
 _SUPPORTED_CHECKSUMS = {
     DatabaseChecksum.NONE,
     DatabaseChecksum.HASH58,
@@ -94,8 +97,8 @@ class Player:
 
     @property
     def proven(self):
-        """Only the classic has been used with this program on real hardware."""
-        return self.family == "iPod Classic"
+        """Models tested on real hardware: the classic, the iPod video 5.5th generation and the shuffle 4th generation."""
+        return (self.family == "iPod Classic" or (self.family, self.generation) in _PROVEN)
 
     @property
     def supports_alac(self):

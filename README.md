@@ -1,6 +1,6 @@
 # ClassicDrop 2.2.0
 
-Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classic（已在 2009 年末 160 GB 薄款上真机验证）、iPod video（5/5.5 代）、iPod 1–4 代、iPod mini（1/2 代）、iPod nano（1–7 代）与 iPod shuffle（1–4 代），所有日常操作都在本地完成，见「支持的机型」。支持 Windows 10/11 x64、macOS 12+（Apple 芯片）与 macOS 10.13+（Intel 芯片，10.13–11 为二进制兼容、尚未实机测试）；在 Windows 11 ARM64 电脑上以模拟方式运行 x64 版（Windows 10 ARM64 不能运行 x64 程序，不支持）。
+Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classic（已在 2009 年末 160 GB 薄款上真机验证）、iPod video（5/5.5 代，5.5 代已真机测试）、iPod 1–4 代、iPod mini（1/2 代）、iPod nano（1–7 代）与 iPod shuffle（1–4 代，第 4 代已真机测试），所有日常操作都在本地完成，见「支持的机型」。支持 Windows 10/11 x64、macOS 12+（Apple 芯片）与 macOS 10.13+（Intel 芯片，10.13–11 为二进制兼容、尚未实机测试）；在 Windows 11 ARM64 电脑上以模拟方式运行 x64 版（Windows 10 ARM64 不能运行 x64 程序，不支持）。
 
 ## 安装与更新
 
@@ -21,14 +21,16 @@ Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classi
 | 机型 | 曲库与校验 | 状态 |
 |---|---|---|
 | iPod classic（第 6 / 6.5 / 7 代） | `iTunesDB`（HASH58） | 在 2009 年末 160 GB 薄款上实际使用 |
-| iPod video（第 5 / 5.5 代） | `iTunesDB`（无签名） | 5.5 代 30 GB 已真机反馈可用 |
+| iPod video（第 5.5 代） | `iTunesDB`（无签名） | 已真机测试（30 GB） |
+| iPod video（第 5 代） | `iTunesDB`（无签名） | 可读写，尚未真机验证 |
 | iPod nano 第 3、4 代 | `iTunesDB`（HASH58） | 可读写，尚未真机验证 |
 | iPod 1–4 代、iPod mini（第 1 / 2 代）、iPod nano 第 1、2 代 | `iTunesDB`（无签名） | 可读写，尚未真机验证 |
 | iPod nano 第 5 代 | `iTunesCDB` + SQLite（HASH72） | 可读写，尚未真机验证 |
 | iPod nano 第 6、7 代 | `iTunesCDB` + SQLite（HASHAB） | 可读写，尚未真机验证 |
-| iPod shuffle 第 1–4 代 | `iTunesSD`（v1 / v2）+ `iTunesDB` | 可读写，尚未真机验证 |
+| iPod shuffle 第 4 代 | `iTunesSD`（v2）+ `iTunesDB` | 已真机测试 |
+| iPod shuffle 第 1–3 代 | `iTunesSD`（v1 / v2）+ `iTunesDB` | 可读写，尚未真机验证 |
 
-程序会按机型写入各自的封面缩略图（黑白屏与 shuffle 自动跳过封面）、按硬件规格决定是否支持 ALAC（不支持 ALAC 的 iPod 1–3 代、mini 第 1 代与 shuffle 第 1–2 代会自动切换为 AAC-LC）。除 iPod classic 外，其余机型依据 iOpenPod 目录与开源协议规范实现，开发时没有真机；连接后，设备卡片会标出「尚未真机验证」。
+程序会按机型写入各自的封面缩略图（黑白屏与 shuffle 不显示封面，跳过缩略图，但封面仍会写进歌曲文件，导出到别处时还在）、按硬件规格决定是否支持 ALAC（不支持 ALAC 的 iPod 1–3 代、mini 第 1 代与 shuffle 第 1–2 代会自动切换为 AAC-LC）。除 iPod classic 外，其余机型依据 iOpenPod 目录与开源协议规范实现，开发时没有真机；iPod video 第 5.5 代与 iPod shuffle 第 4 代已由用户在真机上实际测试。其他机型连接后，设备卡片会标出「尚未真机验证」。
 
 使用尚未真机验证的机型时，首次执行写入操作前会弹出一次风险确认提示（记住后同一代机型不再重复打扰），建议先传 1～2 首测试歌曲，弹出后在 iPod 上确认歌曲能看到、能播放、封面（如有）正常，再大量传入。每次改动前的曲库索引（含 SQLite 与 `iTunesSD`）都会自动备份在电脑上，退回方法见「工具与备份」。最坏的情况下需要用 iTunes 恢复 iPod，这会清空机内的音乐。
 

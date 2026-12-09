@@ -755,8 +755,10 @@ class WindowsUITests(unittest.TestCase):
                 library=SimpleNamespace(snapshot=SimpleNamespace(device_name="iPod shuffle", playlists=())),
             )
             def screenless(d):
-                self.assertEqual(d.cover_mode_note["text"], "当前机型不显示封面。")
-                self.assertIn("不支持显示封面", d.hint["text"])
+                self.assertEqual(d.cover_mode_note["text"], "设备上不显示，封面仍写进文件")
+                self.assertIn("封面仍会写进歌曲文件", d.hint["text"])
+                # Covers still matter for the files, so they can be searched for here too.
+                self.assertEqual(str(d.search_cover_button["state"]), "normal")
                 d.cancel()
 
             self.review(window, lambda: ui.add_files([track]), screenless)

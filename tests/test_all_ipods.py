@@ -288,6 +288,36 @@ class Tier3ShuffleTests(unittest.TestCase):
         self.assertTrue((root / DB).is_file())
         self.assertEqual(len(shuffle_db.parse_itunessd((root / SD).read_bytes())), 3)
 
+    def test_models_tested_on_real_hardware_are_proven(self):
+        for model, proven in (("MC293", True), ("MA444", True), ("MA002", False), ("MB754", False)):
+            root = self.site / f"proven-{model}"
+            dev = make_unsigned_device(root, model)
+            self.assertEqual(dev.profile.proven, proven, model)  # classic, video 5.5, video 5, nano 4
+
+    def test_shuffle_4g_is_proven_and_keeps_covers_in_the_files_it_cannot_show(self):
+        import shutil
+        from mutagen.id3 import ID3
+        from music_import import scan_inputs
+        root = self.site / "shuffle4-covers"
+        with patch.object(system, "volume_ids", return_value=(r"USB\VID_05AC&PID_1303\SHUF4",)):
+            dev = make_shuffle_device(root, version=2)
+        self.assertEqual((dev.profile.proven, dev.supports_covers), (True, False))
+        album = self.site / "album"
+        album.mkdir()
+        song = album / "01.mp3"
+        shutil.copy(FIXTURES / "tone.mp3", song)
+        from PIL import Image
+        Image.new("RGB", (300, 300), "teal").save(album / "cover.jpg")  # a folder cover, not yet in the file
+        songs, errors = scan_inputs([song], {}, lambda _: None, lambda: False)
+        self.assertEqual((errors, songs[0].cover is not None, songs[0].original_cover), ([], True, None))
+        with patch.object(system, "volume_ids", return_value=(r"USB\VID_05AC&PID_1303\SHUF4",)):
+            transfer(dev, [song], self.backups, reviewed={song: songs[0]})
+        sent = next((root / MUSIC).rglob("*.mp3"))
+        self.assertEqual(len(ID3(sent).getall("APIC")), 1)  # for when the songs are exported elsewhere
+        self.assertFalse((root / ART_DB).exists())  # the shuffle itself gets no thumbnails
+        with patch.object(system, "volume_ids", return_value=(r"USB\VID_05AC&PID_1302\SHUF3",)):
+            self.assertFalse(Device.open(root).profile.proven)  # 3rd gen: not confirmed yet
+
     def test_shuffle_with_only_itunessd_settles_an_interrupted_batch(self):
         root = self.site / "shuffle-sd"
 

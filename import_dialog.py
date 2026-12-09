@@ -639,7 +639,7 @@ class ImportDialog(tk.Toplevel):
             widget.configure(state="disabled" if self.scanning else "normal")
         self.queue_button.configure(state="normal" if not self.scanning and (self.rows or self.editing) else "disabled")
         self.send_button.configure(state="normal" if self.device_name and self.rows and not self.scanning else "disabled")
-        has_missing = self.supports_covers and any(s.cover is None and not s.is_video for s in self.rows.values())
+        has_missing = any(s.cover is None and not s.is_video for s in self.rows.values())
         self.fetch_missing_button.configure(state="normal" if has_missing and not self.scanning else "disabled")
         if self.errors:
             self.skipped.configure(text=f"已跳过 {len(self.errors)} 项")
@@ -807,7 +807,7 @@ class ImportDialog(tk.Toplevel):
         if any(s.is_audiobook for s in songs):
             lines.append("作为有声书导入：开启断点续播、随机播歌自动跳过，并进入原厂「有声书」菜单。")
         if not self.supports_covers and any(s.cover for s in songs):
-            lines.append("当前机型不支持显示封面。")
+            lines.append("这台设备不显示封面，封面仍会写进歌曲文件，以后导出到别处时还在。")
         elif self.supports_covers and self._cover_size and self._cover_size[0] != self._cover_size[1]:
             width, height = self._cover_size
             lines.append(f"原图 {width}×{height}，将按「{COVER_MODES[self.cover_mode]}」生成设备封面。")
@@ -848,7 +848,7 @@ class ImportDialog(tk.Toplevel):
         self.cover_name.configure(text=note)
         self.replace_button.configure(state="normal" if songs else "disabled")
         self.clear_button.configure(state="normal" if any(s.cover for s in songs) else "disabled")
-        self.search_cover_button.configure(state="normal" if songs and self.supports_covers else "disabled")
+        self.search_cover_button.configure(state="normal" if songs else "disabled")
 
     def change_text(self, field):
         if self.loading or (field == "title" and len(self.selected_paths) != 1):
@@ -1477,7 +1477,7 @@ class ImportDialog(tk.Toplevel):
 
     def _show_cover_mode_note(self):
         if not self.supports_covers:
-            text = "当前机型不显示封面。"
+            text = "设备上不显示，封面仍写进文件"
         else:
             text = f"非正方形封面：{COVER_MODES[self.cover_mode]}"
         self.cover_mode_note.configure(text=text)
@@ -1517,7 +1517,7 @@ class ImportDialog(tk.Toplevel):
         self._ready()
 
     def search_cover(self):
-        if not self.selected_paths or not self.supports_covers:
+        if not self.selected_paths:
             return
         keys = tuple(self.selected_paths)
         songs = [self.rows[p] for p in keys if p in self.rows]
@@ -1561,7 +1561,7 @@ class ImportDialog(tk.Toplevel):
             self.on_cover_region(self.cover_region)
 
     def fetch_missing_covers(self):
-        if self.scanning or not self.supports_covers:
+        if self.scanning:
             return
         groups = {}
         for key, song in self.rows.items():
