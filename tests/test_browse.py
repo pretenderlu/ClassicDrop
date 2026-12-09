@@ -367,7 +367,8 @@ class BrowseTests(unittest.TestCase):
         self.assertEqual((self.titles(), numbers()), (["一", "二"], ["1-2", "2-1"]))
         ui.view = "queue"
         ui.render()
-        self.assertEqual(ui.tree.heading("0", "text"), "歌名")
+        # The queue is never numbered: its tick column comes first, then the title.
+        self.assertEqual((ui.tree.heading("0", "text"), ui.tree.heading("1", "text")), (app.CHECK_COLUMN, "歌名"))
         ui.view = "library"
         ui.set_browse("all")
         self.assertEqual((ui.tree.heading("0", "text"), self.titles()), ("歌名", ["一", "二", "三"]))

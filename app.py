@@ -103,6 +103,10 @@ def _media_batch_kind(songs):
 
 
 # How a batch of each kind is counted and named in messages.
+# The queue's first column: ticked items go to the iPod with 传入 iPod, unticked ones stay in the queue.
+CHECK_COLUMN, CHECK_ON, CHECK_OFF = "✓", "☑", "☐"
+
+
 BATCH_WORDS = {
     "music": ("首", "歌曲"),
     "video": ("部", "视频"),
@@ -171,6 +175,7 @@ class App(RatingMixin):
         self.device = None
         self.photo_lib = None
         self.pending = {}
+        self.unchecked = set()  # pending keys the user unticked: kept in the queue, left out of 传入 iPod
         self.queue_target = None
         self.target_keys = [None]
         self.view = "library"
@@ -325,15 +330,23 @@ class App(RatingMixin):
         self.actions = ttk.Button(tools, text="选中项操作 ▾", command=self.action_menu)
         self.actions.grid(row=0, column=3, padx=px(6, 0))
         self.queue_bar = tk.Frame(tools, bg=theme.SURFACE)
-        self.queue_bar.grid(row=0, column=0, sticky="w")
+        self.queue_bar.grid(row=0, column=0, sticky="ew")
+        # When the window is narrow the 传入位置 box gives up room first, then its label goes; the buttons on
+        # either side always keep their full width (packed in a row, the last one used to shrink to nothing).
         self.preview_button = ttk.Button(self.queue_bar, text="预览与编辑", command=self.edit_pending)
-        self.preview_button.pack(side="left")
-        tk.Label(self.queue_bar, text="传入位置", bg=theme.SURFACE, fg=theme.MUTED).pack(side="left", padx=px(12, 5))
+        self.preview_button.grid(row=0, column=0)
+        self.target_label = tk.Label(self.queue_bar, text="传入位置", bg=theme.SURFACE, fg=theme.MUTED)
+        self.target_label.grid(row=0, column=1, padx=px(12, 5))
         self.target = ttk.Combobox(self.queue_bar, state="readonly", width=19)
-        self.target.pack(side="left", fill="x")
+        self.target.grid(row=0, column=2, sticky="ew")
         self.target.bind("<<ComboboxSelected>>", self.choose_target)
         self.queue_new_list = ttk.Button(self.queue_bar, text="新建播放列表", command=lambda: self.edit_pending(new_playlist=True))
-        self.queue_new_list.pack(side="left", padx=px(5))
+        self.queue_new_list.grid(row=0, column=3, padx=px(5))
+        # The empty last column takes nearly all spare room, so the box keeps its size in a wide window and is
+        # the only thing that shrinks in a narrow one.
+        self.queue_bar.columnconfigure(2, weight=1, minsize=px(118))
+        self.queue_bar.columnconfigure(4, weight=1000)
+        self.queue_bar.bind("<Configure>", self._fit_queue_bar)
         self.list_bar = tk.Frame(tools, bg=theme.SURFACE)
         self.list_bar.grid(row=0, column=0, sticky="w")
         for label, func in (("上移", lambda: self.manage_list("up")), ("下移", lambda: self.manage_list("down")),
@@ -397,7 +410,7 @@ class App(RatingMixin):
         self.tree.grid(row=0, column=0, sticky="nsew")
         bar.grid(row=0, column=1, sticky="ns")
         self.empty = tk.Label(self.tree, bg=theme.SURFACE, fg=theme.MUTED, justify="center", font=(theme.FONT, 11))
-        self.tree.bind("<Button-1>", self._rating_click)
+        self.tree.bind("<Button-1>", self._table_click)
         self.tree.bind("<Motion>", self._rating_hover)
         self.tree.bind("<Leave>", lambda _: self._rating_hover(None))
         if system.MAC:
@@ -640,8 +653,9 @@ class App(RatingMixin):
         can_eject = bool(self.device and self.device.usb_instance and not self.busy)
         self.eject_button.configure(state="normal" if can_eject else "disabled")
         self.transfer_panel.set_eject_state(can_eject)
-        allowed = writable and self.pending
-        self.send_button.configure(text=f"传入 iPod  ({len(self.pending)})" if self.pending else "传入 iPod",
+        chosen = len(self.pending) - len(self.unchecked & set(self.pending))
+        allowed = writable and chosen
+        self.send_button.configure(text=f"传入 iPod  ({chosen})" if self.pending else "传入 iPod",
                                    state="normal" if allowed else "disabled")
         self.new_list.configure(state="normal" if writable else "disabled")
         self.podcast_button.configure(state="normal" if not self.busy and (not self.device or getattr(self.device, "supports_podcasts", True)) else "disabled")
@@ -1406,6 +1420,7 @@ class App(RatingMixin):
                 "audiobook": (("章节标题", 210), ("作者", 130), ("书名", 140), ("传输格式", 160)),
                 "mixed": (("标题", 210), ("作者/歌手", 130), ("专辑/书名/节目", 140), ("传输格式", 160)),
             }.get(qkind, (("歌名", 210), ("歌手", 130), ("专辑", 140), ("传输格式", 160)))
+            columns = ((CHECK_COLUMN, 40), *columns)
         elif audiobook_view:
             columns = (("章节标题", 230), ("作者", 130), ("书名", 155), ("评级", 84), ("播放", 46), ("时长", 60))
         elif podcast_view:
@@ -1422,10 +1437,12 @@ class App(RatingMixin):
             self.columns_shown = columns
             self.tree.configure(columns=tuple(str(i) for i in range(len(columns))))
             for i, (name, width) in enumerate(columns):
-                side = "center" if name in ("#", "播放") else "w"
+                side = "center" if name in ("#", "播放", CHECK_COLUMN) else "w"
                 self.tree.heading(str(i), text=name, anchor=side)
                 self.tree.column(str(i), width=self.px(width), minwidth=self.px(136 if name == "传输格式" else 40),
-                                 stretch=name not in ("时长", "#", "评级", "播放"), anchor=side)
+                                 stretch=name not in ("时长", "#", "评级", "播放", CHECK_COLUMN), anchor=side)
+            if columns and columns[0][0] == CHECK_COLUMN:
+                self.tree.column("0", minwidth=self.px(36))
         self.tree.delete(*self.tree.get_children())
         self.empty.place_forget()
         query = self.search.get().strip().casefold()
@@ -1439,8 +1456,9 @@ class App(RatingMixin):
             return "电影"
         if queue_view:
             heading = {"video": "待传视频", "podcast": "待传播客", "audiobook": "待传有声书", "mixed": "待传列表"}.get(qkind, "待传歌曲")
+            self.unchecked &= set(self.pending)
             data = [
-                (p, (song.title, song.artist, song.album,
+                (p, (CHECK_OFF if p in self.unchecked else CHECK_ON, song.title, song.artist, song.album,
                      (f"{MEDIA_KIND_NAMES.get(song.media_kind, song.media_kind)} · {LABELS[song.mode]}"
                       if song.media_kind != "music" else LABELS[song.mode])), None)
                 for p, song in self.pending.items()
@@ -1474,7 +1492,8 @@ class App(RatingMixin):
         count = len(data)
         if query:
             # Text and the last column only: a digit typed into the search should not match play counts.
-            data = [row for row in data if any(query in str(x).casefold() for x in row[1][:3] + row[1][-1:])
+            text = slice(1, 4) if queue_view else slice(0, 3)
+            data = [row for row in data if any(query in str(x).casefold() for x in row[1][text] + row[1][-1:])
                     or (queue_view and query in str(row[0]).casefold())]
         browsing = bool(snap) and not queue_view
         for mode, button in self.browse_buttons.items():
@@ -1520,7 +1539,10 @@ class App(RatingMixin):
             unit = {"video": "部视频", "podcast": "期播客", "audiobook": "条有声书", "mixed": "项"}.get(qkind, "首")
         else:
             unit = "条" if audiobook_view else "期" if podcast_view else "部" if video_view else "首"
-        self.counter.configure(text=f"{len(data)} / {count} {unit}" if len(data) != count else f"{count} {unit}")
+        counted = f"{len(data)} / {count} {unit}" if len(data) != count else f"{count} {unit}"
+        if queue_view and self.unchecked:
+            counted += f"，已勾选 {count - len(self.unchecked)}"
+        self.counter.configure(text=counted)
         self.rows = {str(i): (record, entry) for i, (record, _, entry) in enumerate(data)}
         def fill(start):
             if generation != self.render_version:
@@ -1821,12 +1843,69 @@ class App(RatingMixin):
             qkind = _media_batch_kind(self.pending.values())
             self.status.set(f"待传 {_counted(qkind, len(self.pending))}。点「传入 iPod」开始。")
 
+    def _fit_queue_bar(self, _=None):
+        """Drop the 传入位置 label when the bar cannot fit it next to a usable box; bring it back when it can."""
+        bar = self.queue_bar
+        label_room = self.target_label.winfo_reqwidth() + self.px(17)
+        others = sum(w.winfo_reqwidth() for w in (self.preview_button, self.queue_new_list)) + self.px(10)
+        fits = bar.winfo_width() >= others + label_room + self.px(118)
+        if fits and not self.target_label.winfo_manager():
+            self.target_label.grid()
+        elif not fits and self.target_label.winfo_manager():
+            self.target_label.grid_remove()
+
+    def _table_click(self, event):
+        if self.view == "queue":
+            return self._check_click(event)
+        return self._rating_click(event)
+
+    def _check_click(self, event):
+        """A click in the tick column ticks or unticks that row; on the heading, every listed row."""
+        if self.busy or self.tree.identify_column(event.x) != "#1":
+            return None
+        if self.tree.identify_region(event.x, event.y) == "heading":
+            keys = [record for record, _ in self.rows.values()]
+            self._apply_checked(keys, any(k in self.unchecked for k in keys))
+            return "break"
+        iid = self.tree.identify_row(event.y)
+        if iid not in self.rows:
+            return None
+        key = self.rows[iid][0]
+        self._apply_checked([key], key in self.unchecked)
+        return "break"
+
+    def set_checked(self, checked):
+        if self.busy or self.view != "queue":
+            return
+        self._apply_checked(self.selected(), checked)
+
+    def _apply_checked(self, keys, checked):
+        keys = [k for k in keys if k in self.pending]
+        if not keys:
+            return
+        if checked:
+            self.unchecked.difference_update(keys)
+        else:
+            self.unchecked.update(keys)
+        for iid, (record, _) in self.rows.items():
+            if record in keys and self.tree.exists(iid):
+                self.tree.set(iid, "0", CHECK_OFF if record in self.unchecked else CHECK_ON)
+        self._show_checked_count()
+        self._buttons()
+
+    def _show_checked_count(self):
+        total = len(self.pending)
+        text = str(self.counter["text"]).split("，已勾选")[0]
+        left = len(self.unchecked & set(self.pending))
+        self.counter.configure(text=f"{text}，已勾选 {total - left}" if left else text)
+
     def remove_pending(self):
         if self.busy or self.view != "queue":
             return
         selected = set(self.selected())
         for path in selected:
             self.pending.pop(path)
+        self.unchecked -= selected
         self._prune_video_cache()
         if not self.pending and isinstance(self.queue_target, NewPlaylist):
             self.queue_target = None
@@ -1836,7 +1915,9 @@ class App(RatingMixin):
         self._flush_ratings(lambda: self._send(batch, previous_target=previous_target))
 
     def _send(self, batch=None, *, previous_target=None):
-        dev, reviewed, target = self.device, self.pending.copy() if batch is None else batch, self.queue_target
+        if batch is None:
+            batch = {k: v for k, v in self.pending.items() if k not in self.unchecked}
+        dev, reviewed, target = self.device, batch, self.queue_target
         if not dev or not dev.writable or not reviewed or self.busy:
             return
         if not self._confirm_unverified_write(dev):
@@ -2480,6 +2561,9 @@ class App(RatingMixin):
         if self.view == "queue":
             menu.add_command(label="▶ 试看视频" if sel_is_video else "▶ 试听音频", accelerator="Space",
                              command=self.play_selected, state="normal" if selected else "disabled")
+            menu.add_separator()
+            menu.add_command(label="勾选", command=lambda: self.set_checked(True), state="normal" if selected else "disabled")
+            menu.add_command(label="取消勾选", command=lambda: self.set_checked(False), state="normal" if selected else "disabled")
             menu.add_separator()
             menu.add_command(label="从待传列表移除", command=self.remove_pending, state="normal" if selected else "disabled")
         else:

@@ -255,6 +255,42 @@ class TransferTests(unittest.TestCase):
         self.assertTrue(win_unlocked.writable)
         self.assertEqual(win_unlocked.guid, GUID)
 
+    def test_guid_found_only_over_scsi_is_noted_in_sysinfo_for_the_next_computer(self):
+        from contextlib import ExitStack
+        import library
+        import system
+
+        with patch.object(system, "is_volume_root", return_value=True):
+            self.send([self.audio])  # the GUID is in SysInfoExtended: nothing to note
+        sysinfo = self.root / library.SYSINFO
+        self.assertFalse(sysinfo.exists())
+
+        (self.root / "iPod_Control/Device/SysInfoExtended").unlink()
+        sysinfo.write_bytes(b"ModelNumStr: MC293\r\nFirewireGuid: 0x1122334455667788\r\n")  # a stale line
+        short_usb = ("DISK:disk4", r"USB\VID_05AC&PID_1261\0000005BCD15")
+        scsi_xml = plistlib.dumps({"FireWireGUID": GUID.hex().upper(), "ModelNumStr": "MC293"})
+        with ExitStack() as stack:
+            for item in (patch.object(system, "is_volume_root", return_value=True),
+                         patch.object(system, "volume_ids", return_value=short_usb),
+                         patch.object(system, "WINDOWS", True), patch.object(system, "MAC", False),
+                         patch.object(system, "scsi_sysinfo", return_value=scsi_xml)):
+                stack.enter_context(item)
+            self.device = Device.open(self.root)
+            self.assertEqual((self.device.writable, self.device.guid_on_device), (True, False))
+            self.send([FIXTURES / "aac.m4a"])
+            noted = b"ModelNumStr: MC293\r\nFirewireGuid: 0x" + GUID.hex().upper().encode() + b"\r\n"
+            self.assertEqual(sysinfo.read_bytes(), noted)
+            self.assertFalse(library.remember_guid(Device.open(self.root)))  # already noted: left alone
+        self.assertEqual(list(sysinfo.parent.glob("SysInfo.*")), [])
+
+        # A Mac, which has no SCSI path and has never seen this iPod, now finds the GUID on the iPod itself.
+        with patch.object(system, "is_volume_root", return_value=True), \
+                patch.object(system, "volume_ids", return_value=short_usb), \
+                patch.object(system, "MAC", True), patch.object(system, "WINDOWS", False), \
+                patch.object(library, "_mac_ipod_plist_path", return_value=self.site / "none.plist"):
+            on_mac = Device.open(self.root)
+        self.assertEqual((on_mac.writable, on_mac.guid, on_mac.guid_on_device), (True, GUID, True))
+
     def test_interruption_before_and_after_commit(self):
         files = [self.audio, FIXTURES / "aac.m4a"]
         def crash(message):

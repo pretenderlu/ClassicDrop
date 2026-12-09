@@ -308,6 +308,136 @@ class WindowsUITests(unittest.TestCase):
             self.assertEqual((ui.view, ui.queue_target, ui.target.get()), (created.playlist_id, created.playlist_id, "出门听"))
             self.assertFalse(ui.pending)
 
+    def test_queue_ticks_choose_what_is_sent_and_unticked_items_stay_queued(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            device = mock_device(site / "IPC3")
+            window = self.make_window()
+            ui = app.App(window)
+            window.geometry("1000x640+28000+28000")
+            window.update()
+            files = [FIXTURES / "tone.mp3", FIXTURES / "aac.m4a", FIXTURES / "lossless.m4a"]
+            def settle():
+                deadline = time.monotonic() + 20
+                while ui.busy and time.monotonic() < deadline:
+                    window.update()
+                    time.sleep(.01)
+                self.assertFalse(ui.busy)
+            with patch.object(app, "BACKUPS", site / "backup"), patch.object(app.messagebox, "showerror") as error:
+                ui.load(device.root)
+                settle()
+                self.review(window, lambda: ui.add_files(files), lambda d: d.queue_button.invoke())
+                window.update()
+                self.assertEqual(ui.columns_shown[0][0], app.CHECK_COLUMN)
+                self.assertEqual([ui.tree.set(i, "0") for i in ui.tree.get_children()], [app.CHECK_ON] * 3)
+                self.assertEqual(ui.send_button["text"], "传入 iPod  (3)")
+
+                # A click in the tick column unticks that row only; the row stays in the queue.
+                ui.tree.see("1")
+                window.update()
+                x0, y1, _, h = ui.tree.bbox("1", "0")
+                ui._check_click(SimpleNamespace(x=x0 + 6, y=y1 + h // 2))
+                self.assertEqual(ui.tree.set("1", "0"), app.CHECK_OFF)
+                self.assertEqual(ui.unchecked, {files[1]})
+                self.assertEqual(ui.send_button["text"], "传入 iPod  (2)")
+                self.assertIn("已勾选 2", ui.counter["text"])
+                # Clicking elsewhere in the row only selects it.
+                x0, y0, w, h = ui.tree.bbox("0", "1")
+                self.assertIsNone(ui._check_click(SimpleNamespace(x=x0 + w // 2, y=y0 + h // 2)))
+                self.assertEqual(ui.unchecked, {files[1]})
+
+                # The heading ticks every row when any is unticked, then unticks all; nothing can be sent then.
+                hx = ui.tree.bbox("0", "0")[0] + 6
+                ui._check_click(SimpleNamespace(x=hx, y=self.heading_y(ui.tree)))
+                self.assertEqual(ui.unchecked, set())
+                ui._check_click(SimpleNamespace(x=hx, y=self.heading_y(ui.tree)))
+                self.assertEqual(ui.unchecked, set(files))
+                self.assertEqual(str(ui.send_button["state"]), "disabled")
+
+                # The menu ticks the selection, and re-rendering keeps the marks.
+                ui.tree.selection_set(("0", "2"))
+                ui.set_checked(True)
+                ui.render()
+                self.assertEqual([ui.tree.set(i, "0") for i in ui.tree.get_children()],
+                                 [app.CHECK_ON, app.CHECK_OFF, app.CHECK_ON])
+                ui.send_button.invoke()
+                settle()
+                settle()
+                error.assert_not_called()
+            snap = ui.device.library.snapshot
+            self.assertEqual(len(snap.tracks), 2)
+            self.assertEqual(tuple(ui.pending), (files[1],))  # the unticked song is still waiting
+            self.assertEqual(ui.unchecked, {files[1]})
+            # Removing a row forgets its mark.
+            ui.view = "queue"
+            ui.render()
+            ui.tree.selection_set(ui.tree.get_children())
+            ui.remove_pending()
+            self.assertEqual((ui.pending, ui.unchecked), ({}, set()))
+
+    @staticmethod
+    def heading_y(tree):
+        for y in range(1, 60):
+            if tree.identify_region(10, y) == "heading":
+                return y
+        raise AssertionError("no heading")
+
+    def test_genre_box_offers_common_genres_accepts_typing_and_reaches_the_ipod(self):
+        from music_import import COMMON_GENRES
+        from mutagen.mp4 import MP4
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            device = mock_device(site / "IPC3")
+            window = self.make_window()
+            ui = app.App(window)
+            window.geometry("1000x700+28000+28000")
+            window.update()
+            first, second = site / "a.m4a", site / "b.m4a"
+            for path in (first, second):
+                path.write_bytes((FIXTURES / "aac.m4a").read_bytes())
+            tagged = MP4(second)
+            tagged["\xa9gen"] = ["Jazz"]
+            tagged.save()
+            seen = {}
+            def interact(d):
+                self.assertEqual(tuple(d.genre_box["values"]), COMMON_GENRES)
+                self.assertIn("爵士", COMMON_GENRES)
+                d.tree.selection_set(str(second))
+                window.update()
+                self.assertTrue(d.genre_box.winfo_manager())
+                seen["read"] = d.genre_value.get()  # from the file's own tag
+                d.tree.selection_set(str(first))
+                window.update()
+                seen["empty"] = d.genre_value.get()
+                d.genre_box.set("流行")  # picked from the list
+                d.tree.selection_set(str(second))
+                window.update()
+                d.genre_value.set("  City   Pop ")  # typed, tidied on confirm
+                # Two songs with different genres show an empty box.
+                d.tree.selection_set((str(first), str(second)))
+                window.update()
+                seen["mixed"] = d.genre_value.get()
+                d.tree.selection_set(str(first))
+                window.update()
+                d.queue_button.invoke()
+            with patch.object(app, "BACKUPS", site / "backup"), patch.object(app.messagebox, "showerror") as error:
+                ui.load(device.root)
+                deadline = time.monotonic() + 15
+                while ui.busy and time.monotonic() < deadline:
+                    window.update()
+                self.review(window, lambda: ui.add_files([first, second]), interact)
+                self.assertEqual((seen["read"], seen["empty"], seen["mixed"]), ("Jazz", "", ""))
+                self.assertEqual({p: s.genre for p, s in ui.pending.items()}, {first: "流行", second: "City Pop"})
+                ui.send_button.invoke()
+                for _ in range(2):
+                    deadline = time.monotonic() + 20
+                    while ui.busy and time.monotonic() < deadline:
+                        window.update()
+                error.assert_not_called()
+            genres = sorted(t.genre for t in ui.device.library.snapshot.tracks)
+            self.assertEqual(genres, ["City Pop", "流行"])
+            self.assertNotIn("\xa9gen", MP4(first).tags or {})  # the PC original is untouched
+
     def test_format_prompt_queue_playlist_controls_and_library_files(self):
         with TemporaryDirectory() as tmp:
             site = Path(tmp).resolve()

@@ -20,7 +20,7 @@ from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_FILETYPES, LYRICS_MODES, has_tim
                     read_lyrics_file)
 from media_player import (AudioPlayer, ChunkedPlayback, VideoFrameStreamer, VideoPreviewDialog,
                           decode_audio_wav, format_clock, format_size)
-from music_import import Cover, FIELDS, cover_size, scan_inputs
+from music_import import COMMON_GENRES, Cover, FIELDS, cover_size, scan_inputs
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, square_cover
 from online_covers import AlbumTarget, DEFAULT_COVER_REGION, normalize_region
 import system
@@ -160,6 +160,7 @@ class ImportDialog(tk.Toplevel):
         self.errors = []
         self.status = tk.StringVar(self)
         self.values = {key: tk.StringVar(self) for key in FIELDS}
+        self.genre_value = tk.StringVar(self)
         self.entries = {}
         self._table_kind = _batch_kind(initial) if initial else _paths_hint_kind(paths, self.default_kind)
         self._inspector_video = (self._table_kind == "video")
@@ -169,7 +170,7 @@ class ImportDialog(tk.Toplevel):
         self._value_traces = [
             (value, value.trace_add("write", lambda *_, field=key: self.change_text(field)))
             for key, value in self.values.items()
-        ]
+        ] + [(self.genre_value, self.genre_value.trace_add("write", lambda *_: self.change_genre()))]
         for song in self.rows.values():
             self._row(song)
         self._first()
@@ -331,6 +332,11 @@ class ImportDialog(tk.Toplevel):
         self.field_labels["album"] = ttk.Label(self.meta_fields, text="专辑", style="Import.TLabel",
                                                foreground=theme.MUTED, font=(theme.FONT, 9))
         self.entries["album"] = ttk.Entry(self.meta_fields, textvariable=self.values["album"])
+        # 音乐类型: pick a common genre or type any other. Music only; videos, podcasts and audiobooks keep theirs.
+        self.genre_label = ttk.Label(self.meta_fields, text="音乐类型", style="Import.TLabel",
+                                     foreground=theme.MUTED, font=(theme.FONT, 9))
+        self.genre_box = ttk.Combobox(self.meta_fields, textvariable=self.genre_value, values=COMMON_GENRES,
+                                      height=12)
         self._arrange_meta_fields(self._inspector_video)
 
         kind_fmt = ttk.Frame(edit, style="Import.TFrame")
@@ -456,6 +462,11 @@ class ImportDialog(tk.Toplevel):
             self.entries["artist"].grid(row=1, column=0, columnspan=2, sticky="ew", padx=0)
             self.field_labels["album"].grid(row=2, column=0, columnspan=2, sticky="w", padx=0, pady=px(3, 1))
             self.entries["album"].grid(row=3, column=0, columnspan=2, sticky="ew", padx=0)
+        # Placed here, shown by _selection only when every selected item is music.
+        self.genre_label.grid(row=4, column=0, columnspan=2, sticky="w", padx=0, pady=px(3, 1))
+        self.genre_box.grid(row=5, column=0, columnspan=2, sticky="ew", padx=0)
+        self.genre_label.grid_remove()
+        self.genre_box.grid_remove()
 
     def _apply_inspector_layout(self, video_mode):
         if video_mode == self._inspector_video:
@@ -682,8 +693,12 @@ class ImportDialog(tk.Toplevel):
                 labels = ("歌名", "歌手", "专辑")
             for key, text in zip(FIELDS, labels):
                 self.field_labels[key].configure(text=text)
-
             self._apply_inspector_layout(all_video)
+            music = bool(songs) and kinds == {"music"} and all_audio
+            genres = {s.genre for s in songs}
+            self.genre_value.set(genres.pop() if music and len(genres) == 1 else "")
+            for widget in (self.genre_label, self.genre_box):
+                widget.grid() if music else widget.grid_remove()
             if all_video:
                 self.cover_head.grid_remove()
                 self.video_head.grid()
@@ -846,6 +861,15 @@ class ImportDialog(tk.Toplevel):
                 updates["show"] = value
             self.rows[p] = replace(song, **updates)
             self._row(self.rows[p])
+
+    def change_genre(self):
+        if self.loading:
+            return
+        value = self.genre_value.get()
+        for p in self.selected_paths:
+            song = self.rows[p]
+            if song.media_kind == "music" and not song.is_video and song.genre != value:
+                self.rows[p] = replace(song, genre=value)
 
     def change_kind(self, _=None):
         selected = next((k for k, v in MEDIA_KIND_NAMES.items() if v == self.kind_box.get()), None)
@@ -1620,7 +1644,7 @@ class ImportDialog(tk.Toplevel):
                     err_title, err_field = "歌曲信息", "歌名"
                 messagebox.showerror(err_title, f"请填写{err_field}，并使用单行文字。\n{song.display_name}", parent=self)
                 return
-            changes[key] = replace(song, **fields)
+            changes[key] = replace(song, **fields, genre=" ".join(song.genre.split()))
         target = self.targets[self.target.current()][0]
         if self.creating_playlist and changes:
             try:

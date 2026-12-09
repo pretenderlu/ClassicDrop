@@ -50,6 +50,7 @@ SQLITE_DIR = "iPod_Control/iTunes/iTunes Library.itlp"
 SQLITE_DB_NAMES = ("Library.itdb", "Locations.itdb", "Dynamic.itdb", "Extras.itdb", "Genius.itdb")
 SQLITE_NAMES = (*SQLITE_DB_NAMES, "Locations.itdb.cbk")
 HASH_INFO = "iPod_Control/Device/HashInfo"
+SYSINFO = "iPod_Control/Device/SysInfo"
 MUSIC = "iPod_Control/Music"
 STAGE = "iPod_Control/iTunes/ClassicDrop.transfer"
 PLAY_COUNTS = "iPod_Control/iTunes/Play Counts"
@@ -454,6 +455,9 @@ class Device:
     scsi_guids: int = 0
     mac_usb_count: int = 0
     mac_usb_shapes: tuple = ()  # serial_shape() of every Apple iPod on USB, for the log
+    # False when the GUID that verified the library came from somewhere another computer may not have: SCSI
+    # (Windows only), this Mac's iPod records, or the user typing it in. remember_guid() then notes it on the iPod.
+    guid_on_device: bool = True
 
     @property
     def writable(self):
@@ -571,6 +575,9 @@ class Device:
         scheme = int.from_bytes(original[48:50], "little")
         direct_raw = (_guid(manual_guid),) if manual_guid else _device_guids(root, disk_ids, files)
         direct_candidates = tuple(dict.fromkeys(g for g in direct_raw if g))
+        # What any computer can work out from the iPod itself: its files and its USB serial, padded or not.
+        on_device = set(g for g in _device_guids(root, disk_ids, files) if g) if manual_guid else set(direct_candidates)
+        on_device.update(g for g in _short_disk_guids(disk_ids) if g)
         scsi_candidates = tuple(dict.fromkeys(g for g in _plist_guids(scsi_data) if g)) if scsi_data else ()
 
         def all_candidates():
@@ -629,6 +636,7 @@ class Device:
                 for cand, inst in mac_pairs:
                     if verifier(original, cand):
                         guid = cand
+                        on_device.add(cand)  # from the USB serial, which every Mac sees
                         if not usb_instance:
                             usb_instance = inst
                             profile = identify(root, usb_instance, files=files, scsi_data=scsi_data)
@@ -662,7 +670,7 @@ class Device:
             root, original, version, library, guid, usb_instance, profile, disk_ids, device_secrets(files),
             reason, scheme, len(direct_candidates), len(files), db_relative, checksum, is_cdb, uses_sqlite,
             hash72_material, shuffle_version, synthesized_db, scsi_bytes, len(scsi_candidates), mac_usb_count,
-            mac_usb_shapes,
+            mac_usb_shapes, guid is None or guid in on_device,
         )
 
     def reload(self):
@@ -692,6 +700,47 @@ class Device:
                 system.eject_device(self.usb_instance, current_ids)
                 return
         raise OSError("设备对应的 iPod 已断开或改变，请刷新设备。")
+
+
+def remember_guid(device):
+    """Note the verified GUID in the iPod's SysInfo when the iPod cannot report it by itself.
+
+    Some iPods report a short or zeroed USB serial. Windows still reads the GUID over SCSI, but a Mac cannot, so
+    there the library stays read-only. A FirewireGuid line in SysInfo is read on every computer. Every candidate
+    is still checked against the library signature, so a stale line is only ever ignored. A FirewireGuid line
+    that no longer verifies is replaced. Returns True when SysInfo was written.
+    """
+    if (device.guid_on_device or not device.guid or device.checksum is WriteChecksum.NONE
+            or not system.is_volume_root(device.root)):
+        return False
+    path = inside(device.root, SYSINFO)
+    if not path.parent.is_dir() or (path.exists() and not path.is_file()):
+        return False
+    old = path.read_bytes() if path.is_file() else b""
+    if len(old) > 2 * 1024 * 1024:
+        return False
+    try:
+        text = old.decode("utf-8")
+    except UnicodeDecodeError:
+        return False  # not plain text; better left alone
+    lines = text.splitlines()
+    noted = [_guid(line.partition(":")[2]) for line in lines if line.partition(":")[0].strip().lower() == "firewireguid"]
+    if device.guid in noted:
+        return False
+    newline = "\r\n" if "\r\n" in text else "\n"
+    kept = [line for line in lines if line.partition(":")[0].strip().lower() != "firewireguid"]
+    data = newline.join([*kept, f"FirewireGuid: 0x{device.guid.hex().upper()}", ""]).encode("utf-8")
+    temporary = path.with_name("SysInfo.classicdrop")
+    try:
+        with temporary.open("wb") as output:
+            output.write(data)
+            output.flush()
+            system.flush_to_disk(output.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    diagnostics.log.info("这台 iPod 报不出自己的 GUID，已把校验通过的 GUID 记到 iPod 的 SysInfo，换电脑（包括 Mac）也能识别。")
+    return True
 
 
 def readonly_message(device):
@@ -915,7 +964,8 @@ def audio_track(source, track_id, destination, size, *, allow_alac=True, song=No
     title = (song.title if song and song.title else tag_text(tags, "title")) or source.stem
     artist = song.artist if song is not None else tag_text(tags, "artist")
     album = song.album if song is not None else tag_text(tags, "album")
-    raw_genre = tag_text(tags, "genre")
+    raw_genre = ((song.genre.strip() if getattr(song, "genre", None) is not None and not song.is_video else "")
+                 or tag_text(tags, "genre"))
     genre = ("Podcast" if is_pod and not raw_genre
              else "Audiobook" if is_book and not raw_genre
              else raw_genre)

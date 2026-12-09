@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from mutagen import MutagenError
 from mutagen.aiff import AIFF
-from mutagen.id3 import APIC, ID3, TALB, TIT2, TPE1
+from mutagen.id3 import APIC, ID3, TALB, TCON, TIT2, TPE1
 from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover
 from mutagen.wave import WAVE
@@ -27,6 +27,11 @@ from video_convert import (DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, DEFAULT
                            video_transcode_signature)
 
 FIELDS = ("title", "artist", "album")
+# Offered in the import preview's 音乐类型 box; anything else can be typed. Written as the file's genre tag,
+# which the iPod lists under 音乐 → 风格.
+COMMON_GENRES = ("流行", "摇滚", "民谣", "爵士", "古典", "电子", "说唱", "节奏布鲁斯", "布鲁斯", "乡村", "金属",
+                 "朋克", "独立", "雷鬼", "拉丁", "世界音乐", "新世纪", "轻音乐", "原声带", "儿童", "华语流行",
+                 "粤语流行", "日本流行", "韩国流行", "戏曲", "其他")
 PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 DISC = re.compile(r"(?:cd|disc|disk|碟|碟片|光盘|光盤)[\s._-]*0*(?:\d+|[ivx]+)(?:\s*[-–—].*)?", re.I)
 YEAR = re.compile(r"^(?:\[(?:19|20)\d{2}\]|【(?:19|20)\d{2}】|(?:19|20)\d{2}(?=\s|[._–—-]))[\s._–—-]*")
@@ -233,6 +238,8 @@ class ImportSong:
     original_lyrics: str = ""
     lyrics_source: str = ""
     lyrics_edited: bool = False
+    genre: str = ""
+    original_genre: str = ""
 
     @property
     def is_video(self):
@@ -289,8 +296,12 @@ class ImportSong:
             return True
         return bool(target) and mp3_needs_v23_lyrics(self.path)
 
+    @property
+    def genre_changed(self):
+        return not self.is_video and self.genre.strip() != self.original_genre
+
     def needs_copy_for(self, lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True):
-        return (self.cue is not None or bool(self.text_changes) or self.cover != self.original_cover
+        return (self.cue is not None or bool(self.text_changes) or self.genre_changed or self.cover != self.original_cover
                 or self.lyrics_need_write(lyrics_mode, supports_lyrics))
 
     @property
@@ -306,6 +317,8 @@ class ImportSong:
     def write_tags(self, dest, converted, *, lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True):
         """Only called for a prepared PC copy, never an original."""
         changes = dict(zip(FIELDS, (self.title, self.artist, self.album))) if converted else self.text_changes
+        if not self.is_video and (self.genre_changed or (converted and self.genre.strip())):
+            changes = {**changes, "genre": self.genre.strip()}
         change_cover = self.cover != self.original_cover or (converted and self.cover is not None)
         cover_data, mime = self.cover.for_tag() if change_cover and self.cover else (None, "")
         write_lyrics = (supports_lyrics and not self.is_video and supports_embedded_lyrics(dest)
@@ -315,7 +328,7 @@ class ImportSong:
             audio = MP4(dest)
             if audio.tags is None:
                 audio.add_tags()
-            keys = {"title": "©nam", "artist": "©ART", "album": "©alb"}
+            keys = {"title": "©nam", "artist": "©ART", "album": "©alb", "genre": "©gen"}
             dirty = False
             for key, value in changes.items():
                 atom = keys[key]
@@ -346,7 +359,7 @@ class ImportSong:
             if audio.tags is None:
                 audio.add_tags()
             for key, value in changes.items():
-                frame = {"title": TIT2, "artist": TPE1, "album": TALB}[key]
+                frame = {"title": TIT2, "artist": TPE1, "album": TALB, "genre": TCON}[key]
                 audio.tags.delall(frame.__name__)
                 if value:
                     audio.tags.add(frame(encoding=3, text=[value]))
@@ -429,10 +442,12 @@ def _read_song(path, folder_covers, *, default_kind="music", folder_lyrics=None)
         lyr_text, lyr_src = emb_lyrics, "内嵌歌词"
     else:
         lyr_text, lyr_src = "", ""
+    genre = tag_text(tags, "genre")
     return ImportSong(path, stamp, original[0] or path.stem, original[1] or tag_text(tags, "albumartist") or artist,
                       original[2] or album, cover, choices[0], choices, original, embedded,
                       media_kind=kind, release_date=release_date,
-                      lyrics=lyr_text, original_lyrics=emb_lyrics, lyrics_source=lyr_src)
+                      lyrics=lyr_text, original_lyrics=emb_lyrics, lyrics_source=lyr_src,
+                      genre=genre, original_genre=genre)
 
 
 def _read_video(path, folder_covers, *, default_kind="movie", video_profile=None):
@@ -501,9 +516,11 @@ def _read_cue(cue_path, known, folder_covers, *, default_kind="music", folder_ly
             sidecar_lyrics, sidecar_name = find_sidecar_lyrics(audio_path, cue=item, index=folder_lyrics)
             cue_kind = default_kind if default_kind in ("podcast", "audiobook") else "music"
             cue_release = int(audio_path.stat().st_mtime) if cue_kind == "podcast" else 0
+            genre = item.genre or tag_text(tags, "genre")
             songs.append(ImportSong(audio_path, stamp, title, artist, album, cover, choices[0], choices,
                                     original, embedded, cue=item, media_kind=cue_kind, release_date=cue_release,
-                                    lyrics=sidecar_lyrics, original_lyrics="", lyrics_source=sidecar_name))
+                                    lyrics=sidecar_lyrics, original_lyrics="", lyrics_source=sidecar_name,
+                                    genre=genre, original_genre=genre))
         consumed.add(audio_path)
     return songs, consumed
 

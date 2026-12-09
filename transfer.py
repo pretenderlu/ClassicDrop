@@ -23,7 +23,7 @@ from iPodDB.library import FileDependency, IPodLibrary, PreparedLyrics, WriteRes
 from library import (CDB, DB, MUSIC, PLAY_COUNTS, SD, SQLITE_DIR, SQLITE_NAMES, STAGE, Device, delete_playlist,
                      editable_playlist, fingerprint, inside, is_managed_media, is_podcast, is_video,
                      listening, playlist_edit, playlist_entries, prepared_database, read_sqlite_sources,
-                     select_additions, validate_playlist_name, with_listening, without_tracks,
+                     remember_guid, select_additions, validate_playlist_name, with_listening, without_tracks,
                      write_file)
 from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_MODES, clean_lyrics, has_timestamps, mp3_needs_v23_lyrics,
                     normalize_newlines, read_embedded_lyrics, supports_embedded_lyrics, write_embedded_lyrics)
@@ -1045,6 +1045,10 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
                               protected_keys=frozenset({backup.parent.name}))
             except OSError as exc:
                 diagnostics.log.warning("自动清理旧曲库备份失败（不影响本次写入）：%s", exc)
+            try:
+                remember_guid(device)
+            except (OSError, ValueError) as exc:
+                diagnostics.log.warning("未能把 GUID 记到 iPod 的 SysInfo（不影响本次写入）：%s", exc)
             if repair_covers or custom_covers:
                 return (covers.count if covers else 0), missing, backup
             return len(additions), skipped, backup
