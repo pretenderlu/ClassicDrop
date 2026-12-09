@@ -269,18 +269,26 @@ class TransferTests(unittest.TestCase):
         sysinfo.write_bytes(b"ModelNumStr: MC293\r\nFirewireGuid: 0x1122334455667788\r\n")  # a stale line
         short_usb = ("DISK:disk4", r"USB\VID_05AC&PID_1261\0000005BCD15")
         scsi_xml = plistlib.dumps({"FireWireGUID": GUID.hex().upper(), "ModelNumStr": "MC293"})
-        with ExitStack() as stack:
+        def as_windows():
+            # Only opening the device acts as Windows; the write itself runs on the host's own platform code.
+            stack = ExitStack()
             for item in (patch.object(system, "is_volume_root", return_value=True),
                          patch.object(system, "volume_ids", return_value=short_usb),
                          patch.object(system, "WINDOWS", True), patch.object(system, "MAC", False),
                          patch.object(system, "scsi_sysinfo", return_value=scsi_xml)):
                 stack.enter_context(item)
+            return stack
+        with as_windows():
             self.device = Device.open(self.root)
-            self.assertEqual((self.device.writable, self.device.guid_on_device), (True, False))
+        self.assertEqual((self.device.writable, self.device.guid_on_device), (True, False))
+        with patch.object(system, "is_volume_root", return_value=True):
             self.send([FIXTURES / "aac.m4a"])
-            noted = b"ModelNumStr: MC293\r\nFirewireGuid: 0x" + GUID.hex().upper().encode() + b"\r\n"
-            self.assertEqual(sysinfo.read_bytes(), noted)
-            self.assertFalse(library.remember_guid(Device.open(self.root)))  # already noted: left alone
+        noted = b"ModelNumStr: MC293\r\nFirewireGuid: 0x" + GUID.hex().upper().encode() + b"\r\n"
+        self.assertEqual(sysinfo.read_bytes(), noted)
+        with as_windows():
+            again = Device.open(self.root)
+        with patch.object(system, "is_volume_root", return_value=True):
+            self.assertFalse(library.remember_guid(again))  # already noted: left alone
         self.assertEqual(list(sysinfo.parent.glob("SysInfo.*")), [])
 
         # A Mac, which has no SCSI path and has never seen this iPod, now finds the GUID on the iPod itself.
