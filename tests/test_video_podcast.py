@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -232,6 +233,19 @@ class PodcastFeedTests(unittest.TestCase):
             self.assertEqual(out.read_bytes(), audio_bytes)
             self.assertTrue(marks)
 
+    def test_every_episode_is_read_newest_first_whatever_the_feed_order(self):
+        items = "".join(
+            f"<item><title>Ep {n}</title><pubDate>{(datetime(2020, 1, 1, tzinfo=timezone.utc) + timedelta(days=n)).strftime('%a, %d %b %Y %H:%M:%S +0000')}"
+            f"</pubDate><enclosure url='https://example.com/{n}.mp3' type='audio/mpeg' /></item>"
+            for n in range(1, 151))  # oldest first, as some hosts publish
+        undated = "<item><title>Trailer</title><enclosure url='https://example.com/t.mp3' type='audio/mpeg' /></item>"
+        rss = f"<rss version='2.0'><channel><title>Long Show</title>{undated}{items}</channel></rss>".encode()
+        feed = pf.parse_feed_xml(rss)
+        self.assertEqual(len(feed.episodes), 151)
+        self.assertEqual([e.title for e in feed.episodes[:2]], ["Ep 150", "Ep 149"])
+        self.assertEqual(feed.episodes[-1].title, "Trailer")  # no date: after the dated ones
+        self.assertEqual([e.title for e in pf.parse_feed_xml(rss, limit=2).episodes], ["Ep 150", "Ep 149"])
+
 
 class VideoPodcastUITests(unittest.TestCase):
     def make_window(self):
@@ -260,6 +274,33 @@ class VideoPodcastUITests(unittest.TestCase):
                 return val
             time.sleep(0.015)
         self.fail("Timed out waiting for UI condition")
+
+    def test_long_show_is_listed_a_page_at_a_time(self):
+        window = self.make_window()
+        window.geometry("960x620+28000+28000")
+        episodes = tuple(pf.PodcastEpisode(f"第 {n} 期", f"https://example.com/{n}.mp3", "audio/mpeg",
+                                           1733300000 - n * 86400, 600, "", f"g{n}") for n in range(1, 131))
+        feed = pf.PodcastFeed("长节目", "主播", "https://example.com/long.xml", "", episodes)
+        with TemporaryDirectory() as tmp, patch.object(pf, "fetch_feed", return_value=feed):
+            subs = Path(tmp) / "podcasts.json"
+            dialog = PodcastFeedDialog(window, on_ready=lambda songs: None, subscriptions_path=subs,
+                                       synced_guids=frozenset({"g1"}))
+            self.addCleanup(lambda: dialog.winfo_exists() and dialog.destroy())
+            dialog.load_feed(feed.feed_url)
+            self.wait_until(window, lambda: len(dialog.episode_rows) == 60)
+            self.assertEqual(dialog.more_button["text"], "再显示 60 期（还有 70 期更早的）")
+            self.assertEqual(dialog.show_sub_lbl["text"], "主播 · 共 130 期")
+            self.assertIn("共 130 期，显示最新 60 期", dialog.status_var.get())
+            dialog.more_button.invoke()
+            self.assertEqual(len(dialog.episode_rows), 120)
+            self.assertEqual(dialog.more_button["text"], "再显示 10 期（还有 10 期更早的）")
+            dialog.more_button.invoke()
+            self.assertEqual(len(dialog.episode_rows), 130)
+            self.assertIsNone(dialog.more_button)
+            self.assertIn("共 130 期，勾选后", dialog.status_var.get())
+            # Only the newest episode not yet on the iPod starts ticked, however many pages are shown.
+            self.assertEqual([ep.title for ep, var, _ in dialog.episode_rows if var.get()], ["第 2 期"])
+            self.assertEqual([ep.title for ep, _, _ in dialog.episode_rows[:2]], ["第 1 期", "第 2 期"])
 
     def test_import_dialog_kind_switching_rss_dialog_and_sidebar_views(self):
         with TemporaryDirectory() as tmp:

@@ -19,6 +19,7 @@ import system
 import theme
 
 PODCAST_CACHE = system.DATA / "PodcastCache"
+EPISODE_PAGE = 60
 
 
 def _fmt_date(ts):
@@ -57,7 +58,8 @@ class PodcastFeedDialog(tk.Toplevel):
         self.shows = []
         self.feed = None
         self.feed_cover_bytes = None
-        self.episode_rows = []  # (episode, BooleanVar, disabled)
+        self.episode_rows = []  # (episode, BooleanVar, disabled), for the episodes shown so far
+        self.more_button = None
         self.photos = {}
         self.sub_photos = {}
         self.sub_cards = {}
@@ -322,6 +324,7 @@ class PodcastFeedDialog(tk.Toplevel):
         for child in self.items_frame.winfo_children():
             child.destroy()
         self.episode_rows = []
+        self.more_button = None
         self.photos.clear()
 
     def _placeholder(self, text):
@@ -383,7 +386,7 @@ class PodcastFeedDialog(tk.Toplevel):
 
         def worker():
             try:
-                feed = podcast_feed.fetch_feed(url, limit=60)
+                feed = podcast_feed.fetch_feed(url)
                 cover = podcast_feed.download_cover(feed.cover_url) if feed.cover_url else None
                 if not cancelled.is_set():
                     messages.put(("feed", gen, feed, cover))
@@ -467,7 +470,6 @@ class PodcastFeedDialog(tk.Toplevel):
         self._clear()
         px = self.px
         self.show_title_lbl.configure(text=feed.title)
-        self.show_sub_lbl.configure(text=" · ".join(p for p in (feed.author, f"共 {len(feed.episodes)} 期") if p))
         self._refresh_sub_button()
         self.show_canvas.delete("all")
         if cover_bytes:
@@ -481,19 +483,34 @@ class PodcastFeedDialog(tk.Toplevel):
         if not feed.episodes:
             self.status_var.set("该 RSS 源中没有可下载的音频或视频单集。")
             self._placeholder("未找到单集。")
+            self.show_sub_lbl.configure(text=feed.author)
             return
-        self.status_var.set(f"已加载「{feed.title}」最新 {len(feed.episodes)} 期，勾选后点「下载并导入预览」。")
-        auto_picked = False
-        for idx, ep in enumerate(feed.episodes):
+        self._add_episodes()
+        self.canvas.yview_moveto(0)
+
+    def _add_episodes(self):
+        """Add the next EPISODE_PAGE episodes below those shown, and the 再显示 button while more are left.
+
+        Every episode is a few widgets, so a show with hundreds of them is shown a page at a time.
+        """
+        px, feed = self.px, self.feed
+        if feed is None:
+            return
+        if self.more_button is not None:
+            self.more_button.destroy()
+            self.more_button = None
+        first = len(self.episode_rows)
+        auto_pick = first == 0  # the newest episode not yet on the iPod starts ticked
+        for idx, ep in enumerate(feed.episodes[first:first + EPISODE_PAGE], start=first):
             unsupported_vid = ep.is_video and not self.allow_video
             synced = self._episode_synced(ep)
             card = tk.Frame(self.items_frame, bg=theme.SURFACE, padx=px(10), pady=px(7),
                             highlightthickness=1, highlightbackground=theme.LINE)
             card.grid(row=idx, sticky="ew", pady=px(0, 5))
             card.columnconfigure(1, weight=1)
-            default_check = not auto_picked and not unsupported_vid and not synced
+            default_check = auto_pick and not unsupported_vid and not synced
             if default_check:
-                auto_picked = True
+                auto_pick = False
             var = tk.BooleanVar(self, value=default_check)
             chk = ttk.Checkbutton(card, variable=var, state="disabled" if unsupported_vid else "normal",
                                   command=self._update_count)
@@ -517,7 +534,16 @@ class PodcastFeedDialog(tk.Toplevel):
             for w in (card, t_lbl, m_lbl):
                 _bind_mousewheel(self.canvas, w)
             self.episode_rows.append((ep, var, unsupported_vid))
-        self.canvas.yview_moveto(0)
+        shown, total = len(self.episode_rows), len(feed.episodes)
+        left = total - shown
+        if left:
+            self.more_button = ttk.Button(self.items_frame, text=f"再显示 {min(left, EPISODE_PAGE)} 期（还有 {left} 期更早的）",
+                                          command=self._add_episodes)
+            self.more_button.grid(row=shown, pady=px(4, 10))
+            _bind_mousewheel(self.canvas, self.more_button)
+        self.show_sub_lbl.configure(text=" · ".join(p for p in (feed.author, f"共 {total} 期") if p))
+        shown_text = f"共 {total} 期" if not left else f"共 {total} 期，显示最新 {shown} 期"
+        self.status_var.set(f"已加载「{feed.title}」{shown_text}，勾选后点「下载并导入预览」。")
         self._update_count()
 
     def _select_recent(self, count):

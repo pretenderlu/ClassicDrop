@@ -23,7 +23,8 @@ SUBSCRIPTIONS_FILE = system.DATA / "podcasts.json"
 
 REQUEST_TIMEOUT = 12
 DOWNLOAD_TIMEOUT = 30
-MAX_FEED_BYTES = 8 * 1024 * 1024
+# Long-running shows with full show notes reach tens of MB; past this the feed is refused rather than parsed.
+MAX_FEED_BYTES = 32 * 1024 * 1024
 MAX_COVER_BYTES = 16 * 1024 * 1024
 MAX_EPISODE_BYTES = 512 * 1024 * 1024
 
@@ -257,8 +258,12 @@ def _child_text(node, *tags):
     return ""
 
 
-def parse_feed_xml(xml_bytes, feed_url="", *, limit=60):
-    """Parse an RSS 2.0 / iTunes podcast XML payload into a PodcastFeed."""
+def parse_feed_xml(xml_bytes, feed_url="", *, limit=None):
+    """Parse an RSS 2.0 / iTunes podcast XML payload into a PodcastFeed, newest episode first.
+
+    Feeds list their items newest first or oldest first, so the order comes from pubDate; items without a date
+    keep their feed order after the dated ones. limit keeps only that many of the newest.
+    """
     try:
         root = ET.fromstring(xml_bytes)
     except ET.ParseError as exc:
@@ -308,9 +313,10 @@ def parse_feed_xml(xml_bytes, feed_url="", *, limit=60):
             image_url=ep_img or cover_url,
             is_video=is_video,
         ))
-        if len(episodes) >= limit:
-            break
 
+    episodes.sort(key=lambda episode: -episode.published)  # stable: undated items stay in feed order, last
+    if limit is not None:
+        episodes = episodes[:limit]
     return PodcastFeed(
         title=show_title,
         author=show_author,
@@ -320,7 +326,7 @@ def parse_feed_xml(xml_bytes, feed_url="", *, limit=60):
     )
 
 
-def fetch_feed(url, *, limit=60):
+def fetch_feed(url, *, limit=None):
     url = _validate_http_url(url)
     xml_bytes = _http_read(url, accept="application/rss+xml, application/xml, text/xml, */*", max_bytes=MAX_FEED_BYTES)
     return parse_feed_xml(xml_bytes, feed_url=url, limit=limit)
