@@ -246,6 +246,51 @@ class PodcastFeedTests(unittest.TestCase):
         self.assertEqual(feed.episodes[-1].title, "Trailer")  # no date: after the dated ones
         self.assertEqual([e.title for e in pf.parse_feed_xml(rss, limit=2).episodes], ["Ep 150", "Ep 149"])
 
+    def test_librivox_search_and_book_feed(self):
+        book = {"id": "253", "title": "Pride and Prejudice", "url_rss": "https://librivox.org/rss/253",
+                "language": "English", "totaltime": "13:06:44", "num_sections": "37",
+                "url_iarchive": "https://www.archive.org/details/pride_and_prejudice_librivox",
+                "authors": [{"first_name": "Jane", "last_name": "Austen"}]}
+        asked = []
+
+        def reply(url, **_):
+            asked.append(url)
+            if "title=" in url:
+                return json.dumps({"books": [book, {"title": "no feed"}]}).encode()
+            raise pf.HTTPError(url, 404, "Not Found", {}, None)  # how LibriVox says "nothing found"
+
+        with patch.object(pf, "_http_read", side_effect=reply):
+            shows = pf.search_librivox("Pride")
+        self.assertIn("title=%5EPride", asked[0])  # a title-prefix search
+        self.assertIn("author=Pride", asked[1])
+        self.assertEqual(shows, [pf.PodcastShow(
+            "Pride and Prejudice", "Jane Austen", "https://librivox.org/rss/253",
+            "https://archive.org/services/img/pride_and_prejudice_librivox", "English · 13:06:44 · 37 章", "audiobook")])
+        rss = (b"<rss version='2.0'><channel><title>Pride and Prejudice by Jane Austen (1775 - 1817)</title>"
+               b"<item><title>Chapters 1-3</title><pubDate>file element=rss.pubDate</pubDate>"
+               b"<enclosure url='https://archive.org/1.mp3' type='audio/mpeg' /></item>"
+               b"<item><title>Chapters 4-5</title><pubDate>file element=rss.pubDate</pubDate>"
+               b"<enclosure url='https://archive.org/2.mp3' type='audio/mpeg' /></item></channel></rss>")
+        feed = pf.parse_feed_xml(rss, "https://librivox.org/rss/253")
+        self.assertEqual((feed.title, feed.author), ("Pride and Prejudice", "Jane Austen"))
+        self.assertEqual([e.title for e in feed.episodes], ["Chapters 1-3", "Chapters 4-5"])  # reading order kept
+
+    def test_a_subscription_remembers_whether_it_is_an_audiobook(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "podcasts.json"
+            path.write_text(json.dumps([{"title": "旧订阅", "feed_url": "https://example.com/old.xml"}]), encoding="utf-8")
+            self.assertEqual([s.kind for s in pf.load_subscriptions(path)], ["podcast"])  # saved before kinds
+            show = pf.PodcastShow("评书连播", "主播", "https://example.com/book.xml")
+            pf.add_subscription(show, path, kind="audiobook")
+            pf.add_subscription(show, path)  # refreshing the title keeps the choice
+            pf.add_subscription(pf.PodcastShow("Emma", "Jane Austen", "https://librivox.org/rss/86"), path)
+            subs = {s.title: s for s in pf.load_subscriptions(path)}
+            self.assertEqual((subs["评书连播"].kind, subs["Emma"].kind, subs["旧订阅"].kind),
+                             ("audiobook", "audiobook", "podcast"))
+            self.assertTrue(subs["评书连播"].is_audiobook)
+            pf.add_subscription(show, path, kind="podcast")
+            self.assertEqual(next(s.kind for s in pf.load_subscriptions(path) if s.title == "评书连播"), "podcast")
+
 
 class VideoPodcastUITests(unittest.TestCase):
     def make_window(self):
@@ -301,6 +346,94 @@ class VideoPodcastUITests(unittest.TestCase):
             # Only the newest episode not yet on the iPod starts ticked, however many pages are shown.
             self.assertEqual([ep.title for ep, var, _ in dialog.episode_rows if var.get()], ["第 2 期"])
             self.assertEqual([ep.title for ep, _, _ in dialog.episode_rows[:2]], ["第 1 期", "第 2 期"])
+
+    def test_a_show_marked_as_audiobook_downloads_chapters_as_audiobooks_in_reading_order(self):
+        from mutagen.easyid3 import EasyID3
+        window = self.make_window()
+        window.geometry("960x620+28000+28000")
+        # A serial novel published newest first, as most podcast hosts do.
+        episodes = tuple(pf.PodcastEpisode(f"第 {n} 回", f"https://example.com/{n}.mp3", "audio/mpeg",
+                                           1733000000 + n * 86400, 600, "", f"g{n}") for n in range(3, 0, -1))
+        feed = pf.PodcastFeed("三国演义评书", "主播", "https://example.com/sanguo.xml", "", episodes)
+        received = []
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp)
+            subs = site / "podcasts.json"
+
+            def fake_download(ep, dest_dir, **_):
+                out = Path(dest_dir) / f"{ep.guid}.mp3"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes((FIXTURES / "tone.mp3").read_bytes())
+                return out
+
+            with patch.object(pf, "fetch_feed", return_value=feed), \
+                    patch.object(pf, "download_cover", return_value=None), \
+                    patch.object(pf, "download_episode", side_effect=fake_download), \
+                    patch("podcast_dialog.PODCAST_CACHE", site / "cache"):
+                dialog = PodcastFeedDialog(window, on_ready=received.extend, subscriptions_path=subs,
+                                           synced_books=frozenset({("三国演义评书", "第 1 回")}))
+                self.addCleanup(lambda: dialog.winfo_exists() and dialog.destroy())
+                dialog.load_feed(feed.feed_url)
+                self.wait_until(window, lambda: len(dialog.episode_rows) == 3)
+                self.assertFalse(dialog.audiobook_var.get())
+                self.assertEqual([ep.title for ep, _, _ in dialog.episode_rows], ["第 3 回", "第 2 回", "第 1 回"])
+                dialog.toggle_current_subscription()  # subscribe, then mark it
+                dialog.audiobook_check.invoke()
+                self.assertEqual(pf.load_subscriptions(subs)[0].kind, "audiobook")
+                self.assertIn("有声书", dialog.sub_cards[feed.feed_url][3]["text"])
+                self.assertEqual([ep.title for ep, _, _ in dialog.episode_rows], ["第 1 回", "第 2 回", "第 3 回"])
+                self.assertEqual(dialog.recent_button["text"], "选接下来 5 章")
+                self.assertIn("共 3 章", dialog.show_sub_lbl["text"])
+                # 第 1 回 is on the iPod already, so the next chapter starts ticked.
+                self.assertEqual([ep.title for ep, var, _ in dialog.episode_rows if var.get()], ["第 2 回"])
+                self.assertEqual(dialog.count_var.get(), "已勾选 1 章有声书")
+                dialog.download_button.invoke()
+                self.wait_until(window, lambda: received)
+            song = received[0]
+            self.assertEqual((song.media_kind, song.title, song.artist, song.album),
+                             ("audiobook", "第 2 回", "主播", "三国演义评书"))
+            self.assertEqual(EasyID3(song.path)["tracknumber"], ["2/3"])  # its place in the book
+
+        # Reopened, the subscription still opens as an audiobook.
+        with TemporaryDirectory() as tmp, patch.object(pf, "fetch_feed", return_value=feed), \
+                patch.object(pf, "download_cover", return_value=None):
+            subs = Path(tmp) / "podcasts.json"
+            pf.add_subscription(feed, subs, kind="audiobook")
+            again = PodcastFeedDialog(window, on_ready=lambda songs: None, subscriptions_path=subs)
+            self.addCleanup(lambda: again.winfo_exists() and again.destroy())
+            self.wait_until(window, lambda: len(again.episode_rows) == 3)
+            self.assertTrue(again.audiobook_var.get())
+            again.cancel()
+
+    def test_librivox_books_are_searched_and_open_as_audiobooks(self):
+        window = self.make_window()
+        window.geometry("960x620+28000+28000")
+        book = pf.PodcastShow("Emma", "Jane Austen", "https://librivox.org/rss/86", "", "English · 18:02:30 · 55 章",
+                              "audiobook")
+        chapters = tuple(pf.PodcastEpisode(f"Chapter {n}", f"https://archive.org/{n}.mp3", "audio/mpeg", 0, 600, "",
+                                           f"c{n}") for n in range(1, 4))
+        feed = pf.PodcastFeed("Emma", "Jane Austen", book.feed_url, "", chapters)
+        with TemporaryDirectory() as tmp, \
+                patch.object(pf, "search_librivox", return_value=[book]) as librivox, \
+                patch.object(pf, "search_podcasts", return_value=[]) as podcasts, \
+                patch.object(pf, "fetch_feed", return_value=feed), \
+                patch.object(pf, "download_cover", return_value=None):
+            dialog = PodcastFeedDialog(window, on_ready=lambda songs: None, subscriptions_path=Path(tmp) / "p.json")
+            self.addCleanup(lambda: dialog.winfo_exists() and dialog.destroy())
+            dialog.source_var.set("LibriVox 有声书")
+            dialog._source_changed()
+            dialog.input_var.set("Austen")
+            dialog.go_button.invoke()
+            self.wait_until(window, lambda: dialog.shows)
+            librivox.assert_called_once_with("Austen", limit=20)
+            podcasts.assert_not_called()
+            dialog._open_show(book)
+            self.wait_until(window, lambda: len(dialog.episode_rows) == 3)
+            self.assertTrue(dialog.audiobook_var.get())
+            self.assertEqual([ep.title for ep, _, _ in dialog.episode_rows], ["Chapter 1", "Chapter 2", "Chapter 3"])
+            dialog.toggle_current_subscription()
+            self.assertEqual(pf.load_subscriptions(Path(tmp) / "p.json")[0].kind, "audiobook")
+            dialog.cancel()
 
     def test_import_dialog_kind_switching_rss_dialog_and_sidebar_views(self):
         with TemporaryDirectory() as tmp:

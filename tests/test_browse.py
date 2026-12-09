@@ -239,6 +239,47 @@ class BrowseTests(unittest.TestCase):
         again.close()
         self.assertIsNone(ui.settings_dialog)
 
+    def test_temp_folder_is_chosen_in_settings_and_never_on_the_ipod(self):
+        import space
+        import tempfile
+        self.addCleanup(space.apply_temp_folder, "")
+        saved = self.site / "settings/settings.json"
+        staging = self.site / "staging"
+        staging.mkdir()
+        ui = self.ui
+        ui.settings = saved
+        dialog = ui.open_settings()
+        self.addCleanup(lambda: dialog.winfo_exists() and dialog.close())
+        self.assertIn("自动分批", dialog.temp_note["text"])
+        self.assertTrue(dialog.temp_reset.instate(["disabled"]))
+        dialog._set_temp(str(staging))
+        self.assertEqual((ui.temp_dir, Path(tempfile.gettempdir())), (str(staging), staging))
+        self.assertEqual(json.loads(saved.read_text(encoding="utf8"))["temp_dir"], str(staging))
+        self.assertIn("staging", dialog.temp_label["text"])
+        self.assertFalse(dialog.temp_reset.instate(["disabled"]))
+        dialog._set_temp(str(self.root))  # refused: the iPod is no place for it
+        self.assertEqual(ui.temp_dir, str(staging))
+        self.assertIn("不能放在 iPod 上", dialog.temp_warn["text"])
+        dialog._set_temp("")
+        self.assertEqual(ui.temp_dir, "")
+        self.assertNotEqual(Path(tempfile.gettempdir()), staging)
+        dialog.close()
+
+        # Remembered for the next start; a folder that has gone falls back to the system's.
+        saved.write_text(json.dumps({"temp_dir": str(staging)}), encoding="utf8")
+        other = app.TkinterDnD.Tk()
+        self.addCleanup(other.destroy)
+        again = app.App(other, settings=saved)
+        self.assertEqual(Path(tempfile.gettempdir()), staging)
+        staging.rmdir()
+        saved.write_text(json.dumps({"temp_dir": str(staging)}), encoding="utf8")
+        gone = app.TkinterDnD.Tk()
+        self.addCleanup(gone.destroy)
+        fallback = app.App(gone, settings=saved)
+        self.assertNotEqual(Path(tempfile.gettempdir()), staging)
+        self.assertIn("暂用系统默认", fallback.temp_dir_status()[2])
+        del again
+
     def test_theme_and_browsing_mode_are_remembered_and_rebuild_the_window(self):
         self.addCleanup(theme.use, "light")
         saved = self.site / "settings/settings.json"

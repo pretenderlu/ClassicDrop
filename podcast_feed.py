@@ -33,6 +33,11 @@ _HTML_TAG = re.compile(r"<[^>]+>")
 _CJK = re.compile(r"[\u3400-\u9fff\uac00-\ud7af]")
 
 
+# What a subscription's downloads are imported as. The user decides; a LibriVox book starts as an audiobook.
+KINDS = ("podcast", "audiobook")
+LIBRIVOX_API = "https://librivox.org/api/feed/audiobooks/"
+
+
 @dataclass(frozen=True)
 class PodcastShow:
     title: str
@@ -40,6 +45,7 @@ class PodcastShow:
     feed_url: str
     cover_url: str = ""
     genre: str = ""
+    kind: str = ""  # "audiobook" for a LibriVox book; empty when the directory does not say
 
 
 @dataclass(frozen=True)
@@ -79,6 +85,19 @@ class PodcastSubscription:
     feed_url: str
     cover_url: str = ""
     added_at: int = 0
+    kind: str = "podcast"
+
+    @property
+    def is_audiobook(self):
+        return self.kind == "audiobook"
+
+
+def is_librivox(feed_url):
+    return (urlparse(feed_url or "").hostname or "").lower() in ("librivox.org", "www.librivox.org")
+
+
+def default_kind(feed_url):
+    return "audiobook" if is_librivox(feed_url) else "podcast"
 
 
 def load_subscriptions(path=SUBSCRIPTIONS_FILE):
@@ -108,6 +127,7 @@ def load_subscriptions(path=SUBSCRIPTIONS_FILE):
             feed_url=url,
             cover_url=str(entry.get("cover_url") or "").strip(),
             added_at=int(entry.get("added_at") or 0),
+            kind=entry.get("kind") if entry.get("kind") in KINDS else default_kind(url),
         ))
     return items
 
@@ -122,23 +142,32 @@ def save_subscriptions(subscriptions, path=SUBSCRIPTIONS_FILE):
             "feed_url": s.feed_url,
             "cover_url": s.cover_url,
             "added_at": s.added_at,
+            "kind": s.kind,
         }
         for s in subscriptions
     ]
     file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def add_subscription(show_or_feed, path=SUBSCRIPTIONS_FILE):
-    """Add or update a podcast subscription by feed_url and return the updated list."""
+def add_subscription(show_or_feed, path=SUBSCRIPTIONS_FILE, *, kind=None):
+    """Add or update a podcast subscription by feed_url and return the updated list.
+
+    kind is what its downloads are imported as; when not given, an existing subscription keeps its own and a new
+    one takes the show's (a LibriVox book is an audiobook, anything else a podcast).
+    """
     url = _validate_http_url(show_or_feed.feed_url)
     subs = load_subscriptions(path)
     existing = next((s for s in subs if s.feed_url == url), None)
+    if kind not in KINDS:
+        kind = existing.kind if existing else getattr(show_or_feed, "kind", None)
+        kind = kind if kind in KINDS else default_kind(url)
     entry = PodcastSubscription(
         title=(show_or_feed.title or "").strip() or (existing.title if existing else "未命名播客"),
         author=(show_or_feed.author or "").strip() or (existing.author if existing else ""),
         feed_url=url,
         cover_url=(show_or_feed.cover_url or "").strip() or (existing.cover_url if existing else ""),
         added_at=existing.added_at if existing else int(time.time()),
+        kind=kind,
     )
     updated = [entry if s.feed_url == url else s for s in subs] if existing else [entry, *subs]
     save_subscriptions(updated, path)
@@ -219,6 +248,64 @@ def search_podcasts(query, *, limit=12):
     return results
 
 
+def search_librivox(query, *, limit=20):
+    """Search LibriVox, the volunteer-read public-domain audiobook catalogue, by title start and author's surname.
+
+    Every book has an RSS feed with its sections in reading order, so it opens like a podcast feed.
+    """
+    term = (query or "").strip()
+    if not term:
+        return []
+    books, seen, last_error, succeeded = [], set(), None, 0
+    # The API matches whole fields only: "^" makes the title a prefix match, authors match by surname.
+    for field, value in (("title", "^" + term), ("author", term)):
+        params = {field: value, "format": "json", "extended": "1", "limit": str(limit)}
+        try:
+            raw = _http_read(LIBRIVOX_API + "?" + urlencode(params), accept="application/json",
+                             max_bytes=8 * 1024 * 1024, timeout=20)
+            payload = json.loads(raw.decode("utf-8", "replace"))
+            succeeded += 1
+        except HTTPError as exc:
+            if exc.code == 404:  # LibriVox answers "could not be found" with 404
+                succeeded += 1
+                continue
+            last_error = exc
+            continue
+        except (OSError, ValueError, URLError) as exc:
+            last_error = exc
+            continue
+        for book in payload.get("books") or () if isinstance(payload, dict) else ():
+            show = _librivox_show(book)
+            if show is not None and show.feed_url not in seen:
+                seen.add(show.feed_url)
+                books.append(show)
+    if not succeeded and last_error is not None:
+        raise RuntimeError(diagnostics.friendly_error(last_error)) from last_error
+    return books[:limit]
+
+
+def _librivox_show(book):
+    if not isinstance(book, dict):
+        return None
+    feed_url = str(book.get("url_rss") or "").strip()
+    title = _clean_html(str(book.get("title") or ""))
+    if not title or not feed_url.startswith("https://") or not is_librivox(feed_url):
+        return None
+    authors = [" ".join(p for p in (str(a.get("first_name") or "").strip(), str(a.get("last_name") or "").strip()) if p)
+               for a in book.get("authors") or () if isinstance(a, dict)]
+    archive = str(book.get("url_iarchive") or "").rstrip("/").rsplit("/", 1)[-1]
+    cover = f"https://archive.org/services/img/{archive}" if re.fullmatch(r"[\w.\-]+", archive or "") else ""
+    details = [str(book.get(k) or "").strip() for k in ("language", "totaltime")]
+    sections = str(book.get("num_sections") or "").strip()
+    if sections.isdigit():
+        details.append(f"{sections} 章")
+    return PodcastShow(title=title, author="、".join(a for a in authors if a), feed_url=feed_url, cover_url=cover,
+                       genre=" · ".join(d for d in details if d), kind="audiobook")
+
+
+_LIBRIVOX_TITLE = re.compile(r"^(?P<title>.+?) by (?P<author>.+?)(?:\s*\([^()]*\d[^()]*\))?$")
+
+
 def _clean_html(text):
     plain = _HTML_TAG.sub(" ", html.unescape(text or ""))
     return re.sub(r"\s+", " ", plain).strip()
@@ -273,6 +360,11 @@ def parse_feed_xml(xml_bytes, feed_url="", *, limit=None):
         raise ValueError("订阅源中缺少 channel 频道信息。")
     show_title = _clean_html(_child_text(channel, "title")) or "未命名播客"
     show_author = _clean_html(_child_text(channel, f"{{{ITUNES_NS}}}author", "managingEditor", "author"))
+    if is_librivox(feed_url):
+        # "Pride and Prejudice by Jane Austen (1775 - 1817)", author "LibriVox": the book and its writer instead.
+        named = _LIBRIVOX_TITLE.match(show_title)
+        if named:
+            show_title, show_author = named["title"].strip(), named["author"].strip()
     cover_url = ""
     it_img = channel.find(f"{{{ITUNES_NS}}}image")
     if it_img is not None and it_img.attrib.get("href"):
@@ -354,6 +446,21 @@ def _episode_suffix(episode):
     if "mp4" in episode.mime_type or "m4a" in episode.mime_type or "aac" in episode.mime_type:
         return ".m4a"
     return ".mp4" if episode.is_video else ".mp3"
+
+
+def set_track_number(path, number, total):
+    """Number a downloaded chapter so the iPod lists a book's chapters in reading order. Best effort."""
+    try:
+        from mutagen import File as MutagenFile
+        audio = MutagenFile(path, easy=True)
+        if audio is None:
+            return
+        if audio.tags is None:
+            audio.add_tags()
+        audio["tracknumber"] = f"{number}/{total}"
+        audio.save()
+    except Exception as exc:
+        diagnostics.log.info("未能给下载的章节写入序号：%s", exc)
 
 
 def download_episode(episode, dest_dir, *, index=1, total=1, report=None, cancelled=None):

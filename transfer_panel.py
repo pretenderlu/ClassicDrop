@@ -5,12 +5,14 @@ works until the library is committed. Afterwards it shows what happened, with th
 until 完成 is pressed. It only displays; the App runs the work and decides what the buttons do.
 """
 
+import re
 import time
 import tkinter as tk
 from tkinter import ttk
 
 import theme
 
+BATCH = re.compile(r"第 \d+/\d+ 批 · ")
 STATS_AFTER_S = 2.0  # no speed or time left before the step has run this long; early numbers jump about
 
 
@@ -26,10 +28,16 @@ def _clock(seconds):
 
 
 def _series(line):
-    """What tells one step of the work from the next: the words before the first digit, and the count."""
+    """What tells one step of the work from the next: the words before the first digit, and the count.
+
+    The batch of a send split into several ("第 2/8 批 · ") stands in front and counts as part of the step.
+    """
     text = str(line)
+    batch = BATCH.match(text)
+    if batch:
+        text = text[batch.end():]
     head = next((i for i, c in enumerate(text) if c.isdigit()), len(text))
-    return text[:head].strip(), getattr(line, "total", None)
+    return (batch.group(0) if batch else "") + text[:head].strip(), getattr(line, "total", None)
 
 
 class TransferPanel(tk.Frame):
@@ -92,6 +100,8 @@ class TransferPanel(tk.Frame):
         """Show one status line of the running batch."""
         if not self.running:
             return
+        if getattr(line, "cancellable", False) and not self._cancelling:
+            self.cancel_button.configure(text="取消", state="normal")
         if getattr(line, "committing", False):
             self.cancel_button.configure(text="正在提交", state="disabled")
             self.detail.configure(text="正在提交曲库，这一步不能取消。")

@@ -23,6 +23,7 @@ from cover_dialog import BatchCoverDialog, CoverSearchDialog
 from coverflow import CoverFlow
 from device_identity import describe
 import diagnostics
+import space
 import dialogs
 from duplicates import DEFAULT_DUPLICATE_MODE, DUPLICATE_MODES, DuplicateResolutionDialog, find_duplicates
 import encoders
@@ -43,7 +44,7 @@ from library import (CDB, DB, SD, UNSIGNABLE_REASONS, Device, MediaType, Playlis
                      reclassify_tracks, rename_device, rename_playlist)
 from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_MODES, read_embedded_lyrics, supports_embedded_lyrics)
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, device_covers, load_cover, square_cover
-from transfer import (MANUAL_BACKUP_KEEP, apply_device_covers, backup_summary, export_tracks, format_bytes,
+from transfer import (MANUAL_BACKUP_KEEP, PartialTransfer, apply_device_covers, backup_summary, export_tracks, format_bytes,
                       has_pending_recovery, library_swap_pending, prune_backups, recover_interrupted,
                       repair_missing_database, scan_device_lyrics, transfer, transfer_with_duplicates,
                       update_device_lyrics)
@@ -159,6 +160,13 @@ class App(RatingMixin):
         video_fit = saved.get("video_fit") if saved.get("video_fit") in VIDEO_FIT_MODES else DEFAULT_VIDEO_FIT
         confirmed = saved.get("confirmed_unverified")
         confirmed_unverified = set(x for x in confirmed if isinstance(x, str)) if isinstance(confirmed, list) else set()
+        temp_dir = saved.get("temp_dir") if isinstance(saved.get("temp_dir"), str) else ""
+        if temp_dir:
+            try:
+                space.apply_temp_folder(temp_dir)
+            except ValueError as exc:
+                space.apply_temp_folder("")
+                diagnostics.log.warning("设置的临时文件夹不可用，暂用系统默认：%s", exc)
         px = self.px = theme.scaler(window)
         window.title("ClassicDrop · iPod 音乐管理")
         width = min(px(1100), window.winfo_screenwidth() - px(28))
@@ -189,6 +197,7 @@ class App(RatingMixin):
         self.subtitle_size = subtitle_size
         self.video_fit = video_fit
         self.confirmed_unverified = confirmed_unverified
+        self.temp_dir = temp_dir  # "" for the system's temp folder
         self.audio_player = AudioPlayer()
         self._playback = None  # the ChunkedPlayback feeding audio_player
         self._play_meta = None
@@ -463,7 +472,7 @@ class App(RatingMixin):
         foot.grid(row=5, sticky="ew", pady=px(12, 0))
         ttk.Button(foot, text="添加歌曲", command=self.pick_files).pack(side="left")
         ttk.Button(foot, text="导入文件夹", command=self.pick_folder).pack(side="left", padx=px(6, 0))
-        self.podcast_button = ttk.Button(foot, text="播客订阅", command=self.open_podcast_rss)
+        self.podcast_button = ttk.Button(foot, text="播客与有声书", command=self.open_podcast_rss)
         self.podcast_button.pack(side="left", padx=px(6, 0))
         self.send_button = ttk.Button(foot, style="Accent.TButton", command=self.send)
         self.send_button.pack(side="right")
@@ -953,7 +962,7 @@ class App(RatingMixin):
                                 "lossless_mode": self.lossless_mode,
                                 "duplicate_mode": self.duplicate_mode, "lyrics_mode": self.lyrics_mode,
                                 "subtitle_font": self.subtitle_font, "subtitle_size": self.subtitle_size,
-                                "video_fit": self.video_fit,
+                                "video_fit": self.video_fit, "temp_dir": self.temp_dir,
                                 "confirmed_unverified": sorted(self.confirmed_unverified)}),
                     encoding="utf8")
             except OSError:
@@ -1014,6 +1023,31 @@ class App(RatingMixin):
         self._remember()
         if not from_dialog:
             self.status.set(f"歌词处理已设为：{LYRICS_MODES[mode]}（对后续传入的歌曲生效）。")
+
+    def set_temp_dir(self, path, *, from_dialog=False):
+        """Stage converted songs and covers in path ("" for the system default). Returns an error, or None."""
+        path = str(path or "").strip()
+        if self.busy or (not from_dialog and _disabled(self.window)):
+            return "正在处理其他任务，请完成后再更改临时文件夹。"
+        forbidden = [self.device.root] if self.device is not None else []
+        try:
+            folder = space.check_temp_folder(path, forbidden=forbidden) if path else None
+        except ValueError as exc:
+            return str(exc)
+        value = str(folder) if folder else ""
+        space.apply_temp_folder(value)
+        if value != self.temp_dir:
+            self.temp_dir = value
+            self._remember()
+        return None
+
+    def temp_dir_status(self):
+        """(folder in use, free bytes or None, note) for the 设置 window."""
+        folder = space.temp_folder()
+        note = ""
+        if self.temp_dir and Path(self.temp_dir) != folder:
+            note = f"找不到设置的文件夹（{self.temp_dir}），暂用系统默认。"
+        return folder, space.free_space(folder), note
 
     def open_settings(self, import_dialog=None):
         """The 设置 window, over the main window or over the import preview it was opened from."""
@@ -1555,8 +1589,8 @@ class App(RatingMixin):
         fill(0)
         if not data:
             empty = ("没有匹配的条目" if query else "把音乐、有声书、播客或视频文件拖到这里" if queue_view else
-                     "这里还没有有声书\n可直接拖入 M4B、MP3 或其他音频，在导入预览中选择「有声书」" if audiobook_view else
-                     "这里还没有播客\n可点下方「播客订阅」搜索并下载，或直接拖入音频" if podcast_view else
+                     "这里还没有有声书\n可点下方「播客与有声书」下载 LibriVox 公版有声书，或直接拖入 M4B、MP3 等音频" if audiobook_view else
+                     "这里还没有播客\n可点下方「播客与有声书」搜索并下载，或直接拖入音频" if podcast_view else
                      "这里还没有视频\n可直接把 MP4 / MKV / MOV 视频拖到这里" if video_view else
                      "连接 iPod 以查看曲库\n也可以先拖入音乐文件或文件夹" if not dev else "这里还没有歌曲")
             self.empty.configure(text=empty)
@@ -1589,6 +1623,7 @@ class App(RatingMixin):
             return
         synced_guids = set()
         synced_titles = set()
+        synced_books = set()
         if dev:
             for t in dev.library.snapshot.tracks:
                 if is_podcast(t):
@@ -1596,6 +1631,8 @@ class App(RatingMixin):
                         synced_guids.add(t.metadata.podcast_guid)
                     if t.title:
                         synced_titles.add(t.title)
+                elif is_audiobook(t) and t.title:
+                    synced_books.add((t.album or "", t.title))
         PodcastFeedDialog(
             self.window,
             on_ready=lambda songs: self.add_files((), initial=songs),
@@ -1603,6 +1640,7 @@ class App(RatingMixin):
             video_profile=getattr(dev, "video_profile", None) if dev else None,
             synced_guids=synced_guids,
             synced_titles=synced_titles,
+            synced_books=synced_books,
         )
 
     def _reload_photos(self, message):
@@ -1986,11 +2024,23 @@ class App(RatingMixin):
                 self.status.set("已取消本次传输，设备没有改动。")
                 self.transfer_panel.finish("已取消", "设备没有改动，待传列表保持不变。", ok=False)
                 return
-            added, skipped, replaced, backup, failed = result
+            added, skipped, replaced, backup, failed, partial = result
             failed_keys = {k for k, _, _ in failed}
+            done_keys = None if partial is None else set(partial.done_keys)
             for path in reviewed:
-                if path not in failed_keys:
+                if path not in failed_keys and (done_keys is None or path in done_keys):
                     self.pending.pop(path, None)
+            stop_note = ""
+            if partial is not None:
+                left = sum(1 for path in reviewed if path in self.pending and path not in failed_keys)
+                where = f"第 {partial.done_parts + 1}/{partial.parts} 批"
+                if partial.cancelled:
+                    stop_note = (f"已在{where}取消，前 {partial.done_parts} 批已经写入。"
+                                 f"剩下 {left} {unit}没有传，仍在待传列表里。")
+                else:
+                    stop_note = (f"{where}出错，已停止：{diagnostics.friendly_error(partial.cause)}\n"
+                                 f"前 {partial.done_parts} 批已经写入；剩下 {left} {unit}没有传，"
+                                 "仍在待传列表里，处理好后可以接着传。")
             self._prune_video_cache()
             self.search.set("")
             self._transfer_failures = (failed, added + replaced or skipped)
@@ -2007,6 +2057,8 @@ class App(RatingMixin):
                 else:
                     message = f"已跳过 {skipped} {unit_dup}，未改动设备。"
                     title = "都已在 iPod 上"
+                if stop_note:
+                    message, title = message + stop_note, ("已取消" if partial.cancelled else "未能传完")
                 self.status.set(message)
                 self.transfer_panel.finish(title, message, failures=len(failed), ok=not failed)
                 return
@@ -2036,9 +2088,13 @@ class App(RatingMixin):
                 self.view = saved if saved is not None else default_view
                 self.render()
 
-            if cancel.is_set():
+            title, ok = "传输完成", True
+            if stop_note:
+                message += stop_note
+                title, ok = ("部分完成，已取消" if partial.cancelled else "部分完成"), False
+            elif cancel.is_set():
                 message += "取消时已经开始提交，这一批已经写入。"
-            self.transfer_panel.finish("传输完成", message + "可以安全弹出设备。", failures=len(failed))
+            self.transfer_panel.finish(title, message + "可以安全弹出设备。", failures=len(failed), ok=ok)
             self.load(dev.root, _guid_hex(dev), message + "可以安全弹出设备。", show_target)
 
         cover_mode = self.cover_mode
@@ -2062,7 +2118,11 @@ class App(RatingMixin):
                 )
             except Cancelled:
                 return None
-            return added, skipped, replaced, backup, failed
+            except PartialTransfer as partial:
+                if not partial.cancelled:
+                    diagnostics.remember(str(partial.cause), partial.cause)
+                return partial.added, partial.skipped, partial.replaced, partial.backup, failed, partial
+            return added, skipped, replaced, backup, failed, None
 
         panel_title = {"video": "正在传入视频", "podcast": "正在传入播客", "audiobook": "正在传入有声书"}.get(
             bkind, "正在传入 iPod")

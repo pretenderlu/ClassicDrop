@@ -207,6 +207,13 @@ def _drive_hint(exc):
     return f"（{drive}）" if drive else ""
 
 
+def _disk_full(exc):
+    drive = _drive_hint(exc)
+    where = f"磁盘{drive}" if drive else "磁盘"
+    return (f"{where}空间不足，无法继续写入。请先清理 iPod 或电脑上的磁盘；"
+            "转换歌曲和处理封面用的是电脑的临时文件夹，可以在「设置 → 传输 → 临时文件夹」换到空间更大的磁盘。")
+
+
 def _friendly_os_error(exc):
     win = getattr(exc, "winerror", None)
     code = getattr(exc, "errno", None)
@@ -227,7 +234,7 @@ def _friendly_os_error(exc):
     if win in (23, 1117):
         return "读写设备时发生硬件 I/O 错误（可能是数据线接触不良、供电不足，或老硬盘/改卡存在坏道）。请更换数据线并直插电脑后置 USB 口重试。"
     if win in (39, 112):
-        return "磁盘空间不足，无法继续写入。请先清理 iPod 或电脑临时盘的可用空间后再试。"
+        return _disk_full(exc)
     if win == 19:
         return "目标磁盘处于写保护或只读状态，无法写入。请检查设备或存储卡的写保护设置。"
     if win in (32, 33):
@@ -254,7 +261,7 @@ def _friendly_os_error(exc):
     # POSIX / cross-platform errno codes.
     edquot = getattr(errno, "EDQUOT", None)
     if code == errno.ENOSPC or (edquot is not None and code == edquot):
-        return "磁盘空间不足，无法继续写入。请先清理 iPod 或电脑临时盘的可用空间后再试。"
+        return _disk_full(exc)
     if code == errno.EROFS:
         return "目标磁盘处于只读状态，无法写入。请检查磁盘格式或权限设置。"
     if code in (errno.EACCES, errno.EPERM):

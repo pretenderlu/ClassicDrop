@@ -12,12 +12,13 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from audio_convert import prepared_files
+from audio_convert import ALAC_MODES, prepared_files
 import cpuarch
 import diagnostics
 import shuffle_db
+import space
 import system
-from progress import check, committing, copied, counted
+from progress import Cancelled, check, committing, copied, counted, in_batch
 cpuarch.import_wasmtime()
 from iPodDB.library import FileDependency, IPodLibrary, PreparedLyrics, WriteResources
 from library import (CDB, DB, MUSIC, PLAY_COUNTS, SD, SQLITE_DIR, SQLITE_NAMES, STAGE, Device, delete_playlist,
@@ -822,7 +823,8 @@ def _write_backups_and_plan(device, backups, database, new_hash, *, additions, c
             growth += new_size - old_size
         needed += peak
     if shutil.disk_usage(device.root).free < needed:
-        raise OSError("iPod 可用空间不足。")
+        raise space.NoSpaceError(space.ipod_full_message(
+            device.root, needed=needed, done="这一批没有写入。请先在 iPod 上删掉一些内容后重试。"))
     if Path(backups).resolve().is_relative_to(device.root):
         raise ValueError("曲库备份必须存放在电脑上。")
     backup_dir = Path(backups) / device.backup_key / device.version[:20]
@@ -968,8 +970,14 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
              formats=None, playlist_id=None, new_playlist_name=None, delete_playlist_id=None, repair_covers=False, reviewed=None,
              ratings=None, cover_mode=DEFAULT_COVER_MODE, custom_covers=None, remove_music_only=True,
              allow_duplicate_files=frozenset(), extra_playlist_track_ids=(), added_locations_out=None,
-             failed_out=None, lyrics_mode=DEFAULT_LYRICS_MODE, cancelled=None):
+             failed_out=None, lyrics_mode=DEFAULT_LYRICS_MODE, cancelled=None, protected_backups=frozenset()):
     """ratings maps track ids to a new rating from 0 to 100, in steps of 20 for whole stars.
+
+    protected_backups names backup folders (see backup.parent.name) the automatic pruning must keep, such as
+    the one taken before the first batch of a send split into several.
+
+    A disk running out of room raises space.NoSpaceError, whose message names the disk: the computer's temp
+    folder while files are converted and covers prepared, the backup disk, or the iPod during the commit.
 
     cancelled is a callable checked between files and while copying. When it returns True before the library
     is committed, the batch is undone and Cancelled is raised; the device is as it was. After the commit has
@@ -1000,6 +1008,30 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
     reviewed_items = tuple(reviewed[item] for item in ordered_files) if reviewed else ()
     allow_set = frozenset(allow_duplicate_files)
     allow_duplicate_indices = frozenset(i for i, item in enumerate(ordered_files) if item in allow_set)
+    step = ["temp"]
+    try:
+        return _transfer(device, files, backups, report, step, desired=desired, removed=removed,
+                         formats=formats, playlist_id=playlist_id, new_playlist_name=new_playlist_name,
+                         delete_playlist_id=delete_playlist_id, repair_covers=repair_covers, reviewed=reviewed,
+                         ratings=ratings, cover_mode=cover_mode, custom_covers=custom_covers,
+                         remove_music_only=remove_music_only, ordered_files=ordered_files,
+                         reviewed_items=reviewed_items, allow_duplicate_indices=allow_duplicate_indices,
+                         extra_playlist_track_ids=extra_playlist_track_ids,
+                         added_locations_out=added_locations_out, failed_out=failed_out,
+                         lyrics_mode=lyrics_mode, cancelled=cancelled, protected_backups=protected_backups)
+    except OSError as exc:
+        explained = space.explain(exc, where=step[0], device_root=device.root, backups=backups)
+        if explained is None:
+            raise
+        diagnostics.log.warning("磁盘空间不足（%s）：%s", step[0], exc)
+        raise explained from exc
+
+
+def _transfer(device, files, backups, report, step, *, desired, removed, formats, playlist_id, new_playlist_name,
+              delete_playlist_id, repair_covers, reviewed, ratings, cover_mode, custom_covers, remove_music_only,
+              ordered_files, reviewed_items, allow_duplicate_indices, extra_playlist_track_ids,
+              added_locations_out, failed_out, lyrics_mode, cancelled, protected_backups):
+    """The body of transfer(); step[0] says which disk is written to, for an out-of-space error."""
     prep_kept = []
     with prepared_files(ordered_files, formats, device.root, report, reviewed=reviewed,
                         allow_alac=device.supports_alac, video_profile=device.video_profile,
@@ -1032,17 +1064,20 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
                 return noop
             device, counts, additions, skipped, covers, missing, database, genius, desired, extra_bytes = prepared
             new_hash = hashlib.sha256(database).hexdigest()
+            step[0] = "backup"
             backup, plan, receipt, extra_records = _write_backups_and_plan(
                 device, backups, database, new_hash, additions=additions, covers=covers,
                 counts=counts, removed=removed, ratings=ratings, desired=desired,
                 genius=genius, extra_bytes=extra_bytes, report=report,
             )
+            step[0] = "ipod"
             _commit_stage(device, backups, database, new_hash, backup, plan, receipt,
                           additions, covers, extra_records, extra_bytes, release_database, removed, report,
                           cancelled=cancelled)
+            step[0] = "done"
             try:
                 prune_backups(backups, device=device, keep=DEFAULT_BACKUP_KEEP,
-                              protected_keys=frozenset({backup.parent.name}))
+                              protected_keys=frozenset({backup.parent.name}) | frozenset(protected_backups))
             except OSError as exc:
                 diagnostics.log.warning("自动清理旧曲库备份失败（不影响本次写入）：%s", exc)
             try:
@@ -1140,6 +1175,49 @@ def _settle_replace_journal(device, backups, report=lambda _: None):
     return len(active_pairs)
 
 
+class PartialTransfer(Exception):
+    """A send split into batches stopped (cancelled or failed) after some batches were committed.
+
+    done_keys are the reviewed keys now on the iPod or settled (skipped duplicates), cause the exception that
+    stopped the rest. added, skipped, replaced and backup count what the committed batches did.
+    """
+
+    def __init__(self, cause, *, added, skipped, replaced, backup, done_keys, parts, done_parts):
+        super().__init__(str(cause))
+        self.cause = cause
+        self.added, self.skipped, self.replaced, self.backup = added, skipped, replaced, backup
+        self.done_keys = tuple(done_keys)
+        self.parts, self.done_parts = parts, done_parts
+
+    @property
+    def cancelled(self):
+        return isinstance(self.cause, Cancelled)
+
+
+def send_batches(device, keys, reviewed, formats, *, lyrics_mode=DEFAULT_LYRICS_MODE, report=lambda _: None,
+                 cancelled=None, temp_free=None):
+    """Indices into keys for each batch of a send, after checking there is room (raises space.NoSpaceError).
+
+    A batch is staged in the temp folder, committed and cleared before the next one is staged, so a send of
+    thousands of songs needs the temp room of one batch, not of all of them.
+    """
+    supports_lyrics = getattr(device, "supports_lyrics", True)
+    sizes = []
+    total = len(keys)
+    for index, key in enumerate(keys, 1):
+        check(cancelled)
+        if total >= 50 and (index == 1 or index % 50 == 0 or index == total):
+            report(counted(f"正在估算所需空间 {index}/{total}", index, total))
+        song = reviewed[key]
+        mode = formats.get(key, song.mode)
+        if not device.supports_alac and mode in ALAC_MODES:
+            mode = "aac"
+        staged = mode != "copy" or song.needs_copy_for(lyrics_mode, supports_lyrics)
+        sizes.append(space.item_size(song, mode, staged=staged, video_profile=device.video_profile))
+    return space.plan(sizes, device_root=device.root, cover_bytes=space.cover_reserve(device),
+                      temp_free=temp_free).batches
+
+
 def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *,
                              decisions=None, match_existing=None, playlist_id=None, new_playlist_name=None,
                              cover_mode=DEFAULT_COVER_MODE, failed_out=None, lyrics_mode=DEFAULT_LYRICS_MODE,
@@ -1148,6 +1226,10 @@ def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *
 
     cancelled stops the first phase (adding the new songs) like transfer() does. Once those are committed, the
     journalled migration and removal run to the end, so a replacement is never left half done.
+
+    A send too large for the temp folder in one go (see send_batches) is added in batches, each committed on
+    its own. When a later batch is cancelled or fails, the replacements of the committed ones still finish and
+    PartialTransfer is raised; a failure in the first batch raises as it is.
 
     Replacing writes a resumable batch journal (ClassicDrop.replace.json) after Phase 1 commits the new track,
     so any interruption between add, playlist/rating migration, and old-track removal is cleanly resumed by
@@ -1209,17 +1291,62 @@ def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *
     active_reviewed = {k: reviewed[k] for k in active_keys}
     active_formats = {k: reviewed[k].mode for k in active_keys}
     added_locations = {}
-    added, post_skipped, backup = transfer(
-        device, tuple(active_keys), backups, report,
-        reviewed=active_reviewed, formats=active_formats,
-        playlist_id=playlist_id, new_playlist_name=new_playlist_name,
-        cover_mode=cover_mode, allow_duplicate_files=frozenset(allow_dup_keys),
-        extra_playlist_track_ids=tuple(skipped_existing_ids),
-        added_locations_out=added_locations,
-        failed_out=failed_out,
-        lyrics_mode=lyrics_mode,
-        cancelled=cancelled,
-    )
+    batches = send_batches(device, active_keys, active_reviewed, active_formats, lyrics_mode=lyrics_mode,
+                           report=report, cancelled=cancelled)
+    guid_hex = device.guid.hex() if device.guid else None
+    added = post_skipped = 0
+    backup = None
+    stopped = None
+    done_keys = []
+    done_parts = 0
+    target, new_name, extra = playlist_id, new_playlist_name, tuple(skipped_existing_ids)
+    current = device
+    for part, batch in enumerate(batches, 1):
+        keys = tuple(active_keys[i] for i in batch)
+        if len(batches) > 1:
+            first = [True]
+
+            def batch_report(line, part=part, first=first):
+                report(in_batch(line, part, len(batches), first=first[0] and part > 1))
+                first[0] = False
+        else:
+            batch_report = report
+        if part > 1:
+            current = Device.open(device.root, guid_hex)
+            if new_name is not None:
+                made = next((pl for pl in current.library.snapshot.playlists
+                             if pl.name.casefold() == new_name.strip().casefold()), None)
+                if made is not None:
+                    target, new_name = made.playlist_id, None
+        try:
+            batch_added, batch_skipped, batch_backup = transfer(
+                current, keys, backups, batch_report,
+                reviewed={k: active_reviewed[k] for k in keys}, formats={k: active_formats[k] for k in keys},
+                playlist_id=target, new_playlist_name=new_name,
+                cover_mode=cover_mode, allow_duplicate_files=frozenset(allow_dup_keys.intersection(keys)),
+                extra_playlist_track_ids=extra,
+                added_locations_out=added_locations,
+                failed_out=failed_out,
+                lyrics_mode=lyrics_mode,
+                cancelled=cancelled,
+                protected_backups=frozenset({backup.parent.name}) if backup is not None else frozenset(),
+            )
+        except Exception as exc:
+            if done_parts == 0:
+                raise
+            diagnostics.log.warning("分批传输在第 %d/%d 批停止：%s", part, len(batches), exc)
+            stopped = exc
+            break
+        added += batch_added
+        post_skipped += batch_skipped
+        done_keys.extend(keys)
+        done_parts += 1
+        if batch_backup is not None:
+            extra = ()
+            if backup is None:
+                backup = batch_backup  # the library as it was before the whole send
+        if len(batches) > 1:
+            diagnostics.log.info("分批传输：第 %d/%d 批已提交（%d 项）", part, len(batches), batch_added)
 
     replaced_count = 0
     if replace_targets and added_locations:
@@ -1251,6 +1378,10 @@ def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *
                     f"重新连接后点「工具与备份 → 恢复中断操作」即可自动完成剩余替换。\n{exc}"
                 ) from exc
 
+    if stopped is not None:
+        raise PartialTransfer(stopped, added=max(0, added - replaced_count), skipped=pre_skipped + post_skipped,
+                              replaced=replaced_count, backup=backup, done_keys=(*skipped_keys, *done_keys),
+                              parts=len(batches), done_parts=done_parts)
     return max(0, added - replaced_count), pre_skipped + post_skipped, replaced_count, backup
 
 

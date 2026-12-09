@@ -14,6 +14,7 @@ from duplicates import DUPLICATE_MODES
 from lyrics import LYRICS_MODES
 from native_covers import COVER_MODES
 from online_covers import COVER_REGIONS
+import space
 import system
 import theme
 from video_convert import SUBTITLE_SIZES, VIDEO_FIT_MODES, available_subtitle_fonts, subtitle_font_label
@@ -69,6 +70,7 @@ class SettingsDialog(tk.Toplevel):
                      "超过 24 位 / 48 kHz 的音源和 DSD 一律转换；选 CD 品质时，16 位 / 44.1 kHz 以上的无损音源也转成 CD 规格。")
         self._choice(body, "duplicate_mode", "重复歌曲处理", DUPLICATE_MODES,
                      "机内已有同一首歌时怎么办。选「每次询问」会在传入前列出来让你逐首决定。")
+        self._temp_row(body)
 
         self._section(body, "封面与歌词")
         self._choice(body, "cover_mode", "非正方形封面", COVER_MODES, "对之后传入和补齐的封面生效。")
@@ -128,6 +130,71 @@ class SettingsDialog(tk.Toplevel):
         if note:
             self._note(body, note, column=1)
 
+    def _temp_row(self, body):
+        """Where converted songs and covers wait until the batch is on the iPod."""
+        px = self.px
+        self.temp_label = self.temp_note = None
+        if not hasattr(self.app, "temp_dir_status"):
+            return
+        self._label(body, "临时文件夹")
+        row = tk.Frame(body, bg=theme.SURFACE)
+        row.grid(row=self.row, column=1, sticky="ew", pady=px(3))
+        row.columnconfigure(0, weight=1)
+        self.row += 1
+        self.temp_label = tk.Label(row, bg=theme.SURFACE, fg=theme.NAVY, font=(theme.FONT, 9), anchor="w")
+        self.temp_label.grid(row=0, column=0, sticky="ew", padx=px(0, 8))
+        state = ["disabled"] if self.app.busy else []
+        self.temp_change = ttk.Button(row, text="更改…", style="Tool.TButton", command=self._pick_temp)
+        self.temp_change.grid(row=0, column=1)
+        self.temp_reset = ttk.Button(row, text="恢复默认", style="Tool.TButton", command=lambda: self._set_temp(""))
+        self.temp_reset.grid(row=0, column=2, padx=px(4, 0))
+        for button in (self.temp_change, self.temp_reset):
+            button.state(state)
+        self.temp_note = tk.Label(body, bg=theme.SURFACE, fg=theme.FAINT, font=(theme.FONT, 8), anchor="w",
+                                  justify="left", wraplength=px(320))
+        self.temp_note.grid(row=self.row, column=1, sticky="w", pady=px(0, 2))
+        self.row += 1
+        self.temp_warn = tk.Label(body, bg=theme.SURFACE, fg=theme.WARN_TEXT, font=(theme.FONT, 8), anchor="w",
+                                  justify="left", wraplength=px(320))
+        self.temp_warn.grid(row=self.row, column=1, sticky="w", pady=px(0, 4))
+        self.row += 1
+        self.temp_error = ""
+
+    def _show_temp(self):
+        if self.temp_label is None:
+            return
+        folder, free, note = self.app.temp_dir_status()
+        text = str(folder).replace(str(Path.home()), "~")
+        measure = theme.measurer(self.temp_label, (theme.FONT, 9))
+        width = self.px(230)
+        shown = text
+        while len(shown) > 8 and measure(shown) > width:
+            # Keep the end of the path: the folder's own name tells it apart, not the drive.
+            shown = "…" + shown[max(2, len(shown) // 10):].lstrip("…")
+        self.temp_label.configure(text=shown)
+        text = "转换后的歌曲和封面先暂存在这里，传完就删。一次传很多首时，按这里的剩余空间自动分批。"
+        if free is not None:
+            text += f"\n所在磁盘剩余 {space.human(free)}。"
+        self.temp_note.configure(text=text)
+        warning = "\n".join(line for line in (note, self.temp_error) if line)
+        self.temp_warn.configure(text=warning)
+        if warning:
+            self.temp_warn.grid()
+        else:
+            self.temp_warn.grid_remove()
+        self.temp_reset.state(["!disabled"] if self.app.temp_dir and not self.app.busy else ["disabled"])
+
+    def _pick_temp(self):
+        folder, _, _ = self.app.temp_dir_status()
+        path = filedialog.askdirectory(parent=self, title="选择临时文件夹", initialdir=str(folder), mustexist=True)
+        if path:
+            self._set_temp(path)
+
+    def _set_temp(self, path):
+        error = self.app.set_temp_dir(path, from_dialog=True)
+        self.temp_error = error or ""
+        self._show_temp()
+
     def _settings_place(self):
         settings = getattr(self.app, "settings", None)
         if not settings:
@@ -152,6 +219,7 @@ class SettingsDialog(tk.Toplevel):
                 box.set(options.get(value, ""))
         for name, button in self.theme_buttons.items():
             button.configure(style="Picked.Tool.TButton" if name == theme.CURRENT else "Tool.TButton")
+        self._show_temp()
 
     def _pick(self, name):
         box, options = self.boxes[name]
