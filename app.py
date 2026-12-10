@@ -685,6 +685,11 @@ class App(RatingMixin):
         self.transfer_panel.set_eject_state(can_eject)
         chosen = len(self.pending) - len(self.unchecked & set(self.pending))
         allowed = writable and chosen
+        # Photos go to the iPod as soon as they are added; 传入 iPod is only for the queue, so it is hidden there.
+        if self.view == "photos":
+            self.send_button.pack_forget()
+        elif not self.send_button.winfo_manager():
+            self.send_button.pack(side="right", **({"before": self.progress} if self.progress.winfo_manager() else {}))
         self.send_button.configure(text=tr("传入 iPod  ({chosen})", chosen=chosen) if self.pending else tr("传入 iPod"),
                                    state="normal" if allowed else "disabled")
         self.new_list.configure(state="normal" if writable else "disabled")
@@ -1739,24 +1744,40 @@ class App(RatingMixin):
         if not self._confirm_unverified_write(dev):
             return
 
+        # Photos have no queue: they go to the iPod as soon as they are added, so the work shows in the transfer
+        # panel like a send, with 取消 up to the write step.
+        cancel = self._transfer_cancel = Event()
+
         def run_photo_import(report):
             failed = []
-            count = native_photos.add_photos(dev, images, BACKUPS, report, album_id=album_id, failed_out=failed)
+            try:
+                count = native_photos.add_photos(dev, images, BACKUPS, report, album_id=album_id, failed_out=failed,
+                                                 cancelled=cancel.is_set)
+            except Cancelled:
+                return None
             return count, failed
 
         def photos_done(result):
+            if result is None:
+                self.status.set(tr("已取消导入照片，设备没有改动。"))
+                self.transfer_panel.finish(tr("已取消"), tr("设备没有改动。"), ok=False)
+                return
             count, failed = result
+            self._transfer_failures = (failed, count)
             if count == 0 and failed:
-                self.status.set(tr("未能导入所选照片（共 {n} 张文件异常），未改动设备。", n=len(failed)))
-                self._show_partial_failures(failed, succeeded=0)
+                message = tr("未能导入所选照片（共 {n} 张文件异常），未改动设备。", n=len(failed))
+                self.status.set(message)
+                self.transfer_panel.finish(tr("未能传入"), message, failures=len(failed), ok=False)
                 return
             if failed:
-                self._reload_photos(tr("已传入 {count} 张照片到 iPod，另有 {n} 张因文件异常已跳过。可以安全弹出设备。", count=count, n=len(failed)))
-                self._show_partial_failures(failed, succeeded=count)
+                message = tr("已传入 {count} 张照片到 iPod，另有 {n} 张因文件异常已跳过。可以安全弹出设备。", count=count, n=len(failed))
             else:
-                self._reload_photos(tr("已传入 {count} 张照片到 iPod。可以安全弹出设备。", count=count))
+                message = tr("已传入 {count} 张照片到 iPod。可以安全弹出设备。", count=count)
+            self.transfer_panel.finish(tr("传输完成"), message, failures=len(failed), ok=not failed)
+            self._reload_photos(message)
 
-        self._work(tr("正在准备导入 {n} 张照片…", n=len(images)), run_photo_import, photos_done)
+        self._work(tr("正在准备导入 {n} 张照片…", n=len(images)), run_photo_import, photos_done,
+                   panel_title=tr("正在传入照片"))
 
     def new_photo_album(self, photo_ids=()):
         dev = self.device

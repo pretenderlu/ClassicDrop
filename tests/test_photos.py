@@ -218,14 +218,18 @@ class PhotoUITests(unittest.TestCase):
             window.update()
 
             self.assertIn("photos", ui.keys)
+            self.assertTrue(ui.send_button.winfo_manager())
             ui.view = "photos"
             ui.render()
             window.update()
             self.assertTrue(ui.photo_panel.winfo_manager())
+            # Photos go to the iPod as soon as they are added, so 传入 iPod (the queue's button) is not shown.
+            self.assertFalse(ui.send_button.winfo_manager())
 
             with patch.object(app, "BACKUPS", backups), \
                  patch.object(app.messagebox, "showerror") as show_err:
                 ui.import_photo_paths([img1, img2])
+                self.assertTrue(ui.transfer_panel.running)  # the import shows in the transfer panel
                 self.wait_until(
                     window,
                     lambda: (show_err.called or (not ui.busy and ui.photo_lib and len(ui.photo_lib.photos) == 2)),
@@ -233,6 +237,35 @@ class PhotoUITests(unittest.TestCase):
                 )
                 show_err.assert_not_called()
                 self.assertEqual(len(ui.photo_panel.cards), 2)
+                self.assertEqual(ui.transfer_panel.state, "finished")
+                self.assertIn("2 张照片", ui.transfer_panel.detail.cget("text"))
+                ui.transfer_panel.hide()
+
+                # 取消 before the write step leaves the photo library as it was.
+                real_prepare = np._prepare_rgb_and_jpeg
+
+                def prepare_then_cancel(path):
+                    ui._transfer_cancel.set()  # pressed while the first photo is being read
+                    return real_prepare(path)
+
+                with patch.object(np, "_prepare_rgb_and_jpeg", side_effect=prepare_then_cancel):
+                    ui.import_photo_paths([img1, img2])
+                    self.wait_until(window, lambda: not ui.busy, diag=lambda: f"status={ui.status.get()!r}")
+                show_err.assert_not_called()
+                self.assertEqual(len(np.load_photo_library(dev)[1].photos), 2)
+                self.assertIn("已取消", ui.transfer_panel.title.cget("text"))
+                ui.transfer_panel.hide()
+
+            ui.view = "library"
+            ui.render()
+            window.update()
+            self.assertTrue(ui.send_button.winfo_manager())  # back for the queue in the other views
+            ui.view = "photos"
+            ui.render()
+            window.update()
+
+            with patch.object(app, "BACKUPS", backups), \
+                 patch.object(app.messagebox, "showerror") as show_err:
 
                 with patch.object(app.simpledialog, "askstring", return_value="精选相册"):
                     ui.new_photo_album((ui.photo_lib.photos[0].photo_id,))

@@ -102,7 +102,7 @@ class TransferPanel(tk.Frame):
             self.cancel_button.configure(text=tr("取消"), state="normal")
         if getattr(line, "committing", False):
             self.cancel_button.configure(text=tr("正在提交"), state="disabled")
-            self.detail.configure(text=tr("正在提交曲库，这一步不能取消。"))
+            self.detail.configure(text=getattr(line, "note", None) or tr("正在提交曲库，这一步不能取消。"))
             self._indeterminate()
             self.stats.configure(text="")
             return

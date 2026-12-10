@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 import cpuarch
 import diagnostics
 import system
-from progress import counted
+from progress import check, committing, counted
 cpuarch.import_wasmtime()
 from iPodDB.library import (
     FileDependency,
@@ -417,11 +417,13 @@ def _publish_photo_files(device, backups, old_db_bytes, new_db_bytes, file_write
 
 
 def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, new_album_name=None,
-               failed_out=None):
+               failed_out=None, cancelled=None):
     """Import local image files into the iPod's native Photo Database + Thumbs + Full Resolution.
 
     When `failed_out` is a list, unreadable/invalid photos are recorded as `(path, name, reason)` and skipped
-    instead of aborting the entire batch.
+    instead of aborting the entire batch. `cancelled()` is checked before each photo and raises
+    progress.Cancelled: the photos are decoded and the thumbnails built in memory, so the iPod is untouched
+    until the write step, which is reported as committing and is not cancelled.
     """
     artwork = photo_layout(device)
     if artwork is None:
@@ -438,6 +440,7 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
     # Decode and validate all source images before locking or touching the device.
     decoded = []
     for idx, raw_path in enumerate(raw_paths, 1):
+        check(cancelled)
         p_raw = Path(raw_path)
         report(counted(tr("处理照片 {idx}/{n} · {name}", idx=idx, n=len(raw_paths), name=p_raw.name), idx, len(raw_paths)))
         try:
@@ -484,6 +487,7 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
         pending_records = []  # (photo, orig_rel, used_shard_rels)
 
         for idx, (path, rgb, jpeg, mtime) in enumerate(decoded, 1):
+            check(cancelled)
             report(counted(tr("生成照片缩略图 {idx}/{n} · {name}", idx=idx, n=len(decoded), name=path.name), idx, len(decoded)))
             shard_snapshot = {fid: (st[0], st[1], len(st[2]), st[3]) for fid, st in shards.items()}
             orig_rel = f"{PHOTO_ORIGINALS}/CD{uuid4().hex[:12].upper()}.jpg"
@@ -615,7 +619,8 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
             albums=tuple(albums),
             formats=tuple(declared_formats.values()),
         )
-        report(tr("核对并写入 iPod 照片库…"))
+        check(cancelled)
+        report(committing(tr("核对并写入 iPod 照片库…"), tr("正在写入 iPod 照片库，这一步不能取消。")))
         target = _photo_target(device, artwork)
         desired_snap = replace(lib.snapshot, photos=desired_photos)
         draft = lib.begin_draft(desired_snap)

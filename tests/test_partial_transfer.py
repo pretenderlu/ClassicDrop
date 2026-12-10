@@ -278,21 +278,28 @@ class PartialTransferFaultIsolationTests(unittest.TestCase):
                 self.assertIn("另有 1 首因源文件异常已跳过", ui.status.get())
                 self.assertEqual(len(Device.open(root).library.snapshot.tracks), 2)
 
-                # Photo mixed batch: good photo imported, bad photo reported in warning.
+                # Photo mixed batch: good photo imported, the bad one listed from the transfer panel's link.
                 with patch.object(app.messagebox, "showwarning") as warn:
                     ui.import_photo_paths([good_img, bad_img])
                     _settle(self, window, ui)
+                    warn.assert_not_called()
+                    self.assertIn("1 项未能传入", panel.failures["text"])
+                    panel.failures.event_generate("<Button-1>")
                     warn.assert_called_once()
                     self.assertIn("broken.jpg", warn.call_args.args[1])
+                    panel.done_button.invoke()
                 self.assertIn("已传入 1 张照片", ui.status.get())
                 self.assertIn("另有 1 张因文件异常已跳过", ui.status.get())
 
-                # Photo all-bad batch: error dialog shown, device untouched.
+                # Photo all-bad batch: the panel says nothing went in, the link shows why, device untouched.
                 with patch.object(app.messagebox, "showerror") as err_box:
                     ui.import_photo_paths([bad_img])
                     _settle(self, window, ui)
+                    self.assertIn("未能传入", panel.title["text"])
+                    panel.failures.event_generate("<Button-1>")
                     err_box.assert_called_once()
                     self.assertEqual(err_box.call_args.args[0], "未能传入文件")
+                    panel.done_button.invoke()
                 _, plib = native_photos.load_photo_library(Device.open(root))
                 self.assertEqual(len(plib.photos), 1)
 

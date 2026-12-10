@@ -69,9 +69,12 @@ def copied(text, step, total, done_bytes, total_bytes):
                     fraction=done_bytes / total_bytes if total_bytes else None)
 
 
-def committing(text):
-    """text for the step from which there is no going back."""
-    return Progress(text, committing=True)
+def committing(text, note=None):
+    """text for the step from which there is no going back. note is what the transfer panel says meanwhile
+    (by default that the library is being committed)."""
+    line = Progress(text, committing=True)
+    line.note = note
+    return line
 
 
 BATCH_PREFIX = "第 {part}/{parts} 批 · "
