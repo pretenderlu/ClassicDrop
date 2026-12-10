@@ -21,6 +21,7 @@ import diagnostics
 import system
 import theme
 import video_convert as vc
+from i18n import tr
 
 
 def format_clock(seconds):
@@ -64,7 +65,7 @@ def decode_audio_wav(source, dest_wav, *, start_s=0.0, duration_s=None, cancelle
             time.sleep(0.03)
         if proc.returncode:
             detail = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()[-400:]
-            raise ValueError(f"无法解码音频用于试听。\n{detail}")
+            raise ValueError(tr("无法解码音频用于试听。\n{detail}", detail=detail))
     return Path(dest_wav).is_file() and Path(dest_wav).stat().st_size > 44
 
 
@@ -103,7 +104,7 @@ class AudioPlayer:
         if system.WINDOWS and self._winmm is not None:
             err, _ = self._mci(f'open "{self._wav_path}" type waveaudio alias {self._alias}')
             if err:
-                raise OSError(f"无法打开音频播放设备（MCI {err}）。")
+                raise OSError(tr("无法打开音频播放设备（MCI {err}）。", err=err))
             self._mci(f"set {self._alias} time format milliseconds")
             err, raw_len = self._mci(f"status {self._alias} length")
             self._duration_ms = int(raw_len) if not err and raw_len.isdigit() else int(duration_ms or 0)
@@ -441,7 +442,7 @@ class ChunkedPlayback:
             if job["total"] and not self.total_ms:
                 self.total_ms = int(job["total"] * 1000)
             if job["error"] or job["length"] <= 0:
-                self.error = job["error"] or "无法解码音频用于试听。"
+                self.error = job["error"] or tr("无法解码音频用于试听。")
                 return
             last = job["length"] < job.get("want", self.chunk_s) - 0.25
             if self.total_ms:
@@ -582,7 +583,7 @@ class VideoPreviewDialog(tk.Toplevel):
         self.editable = on_apply is not None or on_set_cover is not None
         self.on_apply = on_apply
         self.on_set_cover = on_set_cover
-        prefix = "视频构图与预转码" if self.editable else "视频试看"
+        prefix = tr("视频构图与预转码") if self.editable else tr("视频试看")
         self.title(f"{prefix} · {title or Path(path).name}")
         self.px = theme.scaler(parent)
         self.previous_grab = parent.grab_current()
@@ -690,31 +691,31 @@ class VideoPreviewDialog(tk.Toplevel):
 
             row1 = tk.Frame(bar, bg=theme.BAR)
             row1.grid(row=0, sticky="ew")
-            self.view_screen_btn = ttk.Button(row1, text="实机模拟", command=lambda: self.set_view_mode("screen"))
+            self.view_screen_btn = ttk.Button(row1, text=tr("实机模拟"), command=lambda: self.set_view_mode("screen"))
             self.view_screen_btn.pack(side="left", padx=px(0, 4))
-            self.view_crop_btn = ttk.Button(row1, text="原片取景框", command=lambda: self.set_view_mode("crop"))
+            self.view_crop_btn = ttk.Button(row1, text=tr("原片取景框"), command=lambda: self.set_view_mode("crop"))
             self.view_crop_btn.pack(side="left", padx=px(0, 4))
-            self.view_output_btn = ttk.Button(row1, text="成片验收", command=lambda: self.set_view_mode("output"))
+            self.view_output_btn = ttk.Button(row1, text=tr("成片验收"), command=lambda: self.set_view_mode("output"))
             self.view_output_btn.pack(side="left", padx=px(0, 12))
 
-            self.fit_btn = ttk.Button(row1, text="完整留黑边", command=lambda: self.set_fit_mode("fit"))
+            self.fit_btn = ttk.Button(row1, text=tr("完整留黑边"), command=lambda: self.set_fit_mode("fit"))
             self.fit_btn.pack(side="left", padx=px(0, 4))
-            self.fill_btn = ttk.Button(row1, text="裁切铺满", command=lambda: self.set_fit_mode("fill"))
+            self.fill_btn = ttk.Button(row1, text=tr("裁切铺满"), command=lambda: self.set_fit_mode("fill"))
             self.fill_btn.pack(side="left", padx=px(0, 10))
 
-            self.auto_trim_btn = ttk.Button(row1, text="自动去黑边", command=self.toggle_auto_trim)
+            self.auto_trim_btn = ttk.Button(row1, text=tr("自动去黑边"), command=self.toggle_auto_trim)
             self.auto_trim_btn.pack(side="left", padx=px(0, 4))
-            self.reset_btn = ttk.Button(row1, text="重置", width=5, command=self.reset_framing)
+            self.reset_btn = ttk.Button(row1, text=tr("重置"), width=5, command=self.reset_framing)
             self.reset_btn.pack(side="right")
 
             row2 = tk.Frame(bar, bg=theme.BAR)
             row2.grid(row=1, sticky="ew", pady=px(6, 0))
             row2.columnconfigure(3, weight=1)
-            self.rot_left_btn = ttk.Button(row2, text="↺ 左转", width=6, command=lambda: self.rotate_by(-90))
+            self.rot_left_btn = ttk.Button(row2, text=tr("↺ 左转"), width=6, command=lambda: self.rotate_by(-90))
             self.rot_left_btn.grid(row=0, column=0, padx=px(0, 4))
-            self.rot_right_btn = ttk.Button(row2, text="↻ 右转", width=6, command=lambda: self.rotate_by(90))
+            self.rot_right_btn = ttk.Button(row2, text=tr("↻ 右转"), width=6, command=lambda: self.rotate_by(90))
             self.rot_right_btn.grid(row=0, column=1, padx=px(0, 12))
-            tk.Label(row2, text="缩放", bg=theme.BAR, fg=theme.MUTED, font=(theme.FONT, 9)).grid(
+            tk.Label(row2, text=tr("缩放"), bg=theme.BAR, fg=theme.MUTED, font=(theme.FONT, 9)).grid(
                 row=0, column=2, padx=px(0, 6))
             self.zoom_var = tk.DoubleVar(self, self.framing.zoom)
             self.zoom_scale = ttk.Scale(
@@ -725,10 +726,10 @@ class VideoPreviewDialog(tk.Toplevel):
             self.zoom_scale.grid(row=0, column=3, sticky="ew")
             self.zoom_lbl = tk.Label(row2, text="100%", width=5, bg=theme.BAR, fg=theme.NAVY, font=(theme.FONT, 9))
             self.zoom_lbl.grid(row=0, column=4, padx=px(6, 6))
-            self.center_btn = ttk.Button(row2, text="居中", width=5, command=self.center_pan)
+            self.center_btn = ttk.Button(row2, text=tr("居中"), width=5, command=self.center_pan)
             self.center_btn.grid(row=0, column=5, padx=px(0, 8))
             if self.on_set_cover is not None:
-                self.cover_btn = ttk.Button(row2, text="设为封面", command=self.capture_as_cover)
+                self.cover_btn = ttk.Button(row2, text=tr("设为封面"), command=self.capture_as_cover)
                 self.cover_btn.grid(row=0, column=6)
             else:
                 self.cover_btn = None
@@ -740,7 +741,7 @@ class VideoPreviewDialog(tk.Toplevel):
             self.ready_lbl = tk.Label(self.ready_banner, text="", bg=theme.OK_FILL, fg=theme.OK_TEXT,
                                       anchor="w", font=(theme.FONT, 9, "bold"))
             self.ready_lbl.grid(row=0, column=0, sticky="ew")
-            self.back_edit_btn = ttk.Button(self.ready_banner, text="继续调整构图",
+            self.back_edit_btn = ttk.Button(self.ready_banner, text=tr("继续调整构图"),
                                             command=lambda: self.set_view_mode("crop"))
             self.back_edit_btn.grid(row=0, column=1, padx=px(8, 0))
             self.ready_banner.grid_remove()
@@ -764,10 +765,10 @@ class VideoPreviewDialog(tk.Toplevel):
         self.transcode_bar = tk.Frame(self, bg=theme.SIDE, padx=px(14), pady=px(8))
         self.transcode_bar.grid(row=stage_row + 1, sticky="ew")
         self.transcode_bar.columnconfigure(0, weight=1)
-        self.transcode_lbl = tk.Label(self.transcode_bar, text="正在准备转码…", bg=theme.SIDE, fg=theme.NAVY,
+        self.transcode_lbl = tk.Label(self.transcode_bar, text=tr("正在准备转码…"), bg=theme.SIDE, fg=theme.NAVY,
                                       anchor="w", font=(theme.FONT, 9))
         self.transcode_lbl.grid(row=0, column=0, sticky="ew", padx=px(0, 10))
-        self.transcode_cancel_btn = ttk.Button(self.transcode_bar, text="取消转码", command=self.cancel_transcode)
+        self.transcode_cancel_btn = ttk.Button(self.transcode_bar, text=tr("取消转码"), command=self.cancel_transcode)
         self.transcode_cancel_btn.grid(row=0, column=1, rowspan=2, sticky="e")
         self.transcode_prog = ttk.Progressbar(self.transcode_bar, mode="determinate", maximum=100)
         self.transcode_prog.grid(row=1, column=0, sticky="ew", padx=px(0, 10), pady=px(5, 0))
@@ -776,7 +777,7 @@ class VideoPreviewDialog(tk.Toplevel):
         ctrl = tk.Frame(self, bg=theme.BAR, padx=px(14), pady=px(10))
         ctrl.grid(row=stage_row + 2, sticky="ew")
         ctrl.columnconfigure(1, weight=1)
-        self.play_btn = ttk.Button(ctrl, text="▶ 播放", width=8, command=self.toggle_play)
+        self.play_btn = ttk.Button(ctrl, text=tr("▶ 播放"), width=8, command=self.toggle_play)
         self.play_btn.grid(row=0, column=0, padx=px(0, 10))
         self.pos_var = tk.DoubleVar(self, 0.0)
         self.slider = ttk.Scale(ctrl, from_=0.0, to=max(0.1, self.duration), variable=self.pos_var,
@@ -797,10 +798,10 @@ class VideoPreviewDialog(tk.Toplevel):
         if self.on_apply is not None:
             btns = tk.Frame(foot, bg=theme.BAR)
             btns.grid(row=0, column=1, sticky="e")
-            ttk.Button(btns, text="取消", command=self.close).pack(side="left", padx=px(0, 6))
-            self.save_only_btn = ttk.Button(btns, text="仅保存构图", command=self._on_secondary_action)
+            ttk.Button(btns, text=tr("取消"), command=self.close).pack(side="left", padx=px(0, 6))
+            self.save_only_btn = ttk.Button(btns, text=tr("仅保存构图"), command=self._on_secondary_action)
             self.save_only_btn.pack(side="left", padx=px(0, 6))
-            self.primary_btn = ttk.Button(btns, text="开始转码成片", style="Accent.TButton",
+            self.primary_btn = ttk.Button(btns, text=tr("开始转码成片"), style="Accent.TButton",
                                           command=self._on_primary_action)
             self.primary_btn.pack(side="left")
             # Alias for tests/callers inspecting the primary action button.
@@ -821,14 +822,14 @@ class VideoPreviewDialog(tk.Toplevel):
     def _default_status(self):
         if self.view_mode == "output" and self.preconverted is not None:
             pre = self.preconverted
-            sub_note = " · 含烧录字幕" if pre.has_subtitles else ""
-            return f"实机成片 · {pre.width}×{pre.height} M4V · {format_size(pre.size_bytes)}{sub_note}"
+            sub_note = tr(" · 含烧录字幕") if pre.has_subtitles else ""
+            return tr("实机成片 · {width}×{height} M4V · {value}{sub_note}", width=pre.width, height=pre.height, value=format_size(pre.size_bytes), sub_note=sub_note)
         base = f"{self.screen_w}×{self.screen_h} · {self.framing.summary()}"
         if self.subtitle_path is not None:
-            base += " · 含外挂字幕"
+            base += tr(" · 含外挂字幕")
         if self.editable:
-            return base + " · 拖动移焦点 / 滚轮缩放"
-        return "iPod 屏幕 " + base
+            return base + tr(" · 拖动移焦点 / 滚轮缩放")
+        return tr("iPod 屏幕 ") + base
 
     def _sync_toolbar(self):
         if not self.editable:
@@ -857,7 +858,7 @@ class VideoPreviewDialog(tk.Toplevel):
         )
         if not self._trim_busy:
             self.auto_trim_btn.configure(
-                text="清除黑边" if self.framing.trim is not None else "自动去黑边",
+                text=tr("清除黑边") if self.framing.trim is not None else tr("自动去黑边"),
                 state="disabled" if busy else "normal",
             )
         self.rot_left_btn.configure(state="disabled" if busy else "normal")
@@ -881,9 +882,9 @@ class VideoPreviewDialog(tk.Toplevel):
         if self.ready_banner is not None:
             if has_out and not busy:
                 pre = self.preconverted
-                sub_note = " · 含烧录字幕" if pre.has_subtitles else ""
+                sub_note = tr(" · 含烧录字幕") if pre.has_subtitles else ""
                 self.ready_lbl.configure(
-                    text=f"✓ 实机成片已就绪 · {pre.width}×{pre.height} M4V · {format_size(pre.size_bytes)}{sub_note} · 验收无误后请点「确认用于导入」",
+                    text=tr("✓ 实机成片已就绪 · {width}×{height} M4V · {value}{sub_note} · 验收无误后请点「确认用于导入」", width=pre.width, height=pre.height, value=format_size(pre.size_bytes), sub_note=sub_note),
                 )
                 self.ready_banner.grid()
             else:
@@ -891,14 +892,14 @@ class VideoPreviewDialog(tk.Toplevel):
 
         if self.primary_btn is not None and self.save_only_btn is not None:
             if busy:
-                self.save_only_btn.configure(text="仅保存构图", state="disabled")
-                self.primary_btn.configure(text="正在转码…", state="disabled")
+                self.save_only_btn.configure(text=tr("仅保存构图"), state="disabled")
+                self.primary_btn.configure(text=tr("正在转码…"), state="disabled")
             elif has_out:
-                self.save_only_btn.configure(text="重新转码", state="normal")
-                self.primary_btn.configure(text="确认用于导入", state="normal")
+                self.save_only_btn.configure(text=tr("重新转码"), state="normal")
+                self.primary_btn.configure(text=tr("确认用于导入"), state="normal")
             else:
-                self.save_only_btn.configure(text="仅保存构图", state="normal")
-                self.primary_btn.configure(text="开始转码成片", state="normal")
+                self.save_only_btn.configure(text=tr("仅保存构图"), state="normal")
+                self.primary_btn.configure(text=tr("开始转码成片"), state="normal")
 
     def _invalidate_preconverted(self):
         old = self.preconverted
@@ -999,7 +1000,7 @@ class VideoPreviewDialog(tk.Toplevel):
     def reset_framing(self):
         if self.transcoding:
             return
-        self._update_framing(vc.DEFAULT_VIDEO_FRAMING, status_msg="已重置为默认画面设置。")
+        self._update_framing(vc.DEFAULT_VIDEO_FRAMING, status_msg=tr("已重置为默认画面设置。"))
 
     def _on_zoom_slide(self, value):
         if self._syncing_zoom or self.transcoding:
@@ -1042,14 +1043,14 @@ class VideoPreviewDialog(tk.Toplevel):
             self._update_framing(vc.VideoFraming(
                 fit=self.framing.fit, zoom=self.framing.zoom, pan_x=0.0, pan_y=0.0,
                 rotate=self.framing.rotate, trim=None,
-            ), status_msg="已恢复原始边缘。")
+            ), status_msg=tr("已恢复原始边缘。"))
             return
         self._trim_busy = True
         self._trim_gen += 1
         gen = self._trim_gen
         rot = self.framing.rotate
-        self.auto_trim_btn.configure(text="检测中…", state="disabled")
-        self.status_lbl.configure(text="正在采样检测视频自带黑边…")
+        self.auto_trim_btn.configure(text=tr("检测中…"), state="disabled")
+        self.status_lbl.configure(text=tr("正在采样检测视频自带黑边…"))
         path, dur, msgs, cancel = self.path, self.duration, self.messages, self.decode_cancel
 
         def worker():
@@ -1072,10 +1073,10 @@ class VideoPreviewDialog(tk.Toplevel):
                                          and abs(self._source_frame_ts - ts) < 0.08) else vc.extract_source_frame(self.path, ts)
             jpeg = vc.render_framed_cover_jpeg(src, self.profile, self.framing)
         except Exception as exc:
-            self.status_lbl.configure(text=f"截取封面失败：{exc}")
+            self.status_lbl.configure(text=tr("截取封面失败：{exc}", exc=exc))
             return
         self.on_set_cover(jpeg, ts)
-        self.status_lbl.configure(text=f"已将 {format_clock(ts)} 画面设为视频封面。")
+        self.status_lbl.configure(text=tr("已将 {value} 画面设为视频封面。", value=format_clock(ts)))
 
     def _on_primary_action(self):
         if self.transcoding:
@@ -1104,11 +1105,11 @@ class VideoPreviewDialog(tk.Toplevel):
         self._transcode_gen += 1
         gen = self._transcode_gen
         self.transcode_prog["value"] = 0
-        self.transcode_lbl.configure(text="正在初始化视频编码器，请稍候…")
-        self.transcode_cancel_btn.configure(state="normal", text="取消转码")
+        self.transcode_lbl.configure(text=tr("正在初始化视频编码器，请稍候…"))
+        self.transcode_cancel_btn.configure(state="normal", text=tr("取消转码"))
         self.transcode_bar.grid()
         self._sync_toolbar()
-        self.status_lbl.configure(text="正在预览窗口内转码生成 iPod 实机成片…")
+        self.status_lbl.configure(text=tr("正在预览窗口内转码生成 iPod 实机成片…"))
 
         src, profile, framing = self.path, self.profile, self.framing
         sub_path, sub_font, sub_size = self.subtitle_path, self.subtitle_font, self.subtitle_size
@@ -1146,8 +1147,8 @@ class VideoPreviewDialog(tk.Toplevel):
         if not self.transcoding:
             return
         self._transcode_cancel.set()
-        self.transcode_cancel_btn.configure(state="disabled", text="正在取消…")
-        self.transcode_lbl.configure(text="正在中止转码并清理半成品…")
+        self.transcode_cancel_btn.configure(state="disabled", text=tr("正在取消…"))
+        self.transcode_lbl.configure(text=tr("正在中止转码并清理半成品…"))
 
     def confirm_apply(self, *, keep_preconverted=True):
         chosen_framing = self.framing
@@ -1235,7 +1236,7 @@ class VideoPreviewDialog(tk.Toplevel):
         gen = self._audio_gen
         wav_path = Path(self._audio_temp_dir.name) / (f"out_{gen}.wav" if is_out else "src.wav")
         if self.autoplay_on_audio:
-            self.status_lbl.configure(text="正在准备成片音轨…" if is_out else "正在准备试看音轨…")
+            self.status_lbl.configure(text=tr("正在准备成片音轨…") if is_out else tr("正在准备试看音轨…"))
         closing, own, msgs = self.decode_cancel, Event(), self.messages
 
         def cancelled():
@@ -1348,8 +1349,8 @@ class VideoPreviewDialog(tk.Toplevel):
             except Exception:
                 pass
         self.playing = True
-        self.play_btn.configure(text="⏸ 暂停")
-        self.status_lbl.configure(text=f"正在试看 · {self._default_status()}")
+        self.play_btn.configure(text=tr("⏸ 暂停"))
+        self.status_lbl.configure(text=tr("正在试看 · {value}", value=self._default_status()))
 
     def pause_playback(self):
         if not self.playing:
@@ -1358,7 +1359,7 @@ class VideoPreviewDialog(tk.Toplevel):
         self.playing = False
         self._stop_stream()
         self.audio.pause()
-        self.play_btn.configure(text="▶ 播放")
+        self.play_btn.configure(text=tr("▶ 播放"))
         if self.editable:
             self._load_static_frame(self.current_pos)
 
@@ -1424,7 +1425,7 @@ class VideoPreviewDialog(tk.Toplevel):
                 elif kind == "audio_fail":
                     gen, _err = data
                     if gen == self._audio_gen and self.autoplay_on_audio and not self.transcoding:
-                        self.status_lbl.configure(text="音频不可用，已切换为静音试看。")
+                        self.status_lbl.configure(text=tr("音频不可用，已切换为静音试看。"))
                         self.start_playback(self.current_pos)
                 elif kind == "trim_done":
                     gen, rot, trim = data
@@ -1436,24 +1437,24 @@ class VideoPreviewDialog(tk.Toplevel):
                         continue
                     if trim is None:
                         self._sync_toolbar()
-                        self.status_lbl.configure(text="未检测到明显片源黑边。")
+                        self.status_lbl.configure(text=tr("未检测到明显片源黑边。"))
                     else:
                         self._update_framing(vc.VideoFraming(
                             fit=self.framing.fit, zoom=self.framing.zoom, pan_x=0.0, pan_y=0.0,
                             rotate=self.framing.rotate, trim=trim,
-                        ), status_msg="已自动去除片源自带黑边。")
+                        ), status_msg=tr("已自动去除片源自带黑边。"))
                 elif kind == "transcode_progress":
                     gen, info = data
                     if gen != self._transcode_gen or not self.transcoding:
                         continue
                     pct = info["pct"]
                     self.transcode_prog["value"] = pct
-                    parts = [f"正在转码实机成片 {pct}%"]
+                    parts = [tr("正在转码实机成片 {pct}%", pct=pct)]
                     if info["speed"] > 0.05:
-                        parts.append(f"速率 {info['speed']:.1f}x")
-                    parts.append(f"已用 {format_clock(info['elapsed'])}")
+                        parts.append(tr("速率 {value:.1f}x", value=info['speed']))
+                    parts.append(tr("已用 {value}", value=format_clock(info['elapsed'])))
                     if info["eta_s"] is not None:
-                        parts.append(f"预计剩余 {format_clock(info['eta_s'])}")
+                        parts.append(tr("预计剩余 {value}", value=format_clock(info['eta_s'])))
                     if info["bytes"] > 0:
                         parts.append(format_size(info["bytes"]))
                     self.transcode_lbl.configure(text=" · ".join(parts))
@@ -1481,7 +1482,7 @@ class VideoPreviewDialog(tk.Toplevel):
                     self.transcoding = False
                     self.transcode_bar.grid_remove()
                     self._sync_toolbar()
-                    self.status_lbl.configure(text="已取消转码，可继续调整画面设置。")
+                    self.status_lbl.configure(text=tr("已取消转码，可继续调整画面设置。"))
                 elif kind == "transcode_error":
                     gen, err = data
                     if gen != self._transcode_gen:
@@ -1489,8 +1490,8 @@ class VideoPreviewDialog(tk.Toplevel):
                     self.transcoding = False
                     self.transcode_bar.grid_remove()
                     self._sync_toolbar()
-                    self.status_lbl.configure(text="视频转码失败，请检查源文件。")
-                    messagebox.showerror("视频转码失败", err, parent=self)
+                    self.status_lbl.configure(text=tr("视频转码失败，请检查源文件。"))
+                    messagebox.showerror(tr("视频转码失败"), err, parent=self)
         except Empty:
             pass
 
@@ -1522,8 +1523,8 @@ class VideoPreviewDialog(tk.Toplevel):
                     self.playing = False
                     self._stop_stream()
                     self.audio.stop(keep_temp=True)
-                    self.play_btn.configure(text="▶ 重播")
-                    self.status_lbl.configure(text="试看结束。")
+                    self.play_btn.configure(text=tr("▶ 重播"))
+                    self.status_lbl.configure(text=tr("试看结束。"))
 
         if self.winfo_exists():
             self.timer = self.after(33, self._tick)

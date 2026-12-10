@@ -2,6 +2,7 @@
 # Third-party files and the licence text are stored byte for byte.
 vendor/** -text
 LICENSE -text
+installer/ChineseSimplified.isl -text
 *.ico binary
 *.mp3 binary
 *.m4a binary

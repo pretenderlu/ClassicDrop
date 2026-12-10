@@ -46,6 +46,14 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 RestartApplications=no
+; English, or Chinese when Windows is in Chinese (Inno matches the primary language, so Traditional Chinese too).
+ShowLanguageDialog=no
+LanguageDetectionMethod=uilanguage
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+; Not bundled with Inno Setup 6: the translation from issrc tag is-6_7_4, Files/Languages/Unofficial.
+Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -55,11 +63,11 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 Type: filesandordirs; Name: "{app}\_internal"
 
 [Tasks]
-Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务:"
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Icons]
 Name: "{autoprograms}\ClassicDrop"; Filename: "{app}\ClassicDrop.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\ClassicDrop"; Filename: "{app}\ClassicDrop.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\ClassicDrop.exe"; Description: "启动 ClassicDrop"; Flags: postinstall nowait
+Filename: "{app}\ClassicDrop.exe"; Description: "{cm:LaunchProgram,ClassicDrop}"; Flags: postinstall nowait

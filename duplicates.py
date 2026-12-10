@@ -14,6 +14,7 @@ from library import (MUSIC, editable_playlist, fingerprint, inside, is_audiobook
                      listening)
 import theme
 from progress import counted
+from i18n import tr
 
 DUPLICATE_MODES = {
     "ask": "每次询问（默认）",
@@ -28,7 +29,6 @@ ITEM_ACTIONS = {
     "replace": "替换原曲",
     "keep_both": "保留两份",
 }
-_ACTION_BY_LABEL = {label: key for key, label in ITEM_ACTIONS.items()}
 
 REASON_LABELS = {
     "exact": "完全相同文件",
@@ -86,7 +86,7 @@ def format_track_spec(track):
     """Readable summary of an existing iPod track's format, bitrate and file size."""
     fmt = (getattr(track.metadata, "file_format", "") or "").lower()
     if "lossless" in fmt or "alac" in fmt:
-        codec = "ALAC 无损"
+        codec = tr("ALAC 无损")
     elif "mpeg" in fmt or "mp3" in fmt:
         codec = "MP3"
     elif "aac" in fmt:
@@ -94,13 +94,13 @@ def format_track_spec(track):
     elif "wav" in fmt:
         codec = "WAV"
     elif "video" in fmt or is_video(track):
-        codec = "M4V 视频"
+        codec = tr("M4V 视频")
     else:
         ext = Path(getattr(track.metadata, "location", "") or "").suffix.lstrip(".").upper()
-        codec = ext or "音频"
+        codec = ext or tr("音频")
     parts = [codec]
     kbps = getattr(track, "bitrate_kbps", 0) or 0
-    if kbps and codec not in ("ALAC 无损", "WAV", "M4V 视频"):
+    if kbps and codec not in (tr("ALAC 无损"), "WAV", tr("M4V 视频")):
         parts.append(f"{kbps} kbps")
     size = _fmt_size(getattr(track, "size_bytes", 0))
     if size:
@@ -111,8 +111,8 @@ def format_track_spec(track):
 def format_song_spec(song):
     """Readable summary of an incoming ImportSong's source format, transfer mode and file size."""
     ext = song.path.suffix.lstrip(".").upper() if getattr(song, "path", None) else ""
-    mode_label = LABELS.get(song.mode, song.mode)
-    parts = [f"{ext} → {mode_label}" if ext and song.mode not in ("copy", "video-copy") else (f"{ext}（{mode_label}）" if ext else mode_label)]
+    mode_label = tr(LABELS.get(song.mode, song.mode))
+    parts = [f"{ext} → {mode_label}" if ext and song.mode not in ("copy", "video-copy") else (tr("{ext}（{mode_label}）", ext=ext, mode_label=mode_label) if ext else mode_label)]
     if getattr(song, "cue", None) is None and getattr(song, "path", None):
         try:
             size = _fmt_size(song.path.stat().st_size)
@@ -168,7 +168,7 @@ def find_duplicates(device, reviewed, report=None):
 
     for idx, song in enumerate(songs, 1):
         if report and idx % 20 == 1 and len(songs) > 20:
-            report(counted(f"正在检查重复项 {idx}/{len(songs)}…", idx, len(songs)))
+            report(counted(tr("正在检查重复项 {idx}/{n}…", idx=idx, n=len(songs)), idx, len(songs)))
         matched_track = None
         reason = None
 
@@ -239,7 +239,7 @@ class DuplicateResolutionDialog(tk.Toplevel):
     def __init__(self, parent, *, matches, on_close, default_action="skip"):
         super().__init__(parent)
         self.withdraw()
-        self.title("发现重复曲目")
+        self.title(tr("发现重复曲目"))
         self.px = theme.scaler(parent)
         self.previous_grab = parent.grab_current()
         if parent.winfo_viewable():
@@ -275,14 +275,15 @@ class DuplicateResolutionDialog(tk.Toplevel):
         all_vid = self.matches and all(getattr(m.song, "is_video", False) for m in self.matches)
         all_pod = self.matches and all(getattr(m.song, "is_podcast", False) and not getattr(m.song, "is_video", False) for m in self.matches)
         all_book = self.matches and all(getattr(m.song, "is_audiobook", False) for m in self.matches)
-        unit = "部视频" if all_vid else "期播客" if all_pod else "条有声书" if all_book else "首歌曲"
+        count = len(self.matches)
+        unit = tr("部视频" if all_vid else "期播客" if all_pod else "条有声书" if all_book else "首歌曲", n=count)
 
         top = tk.Frame(self, bg=theme.BAR, padx=px(16), pady=px(10))
         top.grid(row=0, sticky="ew")
         top.columnconfigure(0, weight=1)
-        tk.Label(top, text=f"设备上已有 {len(self.matches)} {unit}与本次导入重复",
+        tk.Label(top, text=tr("设备上已有 {n} {unit}与本次导入重复", n=count, unit=unit),
                  bg=theme.BAR, fg=theme.NAVY, font=(theme.FONT, 11, "bold"), anchor="w").grid(row=0, column=0, sticky="w")
-        tk.Label(top, text="可用左侧复选框勾选多首进行批量设置，或在每行右侧单独选择（替换原曲自动保留原歌单与星级）。",
+        tk.Label(top, text=tr("可用左侧复选框勾选多首进行批量设置，或在每行右侧单独选择（替换原曲自动保留原歌单与星级）。"),
                  bg=theme.BAR, fg=theme.MUTED, font=(theme.FONT, 9), anchor="w").grid(row=1, column=0, sticky="w", pady=px(2, 8))
 
         bar = tk.Frame(top, bg=theme.BAR)
@@ -290,24 +291,24 @@ class DuplicateResolutionDialog(tk.Toplevel):
         bar.columnconfigure(1, weight=1)
         sel_btns = tk.Frame(bar, bg=theme.BAR)
         sel_btns.grid(row=0, column=0, sticky="w")
-        self.btn_select_all = ttk.Button(sel_btns, text="全选", style="Tool.TButton", command=lambda: self.check_all(True))
+        self.btn_select_all = ttk.Button(sel_btns, text=tr("全选"), style="Tool.TButton", command=lambda: self.check_all(True))
         self.btn_select_all.pack(side="left", padx=px(0, 4))
-        self.btn_clear_all = ttk.Button(sel_btns, text="全不选", style="Tool.TButton", command=lambda: self.check_all(False))
+        self.btn_clear_all = ttk.Button(sel_btns, text=tr("全不选"), style="Tool.TButton", command=lambda: self.check_all(False))
         self.btn_clear_all.pack(side="left", padx=px(0, 4))
-        self.btn_invert = ttk.Button(sel_btns, text="反选", style="Tool.TButton", command=self.invert_checks)
+        self.btn_invert = ttk.Button(sel_btns, text=tr("反选"), style="Tool.TButton", command=self.invert_checks)
         self.btn_invert.pack(side="left", padx=px(0, 8))
         tk.Label(sel_btns, textvariable=self.checked_var, bg=theme.BAR, fg=theme.MUTED,
                  font=(theme.FONT, 9)).pack(side="left")
 
         batch_btns = tk.Frame(bar, bg=theme.BAR)
         batch_btns.grid(row=0, column=2, sticky="e")
-        tk.Label(batch_btns, text="已勾选设为：", bg=theme.BAR, fg=theme.MUTED,
+        tk.Label(batch_btns, text=tr("已勾选设为："), bg=theme.BAR, fg=theme.MUTED,
                  font=(theme.FONT, 9)).pack(side="left", padx=px(0, 4))
-        self.btn_all_skip = ttk.Button(batch_btns, text="跳过", command=lambda: self.set_selected("skip"))
+        self.btn_all_skip = ttk.Button(batch_btns, text=tr("跳过"), command=lambda: self.set_selected("skip"))
         self.btn_all_skip.pack(side="left", padx=px(0, 5))
-        self.btn_all_replace = ttk.Button(batch_btns, text="替换原曲", command=lambda: self.set_selected("replace"))
+        self.btn_all_replace = ttk.Button(batch_btns, text=tr("替换原曲"), command=lambda: self.set_selected("replace"))
         self.btn_all_replace.pack(side="left", padx=px(0, 5))
-        self.btn_all_keep = ttk.Button(batch_btns, text="保留两份", command=lambda: self.set_selected("keep_both"))
+        self.btn_all_keep = ttk.Button(batch_btns, text=tr("保留两份"), command=lambda: self.set_selected("keep_both"))
         self.btn_all_keep.pack(side="left")
 
         body = tk.Frame(self, bg=theme.SURFACE, padx=px(12), pady=px(10))
@@ -326,8 +327,8 @@ class DuplicateResolutionDialog(tk.Toplevel):
         self.list_canvas.bind("<Configure>", lambda e: self.list_canvas.itemconfigure(self._window_id, width=e.width))
         _bind_mousewheel(self.list_canvas, self.list_canvas)
 
-        action_labels = list(ITEM_ACTIONS.values())
-        default_label = ITEM_ACTIONS[self.default_action]
+        action_labels = [tr(v) for v in ITEM_ACTIONS.values()]
+        default_label = tr(ITEM_ACTIONS[self.default_action])
         for idx, m in enumerate(self.matches):
             card = tk.Frame(self.rows_frame, bg=theme.SURFACE, padx=px(12), pady=px(8),
                             highlightthickness=1, highlightbackground=theme.LINE)
@@ -341,7 +342,7 @@ class DuplicateResolutionDialog(tk.Toplevel):
 
             head = tk.Frame(card, bg=theme.SURFACE)
             head.grid(row=0, column=1, sticky="ew")
-            title_text = m.song.title or m.existing.title or "未命名"
+            title_text = m.song.title or m.existing.title or tr("未命名")
             artist_text = m.song.artist or m.existing.artist
             heading = f"{title_text} — {artist_text}" if artist_text else title_text
             lbl_title = tk.Label(head, text=heading, bg=theme.SURFACE, fg=theme.NAVY,
@@ -349,30 +350,30 @@ class DuplicateResolutionDialog(tk.Toplevel):
             lbl_title.pack(side="left")
             badge_bg = theme.WARN_FILL if m.reason == "exact" else theme.SIDE
             badge_fg = theme.WARN_TEXT if m.reason == "exact" else theme.MUTED
-            lbl_badge = tk.Label(head, text=REASON_LABELS.get(m.reason, m.reason),
+            lbl_badge = tk.Label(head, text=tr(REASON_LABELS.get(m.reason, m.reason)),
                                  bg=badge_bg, fg=badge_fg, font=(theme.FONT, 8), padx=px(6), pady=px(1))
             lbl_badge.pack(side="left", padx=px(8, 0))
 
             dev_parts = []
             if m.existing.album:
-                dev_parts.append(f"专辑《{m.existing.album}》")
+                dev_parts.append(tr("专辑《{album}》", album=m.existing.album))
             dev_parts.append(format_track_spec(m.existing))
             if m.existing_rating:
                 stars = "★" * (m.existing_rating // 20)
                 if stars:
                     dev_parts.append(stars)
             if m.existing_playlists:
-                shown_pls = "、".join(m.existing_playlists[:2]) + (" 等" if len(m.existing_playlists) > 2 else "")
-                dev_parts.append(f"歌单「{shown_pls}」")
-            lbl_old = tk.Label(card, text="机内已有：" + " · ".join(dev_parts),
+                shown_pls = tr("、").join(m.existing_playlists[:2]) + (tr(" 等") if len(m.existing_playlists) > 2 else "")
+                dev_parts.append(tr("歌单「{shown_pls}」", shown_pls=shown_pls))
+            lbl_old = tk.Label(card, text=tr("机内已有：") + " · ".join(dev_parts),
                                bg=theme.SURFACE, fg=theme.MUTED, font=(theme.FONT, 9), anchor="w")
             lbl_old.grid(row=1, column=1, sticky="ew", pady=px(3, 0))
 
             new_parts = []
             if m.song.album:
-                new_parts.append(f"专辑《{m.song.album}》")
+                new_parts.append(tr("专辑《{album}》", album=m.song.album))
             new_parts.append(format_song_spec(m.song))
-            lbl_new = tk.Label(card, text="本次传入：" + " · ".join(new_parts),
+            lbl_new = tk.Label(card, text=tr("本次传入：") + " · ".join(new_parts),
                                bg=theme.SURFACE, fg=theme.BLUE, font=(theme.FONT, 9), anchor="w")
             lbl_new.grid(row=2, column=1, sticky="ew", pady=px(1, 0))
 
@@ -395,15 +396,15 @@ class DuplicateResolutionDialog(tk.Toplevel):
         tk.Label(left, textvariable=self.summary_var, bg=theme.BAR, fg=theme.NAVY,
                  font=(theme.FONT, 9)).pack(anchor="w")
         self.remember_check = ttk.Checkbutton(
-            left, text="记住此选择作为默认策略（可在「工具与备份 → 重复歌曲处理」改回）",
+            left, text=tr("记住此选择作为默认策略（可在「工具与备份 → 设置… → 重复歌曲处理」改回）"),
             variable=self.remember_var,
         )
         self.remember_check.pack(anchor="w", pady=px(3, 0))
 
         btns = tk.Frame(foot, bg=theme.BAR)
         btns.grid(row=0, column=1, sticky="e")
-        ttk.Button(btns, text="取消传输", command=self.cancel).pack(side="left", padx=px(0, 6))
-        self.confirm_button = ttk.Button(btns, text="确认继续", style="Accent.TButton", command=self.confirm)
+        ttk.Button(btns, text=tr("取消传输"), command=self.cancel).pack(side="left", padx=px(0, 6))
+        self.confirm_button = ttk.Button(btns, text=tr("确认继续"), style="Accent.TButton", command=self.confirm)
         self.confirm_button.pack(side="left")
 
     def check_all(self, value):
@@ -419,7 +420,7 @@ class DuplicateResolutionDialog(tk.Toplevel):
     def set_selected(self, action):
         if action not in ITEM_ACTIONS:
             return
-        label = ITEM_ACTIONS[action]
+        label = tr(ITEM_ACTIONS[action])
         for key, chk in self.row_checks.items():
             if chk.get():
                 self.row_vars[key].set(label)
@@ -428,18 +429,19 @@ class DuplicateResolutionDialog(tk.Toplevel):
     def set_all(self, action):
         if action not in ITEM_ACTIONS:
             return
-        label = ITEM_ACTIONS[action]
+        label = tr(ITEM_ACTIONS[action])
         for var in self.row_vars.values():
             var.set(label)
         self._refresh_summary()
 
     def current_decisions(self):
-        return {key: _ACTION_BY_LABEL.get(var.get(), "skip") for key, var in self.row_vars.items()}
+        by_label = {tr(label): key for key, label in ITEM_ACTIONS.items()}
+        return {key: by_label.get(var.get(), "skip") for key, var in self.row_vars.items()}
 
     def _refresh_summary(self):
         checked = sum(1 for v in self.row_checks.values() if v.get())
         total = len(self.row_checks)
-        self.checked_var.set(f"已选 {checked} / {total} 项")
+        self.checked_var.set(tr("已选 {checked} / {total} 项", checked=checked, total=total))
         btn_state = "normal" if checked > 0 else "disabled"
         for btn in (self.btn_all_skip, self.btn_all_replace, self.btn_all_keep):
             btn.configure(state=btn_state)
@@ -449,12 +451,12 @@ class DuplicateResolutionDialog(tk.Toplevel):
             counts[act] = counts.get(act, 0) + 1
         parts = []
         if counts["skip"]:
-            parts.append(f"跳过 {counts['skip']} 项")
+            parts.append(tr("跳过 {value} 项", value=counts['skip']))
         if counts["replace"]:
-            parts.append(f"替换原曲 {counts['replace']} 项")
+            parts.append(tr("替换原曲 {value} 项", value=counts['replace']))
         if counts["keep_both"]:
-            parts.append(f"保留两份 {counts['keep_both']} 项")
-        self.summary_var.set("当前选择：" + " · ".join(parts))
+            parts.append(tr("保留两份 {value} 项", value=counts['keep_both']))
+        self.summary_var.set(tr("当前选择：") + " · ".join(parts))
         unique = set(decisions.values())
         if len(unique) == 1:
             self.remember_check.configure(state="normal")

@@ -19,6 +19,7 @@ from iPodDB.library import (ArtworkAsset, ArtworkPixels, CoverFormat, CoverPixel
                             WriteResources, content_chunks, content_sha256)
 from library import MAX_DB, STAGE, fingerprint, inside, prepared_database, write_file
 from music_import import picture_data, thumbnail
+from i18n import tr
 
 ART_DIR = "iPod_Control/Artwork"
 ART_DB = ART_DIR + "/ArtworkDB"
@@ -98,7 +99,7 @@ def load_cover(root, read):
         stream.seek(read.offset)
         pixels = read.decode(stream.read(read.length))
     if not (0 < pixels.width <= 1024 and 0 < pixels.height <= 1024):
-        raise ValueError(f"封面缩略图尺寸异常：{pixels.width}×{pixels.height}")
+        raise ValueError(tr("封面缩略图尺寸异常：{width}×{height}", width=pixels.width, height=pixels.height))
     return Image.frombytes("RGB", (pixels.width, pixels.height), pixels.rgb888)
 
 
@@ -236,7 +237,7 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
     library = device.library
     if index.exists():
         if not 0 < index.stat().st_size <= MAX_DB:
-            raise ValueError("现有 ArtworkDB 的大小无效。")
+            raise ValueError(tr("现有 ArtworkDB 的大小无效。"))
         original = index.read_bytes()
         library = library.with_artwork(original)
     existing = {t.track_id: t.artwork_id for t in library.snapshot.tracks}
@@ -254,7 +255,7 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
                     updated += 1
             else:
                 should_set = True
-                report(f"处理封面 · {track.title}")
+                report(tr("处理封面 · {title}", title=track.title))
                 try:
                     rgb = square_cover(raw, 320, cover_mode)
                     pixels = ArtworkPixels(rgb.width, rgb.height, rgb.tobytes())
@@ -262,7 +263,7 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
                     pixels = None
         elif track.track_id in paths and (original is None or not artwork_id):
             should_set = True
-            report(f"读取内嵌封面 · {track.title}")
+            report(tr("读取内嵌封面 · {title}", title=track.title))
             pixels = (prefetched[track.track_id] if track.track_id in prefetched
                       else embedded_pixels(paths[track.track_id], cover_mode))
         if should_set:
@@ -279,7 +280,7 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
     if not updated:
         return None, missing
 
-    report(f"正在更新 {updated} 项内容的原厂封面…" if assets else f"正在清除 {updated} 项内容的原厂封面…")
+    report(tr("正在更新 {updated} 项内容的原厂封面…", updated=updated) if assets else tr("正在清除 {updated} 项内容的原厂封面…", updated=updated))
     declared = ({row.chunk.header.format_id for row in parse_ArtworkDB(original).find_chunks(MhifHeader)}
                 if original else set())
     layout = cover_layout(device, declared)
@@ -289,11 +290,11 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
     if declared:
         formats = tuple(f for f in formats if f.format_id in declared)
         if not formats:
-            raise ValueError("设备封面库使用的格式与这台 iPod 不匹配。")
+            raise ValueError(tr("设备封面库使用的格式与这台 iPod 不匹配。"))
     target = device.write_target(cover_formats=formats, artwork=layout,
                                  preserve_artwork_aspect=(cover_mode == "aspect"))
     if Path(tempfile.gettempdir()).resolve().is_relative_to(device.root):
-        raise ValueError("处理封面需要电脑上的临时目录。")
+        raise ValueError(tr("处理封面需要电脑上的临时目录。"))
     names = {name.casefold(): name for name in library.artwork_file_paths()}
     if index.parent.exists():
         for path in index.parent.glob("*.ithmb"):
@@ -307,7 +308,7 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
         file = inside(device.root, name)
         if not file.is_file():
             if file.exists():
-                raise ValueError(f"封面路径与已有目录冲突：{name}")
+                raise ValueError(tr("封面路径与已有目录冲突：{name}", name=name))
             continue
         buf = _Buffer(stack)
         with file.open("rb") as reader:
@@ -324,10 +325,10 @@ def prepare_covers(device, additions, desired, paths, stack, report, *, sqlite_s
     if ((result.artwork is None and any(t.artwork_id for t in tracks))
             or any(t.artwork_id and out.artwork_id <= 0
                    for t, out in zip(tracks, result.snapshot.tracks, strict=True))):
-        raise ValueError("设备曲库没有关联生成的封面。")
+        raise ValueError(tr("设备曲库没有关联生成的封面。"))
     files = {f.relative_path: f.data for f in result.artwork_files}
     if any(not SHARD.fullmatch(path) for path in files):
-        raise ValueError("曲库引擎返回了无效的封面文件名。")
+        raise ValueError(tr("曲库引擎返回了无效的封面文件名。"))
     if result.artwork is not None:
         files[ART_DB] = result.artwork  # Publish the index after all of its thumbnails.
     if original is not None:
@@ -350,7 +351,7 @@ def publish_covers(device, covers):
             out.flush()
             system.flush_to_disk(out.fileno())
         if fingerprint(part) != new or (fingerprint(path) if path.exists() else None) != old:
-            raise OSError(f"封面文件在写入前未通过校验：{path.name}")
+            raise OSError(tr("封面文件在写入前未通过校验：{name}", name=path.name))
         if old is None:
             part.rename(path)
         else:
@@ -362,23 +363,23 @@ def settle_covers(device, records, backup_dir, committed):
     # On rollback restore the old index before retiring any of its successor's thumbnails.
     for name, size, old, new in reversed(records):
         if name != ART_DB and not SHARD.fullmatch(name):
-            raise ValueError("封面恢复记录包含无效路径。")
+            raise ValueError(tr("封面恢复记录包含无效路径。"))
         path = inside(device.root, name)
         actual = fingerprint(path) if path.is_file() else None
         if actual == (new if committed else old):
             continue
         if committed or actual != new:
-            raise OSError(f"封面文件已变化，保留恢复记录：{path.name}")
+            raise OSError(tr("封面文件已变化，保留恢复记录：{name}", name=path.name))
         if old is None:
             path.unlink()
         elif name == ART_DB:
             data = (backup_dir / ("ArtworkDB-" + old)).read_bytes()
             if content_sha256(data) != old:
-                raise OSError("电脑上的原封面索引备份未通过校验。")
+                raise OSError(tr("电脑上的原封面索引备份未通过校验。"))
             part.unlink(missing_ok=True)
             write_file(part, data)
             if fingerprint(part) != old:
-                raise OSError("恢复封面索引时校验失败。")
+                raise OSError(tr("恢复封面索引时校验失败。"))
             os.replace(part, path)
         else:
             # The library engine verifies that every changed existing shard retains its exact prefix.
@@ -388,13 +389,13 @@ def settle_covers(device, records, backup_dir, committed):
                 while remaining:
                     chunk = stream.read(min(1024 * 1024, remaining))
                     if not chunk:
-                        raise OSError("原有封面数据长度不足。")
+                        raise OSError(tr("原有封面数据长度不足。"))
                     digest.update(chunk)
                     remaining -= len(chunk)
                 if digest.hexdigest() != old:
-                    raise OSError("原有封面数据已变化，已保留。")
+                    raise OSError(tr("原有封面数据已变化，已保留。"))
                 stream.truncate(size)
                 stream.flush()
                 system.flush_to_disk(stream.fileno())
         if (fingerprint(path) if path.exists() else None) != old:
-            raise OSError(f"封面恢复后校验失败：{path.name}")
+            raise OSError(tr("封面恢复后校验失败：{name}", name=path.name))

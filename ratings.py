@@ -3,6 +3,7 @@
 from tkinter import font as tkfont
 
 from library import listening
+from i18n import tr
 
 
 class RatingMixin:
@@ -106,7 +107,7 @@ class RatingMixin:
 
     def _show_pending(self):
         if self.pending_ratings:
-            self.rating_count.configure(text=f"有 {len(self.pending_ratings)} 首歌曲的评级待保存")
+            self.rating_count.configure(text=tr("有 {n} 首歌曲的评级待保存", n=len(self.pending_ratings)))
             self.rating_note.pack(side="left")
         else:
             self.rating_note.pack_forget()
@@ -150,7 +151,7 @@ class RatingMixin:
                 self._set_rating(iid, dots=iid == self.hover_row)
         self._show_pending()
         if batch:
-            self._write_ratings(batch, f"已保存 {len(batch)} 首歌曲的评级。")
+            self._write_ratings(batch, tr("已保存 {n} 首歌曲的评级。", n=len(batch)))
 
     def _write_ratings(self, ratings, message, after=None):
         """One write for all pending stars, then a light reload: a ratings write never touches artwork."""
@@ -181,7 +182,7 @@ class RatingMixin:
             if after:
                 after()
 
-        self._work("正在保存评级…", work, done)
+        self._work(tr("正在保存评级…"), work, done)
 
     def _flush_ratings(self, then):
         """Save pending ratings first, then run then(); failure keeps the batch and stops here."""

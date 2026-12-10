@@ -21,6 +21,7 @@ from imageio_ffmpeg import get_ffmpeg_exe
 import system
 from progress import share
 from version import __version__
+from i18n import tr
 
 TOOLS = (Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).parent / "vendor") / "qaac"
 QAAC = TOOLS / "qaac64.exe"
@@ -38,7 +39,7 @@ _probe_cache = None
 def _run(args, error, timeout=900):
     proc = subprocess.run([str(a) for a in args], capture_output=True, timeout=timeout, **system.NO_WINDOW)
     if proc.returncode:
-        raise ValueError(error + f"（退出码 {proc.returncode}）")
+        raise ValueError(error + tr("（退出码 {returncode}）", returncode=proc.returncode))
 
 
 def _run_check(folder):
@@ -131,12 +132,12 @@ def afconvert_encode(tool_args, decode_args, pcm_codec, destination):
                                  capture_output=True, timeout=900, **system.NO_WINDOW)
         if decoder.returncode:
             detail = decoder.stderr.decode("utf8", "replace").strip()[-400:]
-            raise ValueError(f"FFmpeg 解码失败（退出码 {decoder.returncode}）。{detail}")
+            raise ValueError(tr("FFmpeg 解码失败（退出码 {returncode}）。{detail}", returncode=decoder.returncode, detail=detail))
         encoder = subprocess.run([AFCONVERT, *tool_args, str(caf), str(destination)],
                                  capture_output=True, timeout=900, **system.NO_WINDOW)
         if encoder.returncode:
             detail = (encoder.stderr or encoder.stdout).decode("utf8", "replace").strip()[-400:]
-            raise ValueError(f"afconvert 编码失败（退出码 {encoder.returncode}）。{detail}")
+            raise ValueError(tr("afconvert 编码失败（退出码 {returncode}）。{detail}", returncode=encoder.returncode, detail=detail))
 
 
 def qaac():
@@ -188,7 +189,7 @@ def pipe_encode(exe, env, tool_args, decode_args, raw_format, destination, timeo
                 proc.kill()
             encoder.wait()
             decoder.wait()
-            raise ValueError(f"{Path(exe).stem} 编码超时。") from exc
+            raise ValueError(tr("{stem} 编码超时。", stem=Path(exe).stem)) from exc
     except BaseException:
         for proc in (encoder, decoder):
             if proc is not None and proc.poll() is None:
@@ -202,7 +203,7 @@ def pipe_encode(exe, env, tool_args, decode_args, raw_format, destination, timeo
     if decoder.returncode or encoder.returncode:
         detail = " ".join(t for t in (bytes(decoder_tail).decode("utf8", "replace").strip()[-400:],
                                       encoder_error.decode("utf8", "replace").strip()[-400:]) if t)
-        raise ValueError(f"{Path(exe).stem} 编码失败（退出码 {decoder.returncode}/{encoder.returncode}）。{detail}")
+        raise ValueError(tr("{stem} 编码失败（退出码 {returncode}/{returncode2}）。{detail}", stem=Path(exe).stem, returncode=decoder.returncode, returncode2=encoder.returncode, detail=detail))
 
 
 def _download(url, destination, report):
@@ -218,10 +219,10 @@ def _download(url, destination, report):
                 mark = (done * 100 // total) if total else (done >> 20)
                 if mark != shown:
                     shown = mark
-                    report(share(f"正在下载 iTunes 安装包 {done / 2**20:.0f} MB" + (f" · {mark}%" if total else ""),
+                    report(share(tr("正在下载 iTunes 安装包 {value:.0f} MB", value=done / 2**20) + (f" · {mark}%" if total else ""),
                                  done, total))
     if total and done != total:
-        raise ValueError("iTunes 安装包下载不完整，请重试。")
+        raise ValueError(tr("iTunes 安装包下载不完整，请重试。"))
 
 
 def _verify_signature(installer):
@@ -230,7 +231,7 @@ def _verify_signature(installer):
     proc = system.powershell(f"$s = Get-AuthenticodeSignature -LiteralPath '{quoted}'; $s.Status; $s.SignerCertificate.Subject")
     lines = proc.stdout.decode("utf8", "replace").splitlines()
     if not lines or lines[0].strip() != "Valid" or "O=Apple Inc." not in "".join(lines[1:]):
-        raise ValueError("下载的 iTunes 安装包没有通过 Apple 签名验证，已放弃。")
+        raise ValueError(tr("下载的 iTunes 安装包没有通过 Apple 签名验证，已放弃。"))
 
 
 def _slice_cab(installer, cab):
@@ -240,7 +241,7 @@ def _slice_cab(installer, cab):
         while True:
             block = source.read(8 << 20)
             if not block:
-                raise ValueError("iTunes 安装包中没有找到内嵌的 CAB 数据。")
+                raise ValueError(tr("iTunes 安装包中没有找到内嵌的 CAB 数据。"))
             chunk = tail + block
             found = chunk.find(b"MSCF")
             if found >= 0:
@@ -260,35 +261,35 @@ def install_apple(report):
         installer = temp / "iTunes64Setup.exe"
         _download(ITUNES_URL, installer, report)
         _verify_signature(installer)
-        report("正在提取 Apple 编码器组件…")
+        report(tr("正在提取 Apple 编码器组件…"))
         # The installer is a self-extracting cabinet; the embedded CAB is handled without elevation.
         cab = temp / "setup.cab"
         _slice_cab(installer, cab)
         extracted = temp / "ext"
         extracted.mkdir()
         system32 = Path(os.environ["SystemRoot"]) / "System32"  # by full path, never whatever the folder holds
-        _run([system32 / "extrac32.exe", "/Y", "/L", extracted, cab, "iTunes64.msi"], "无法解压 iTunes 安装包。")
+        _run([system32 / "extrac32.exe", "/Y", "/L", extracted, cab, "iTunes64.msi"], tr("无法解压 iTunes 安装包。"))
         msi = next(extracted.rglob("iTunes64.msi"), None)
         if not msi:
-            raise ValueError("iTunes 安装包中没有找到 iTunes64.msi。")
+            raise ValueError(tr("iTunes 安装包中没有找到 iTunes64.msi。"))
         admin = temp / "admin"
-        _run([system32 / "msiexec.exe", "/a", msi, "/qn", f"TARGETDIR={admin}"], "无法提取 iTunes 组件。")
+        _run([system32 / "msiexec.exe", "/a", msi, "/qn", f"TARGETDIR={admin}"], tr("无法提取 iTunes 组件。"))
         folder = next((p.parent for p in admin.rglob("CoreAudioToolbox.dll")), None)
         if not folder:
-            raise ValueError("提取结果中没有 CoreAudioToolbox.dll。")
+            raise ValueError(tr("提取结果中没有 CoreAudioToolbox.dll。"))
         missing = [name for name in APPLE_DLLS if not (folder / name).is_file()]
         if missing:
-            raise ValueError("提取结果缺少组件：" + "、".join(missing))
+            raise ValueError(tr("提取结果缺少组件：") + tr("、").join(missing))
         icudt = list(folder.glob("icudt*.dll"))
         if len(icudt) != 1:
-            raise ValueError("未能确定 icudt 组件的版本。")
+            raise ValueError(tr("未能确定 icudt 组件的版本。"))
         shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir(parents=True)
         for file in [folder / name for name in APPLE_DLLS] + icudt:
             shutil.copy2(file, staging / file.name)
         version = _run_check(staging)
         if not version:
-            raise ValueError("提取的组件未能通过编码器自检。")
+            raise ValueError(tr("提取的组件未能通过编码器自检。"))
         shutil.rmtree(QTFILES, ignore_errors=True)
         staging.rename(QTFILES)
         refresh()

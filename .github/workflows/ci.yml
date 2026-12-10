@@ -18,6 +18,7 @@ concurrency:
 
 env:
   PYTHONUTF8: "1"
+  CLASSICDROP_LANGUAGE: zh  # the tests read the Chinese interface
 
 jobs:
   windows:

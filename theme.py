@@ -158,6 +158,16 @@ def wrap_lines(text, measure, width):
     return "\n".join(lines)
 
 
+def wrap_to_width(label, start):
+    """Let a label's text wrap to the width the layout gives it, instead of pushing past the window edge.
+
+    start is the wrap width until the label has been placed (pixels); keep it below the narrowest layout.
+    """
+    label.configure(wraplength=start)
+    label.bind("<Configure>", lambda e: label.configure(wraplength=max(e.width - 4, 40)), add="+")
+    return label
+
+
 def measurer(widget, font):
     """A function giving the pixel width of a text in font on widget's display.
 

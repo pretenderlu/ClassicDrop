@@ -9,6 +9,7 @@ from xml.parsers.expat import ExpatError
 import shuffle_db
 import system
 from video_convert import VideoProfile
+import i18n
 from device_registry import (DEFAULT_DEVICE_REGISTRY, DatabaseChecksum, DeviceEvidence, DeviceIdentifier, EvidenceAuthority,
                              UsbIdentifier, parse_sysinfo, parse_sysinfo_extended)
 
@@ -257,7 +258,15 @@ def describe(player):
     """Short Chinese label such as 第 7 代 · 银色, video 第 5.5 代 · 黑色 or nano 第 7 代 · 深空灰."""
     if not player:
         return ""
-    generation = GENERATIONS.get(player.generation, player.generation)
+    if i18n.english():
+        # The registry names are English already: 7th gen · Silver, video 5.5th gen · Black, nano 7th gen.
+        generation = (player.generation or "").replace(" Gen", " gen")
+        if player.family == "iPod" and generation.startswith("5"):
+            generation = "video " + generation
+        finish = player.finish or ""
+    else:
+        generation = GENERATIONS.get(player.generation, player.generation)
+        finish = FINISHES.get(player.finish, player.finish)
     # The classic is the default subject of the program, so its family is only named when nothing else is known.
     if player.family == "iPod Classic":
         model = generation or player.name
@@ -265,4 +274,4 @@ def describe(player):
         model = generation if generation.startswith("video") else f"iPod {generation}".strip()
     else:
         model = f"{player.name.removeprefix('iPod ')} {generation}".strip()
-    return " · ".join(p for p in (model, FINISHES.get(player.finish, player.finish)) if p)
+    return " · ".join(p for p in (model, finish) if p)

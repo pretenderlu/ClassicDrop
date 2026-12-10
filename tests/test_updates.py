@@ -13,7 +13,7 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 import system
 import updates
-from updates import UpdateError, UpdateInfo, check_for_updates, download_update, plain_notes, release_history, version_key
+from updates import UpdateError, UpdateInfo, check_for_updates, download_update, notes_in_language, plain_notes, release_history, version_key
 from version import __version__
 DIGEST = "a" * 64
 
@@ -202,6 +202,13 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(plain_notes("# 标题\n\n* 一\n  - 二\n__粗__ 与 `码`\n"), "标题\n\n· 一\n  · 二\n粗 与 码")
         self.assertEqual(plain_notes("  \n"), "")
 
+    def test_bilingual_notes_show_the_interface_language(self):
+        notes = "### 新功能\n- 英文界面\n\n---\n<!-- en -->\n### New\n- English interface\n"
+        self.assertEqual(notes_in_language(notes, english=False), "### 新功能\n- 英文界面")
+        self.assertEqual(notes_in_language(notes, english=True).strip(), "### New\n- English interface")
+        self.assertEqual(plain_notes(notes), "新功能\n· 英文界面")  # the tests run in Chinese
+        self.assertEqual(notes_in_language("只有中文\n", english=True), "只有中文\n")
+
     def test_history_falls_back_to_cnb_mirror_when_github_is_unreachable(self):
         older = cnb_release("v1.5.1", published_at="2026-11-22T12:27:38Z", body="- 旧版")
         newest = cnb_release("v9.9.9", published_at="2026-12-01T08:00:00Z")
@@ -357,9 +364,11 @@ class ReleaseConsistencyTests(unittest.TestCase):
     def test_version_is_stated_once_and_matches_the_documents(self):
         # A release is three numbers; a pre-release adds -alpha.N, -beta.N or -rc.N.
         self.assertRegex(__version__, r"^\d+\.\d+\.\d+(-(alpha|beta|rc)\.\d+)?$")
-        readme = (PROJECT / "README.md").read_text(encoding="utf8")
-        self.assertTrue(readme.startswith(f"# ClassicDrop {__version__}\n"))
-        self.assertEqual(set(re.findall(r"ClassicDropSetup-v([\d.]+(?:-[a-z]+\.\d+)?)\.exe", readme)), {__version__})
+        for name in ("README.md", "README.en.md"):
+            readme = (PROJECT / name).read_text(encoding="utf8")
+            self.assertTrue(readme.startswith(f"# ClassicDrop {__version__}\n"), name)
+            self.assertEqual(set(re.findall(r"ClassicDropSetup-v([\d.]+(?:-[a-z]+\.\d+)?)\.exe", readme)),
+                             {__version__}, name)
         for name in ("app.py", "import_dialog.py", "updates.py"):
             self.assertNotIn(__version__, (PROJECT / name).read_text(encoding="utf8"), name)
 

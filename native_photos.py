@@ -40,6 +40,7 @@ from iPodDB.library import (
 from library import MAX_DB, fingerprint, inside, write_file
 from native_covers import CLASSIC
 from transfer import backup_bytes, device_lock
+from i18n import tr
 
 PHOTO_DB = "Photos/Photo Database"
 PHOTO_THUMBS = "Photos/Thumbs"
@@ -79,7 +80,7 @@ def load_photo_library(device):
         return device.library, PhotoLibrary()
     size = db_path.stat().st_size
     if not 0 < size <= MAX_DB:
-        raise ValueError("现有 Photo Database 的大小无效。")
+        raise ValueError(tr("现有 Photo Database 的大小无效。"))
     raw = db_path.read_bytes()
     lib = device.library.with_photos(raw)
     return lib, lib.snapshot.photos or PhotoLibrary()
@@ -113,7 +114,7 @@ def _next_u32_id(used, start=1):
     while cand in used_set and cand <= 0xFFFFFFFF:
         cand += 1
     if cand > 0xFFFFFFFF:
-        raise ValueError("照片库编号空间已满，无法分配新编号。")
+        raise ValueError(tr("照片库编号空间已满，无法分配新编号。"))
     return cand
 
 
@@ -130,24 +131,24 @@ def _friendly_photo_issues(issues):
         seen.add(raw)
         low = raw.lower()
         if code == "photos.empty_creation" or "create a photo database by adding" in low:
-            msg = "当前 iPod 还没有初始化照片库，请先添加至少一张照片，再新建相册。"
+            msg = tr("当前 iPod 还没有初始化照片库，请先添加至少一张照片，再新建相册。")
         elif code == "photo_album.master_required" or "master album" in low:
-            msg = "设备原有照片库缺少主相册结构，已中止写入以保护原有数据。"
+            msg = tr("设备原有照片库缺少主相册结构，已中止写入以保护原有数据。")
         elif code == "photo_album.invalid_creation_policy" or "unique u32 identity" in low:
-            msg = "照片相册编号或机型相册类型校验未通过，已中止写入以保护原有照片库。"
+            msg = tr("照片相册编号或机型相册类型校验未通过，已中止写入以保护原有照片库。")
         elif code == "photos.read_only_formats" or "file formats are retained" in low:
-            msg = "设备现有照片库的缩略图格式声明与当前机型不一致，已中止写入。"
+            msg = tr("设备现有照片库的缩略图格式声明与当前机型不一致，已中止写入。")
         elif code == "photos.read_only_order" or "cannot be rearranged" in low:
-            msg = "原厂照片库不支持重排照片顺序。"
+            msg = tr("原厂照片库不支持重排照片顺序。")
         elif "unsupported" in low or "not supported" in low:
-            msg = "当前设备照片库包含暂不支持改写的扩展结构，已中止写入。"
+            msg = tr("当前设备照片库包含暂不支持改写的扩展结构，已中止写入。")
         else:
             msg = raw
         if msg not in lines:
             lines.append(msg)
         if len(lines) >= 4:
             break
-    return "照片库未通过写入检查。\n" + ("\n".join(lines) if lines else "请点右下角「反馈」查看详细日志。")
+    return tr("照片库未通过写入检查。\n") + ("\n".join(lines) if lines else tr("请点右下角「反馈」查看详细日志。"))
 
 
 def _photo_target(device, artwork):
@@ -164,12 +165,12 @@ def _prepare_rgb_and_jpeg(path):
     """Open, EXIF-orient and convert a local image to RGB + verified JPEG bytes."""
     path = Path(path).resolve(strict=True)
     if path.suffix.lower() not in PHOTO_EXTENSIONS:
-        raise ValueError(f"不支持的照片格式：{path.name}")
+        raise ValueError(tr("不支持的照片格式：{name}", name=path.name))
     if path.stat().st_size > 64 * 1024 * 1024:
-        raise ValueError(f"照片文件超过 64 MB：{path.name}")
+        raise ValueError(tr("照片文件超过 64 MB：{name}", name=path.name))
     with Image.open(path) as raw_img:
         if raw_img.width * raw_img.height > 32 * 1024 * 1024:
-            raise ValueError(f"照片超过 3200 万像素：{path.name}")
+            raise ValueError(tr("照片超过 3200 万像素：{name}", name=path.name))
         img = ImageOps.exif_transpose(raw_img)
         if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
             rgba = img.convert("RGBA")
@@ -206,10 +207,10 @@ def _fit_thumbnail_pixels(rgb, fmt):
 def _validate_album_name(photo_lib, name, *, album_id=None):
     cleaned = (name or "").strip()
     if not cleaned or len(cleaned) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
-        raise ValueError("请输入 1 至 128 个字符的相册名称。")
+        raise ValueError(tr("请输入 1 至 128 个字符的相册名称。"))
     if any(a.album_id != album_id and a.kind is PhotoAlbumKind.ALBUM and a.name.casefold() == cleaned.casefold()
            for a in photo_lib.albums):
-        raise ValueError("同名相册已存在，请选择其他名称。")
+        raise ValueError(tr("同名相册已存在，请选择其他名称。"))
     return cleaned
 
 
@@ -271,7 +272,7 @@ def _finish_photo_swap(device, backups, db_dest, before, after):
     part.unlink(missing_ok=True)
     write_file(part, source.read_bytes())
     if fingerprint(part) != before:
-        raise OSError("从电脑备份还原 Photo Database 时校验失败。")
+        raise OSError(tr("从电脑备份还原 Photo Database 时校验失败。"))
     os.replace(part, db_dest)
     return before
 
@@ -283,16 +284,16 @@ def recover_photos(device, backups=None):
         return
     allowed = {"plan.json", "plan.tmp", "photo.part"}
     if {p.name for p in folder.iterdir() if not system.junk_file(p.name)} - allowed:
-        raise ValueError(f"照片暂存目录内含有无法识别的文件，请检查：{folder}")
+        raise ValueError(tr("照片暂存目录内含有无法识别的文件，请检查：{folder}", folder=folder))
     journal = _photo_stage_file(device, "plan.json")
     plan = None
     if journal.exists():
         if journal.stat().st_size > 16 * 1024 * 1024:
-            raise ValueError("照片中断记录超出可读取范围。")
+            raise ValueError(tr("照片中断记录超出可读取范围。"))
         plan = json.loads(journal.read_text(encoding="utf8"))
     if plan is not None:
         if plan.get("version") != 1:
-            raise ValueError(f"无法识别的照片中断记录版本。已保留暂存文件：{folder}")
+            raise ValueError(tr("无法识别的照片中断记录版本。已保留暂存文件：{folder}", folder=folder))
         db_dest = inside(device.root, PHOTO_DB)
         current = fingerprint(db_dest) if db_dest.is_file() else None
         before = plan.get("before")
@@ -302,26 +303,26 @@ def recover_photos(device, backups=None):
         committed = (current == after)
         rolled_back = (current == before)
         if not (committed or rolled_back):
-            raise ValueError(f"照片库与中断记录不一致。已保留暂存文件：{folder}")
+            raise ValueError(tr("照片库与中断记录不一致。已保留暂存文件：{folder}", folder=folder))
         if rolled_back:
             for rel, size, sha in plan.get("originals", ()):
                 if not _OWNED_ORIGINAL.fullmatch(rel):
-                    raise ValueError("照片中断记录中有非本次可清理的原图路径。")
+                    raise ValueError(tr("照片中断记录中有非本次可清理的原图路径。"))
                 cand = inside(device.root, rel)
                 if cand.is_file():
                     if cand.stat().st_size != size or fingerprint(cand) != sha:
-                        raise ValueError(f"暂存的照片原图已被改动，已保留：{rel}")
+                        raise ValueError(tr("暂存的照片原图已被改动，已保留：{rel}", rel=rel))
                     cand.unlink()
             for rel, old_size, old_sha, new_size, new_sha in plan.get("shards", ()):
                 if not _OWNED_SHARD.fullmatch(rel):
-                    raise ValueError("照片中断记录中有无效缩略图分片路径。")
+                    raise ValueError(tr("照片中断记录中有无效缩略图分片路径。"))
                 cand = inside(device.root, rel)
                 if not cand.is_file():
                     continue
                 actual_size = cand.stat().st_size
                 if old_size == 0:
                     if actual_size != new_size or fingerprint(cand) != new_sha:
-                        raise ValueError(f"新建的照片缩略图分片已被改动，已保留：{rel}")
+                        raise ValueError(tr("新建的照片缩略图分片已被改动，已保留：{rel}", rel=rel))
                     cand.unlink()
                 elif actual_size == old_size and fingerprint(cand) == old_sha:
                     continue
@@ -331,9 +332,9 @@ def recover_photos(device, backups=None):
                         stream.flush()
                         system.flush_to_disk(stream.fileno())
                     if fingerprint(cand) != old_sha:
-                        raise OSError(f"回滚照片缩略图分片后校验失败：{rel}")
+                        raise OSError(tr("回滚照片缩略图分片后校验失败：{rel}", rel=rel))
                 else:
-                    raise ValueError(f"照片缩略图分片状态与中断记录不符，已保留：{rel}")
+                    raise ValueError(tr("照片缩略图分片状态与中断记录不符，已保留：{rel}", rel=rel))
         else:
             for rel in plan.get("orphans", ()):
                 if _OWNED_ORIGINAL.fullmatch(rel):
@@ -342,7 +343,7 @@ def recover_photos(device, backups=None):
                     except OSError:
                         pass
     elif _photo_stage_file(device, "photo.part").exists():
-        raise ValueError(f"缺少照片传输记录，已保留暂存文件：{folder}")
+        raise ValueError(tr("缺少照片传输记录，已保留暂存文件：{folder}", folder=folder))
     for name in ("photo.part", "plan.tmp", "plan.json"):
         _photo_stage_file(device, name).unlink(missing_ok=True)
     folder.rmdir()
@@ -352,7 +353,7 @@ def _publish_photo_files(device, backups, old_db_bytes, new_db_bytes, file_write
                          shard_prefixes=None, orphan_originals=()):
     """Back up existing Photo Database to PC, write versioned photo journal, then atomically commit."""
     if Path(backups).resolve().is_relative_to(device.root):
-        raise ValueError("照片库备份必须存放在电脑上。")
+        raise ValueError(tr("照片库备份必须存放在电脑上。"))
     shard_prefixes = shard_prefixes or {}
     old_sha = content_sha256(old_db_bytes) if old_db_bytes is not None else None
     new_sha = content_sha256(new_db_bytes)
@@ -392,14 +393,14 @@ def _publish_photo_files(device, backups, old_db_bytes, new_db_bytes, file_write
             part.unlink(missing_ok=True)
             write_file(part, data)
             if fingerprint(part) != content_sha256(data):
-                raise OSError(f"照片文件写入前未通过校验：{dest.name}")
+                raise OSError(tr("照片文件写入前未通过校验：{name}", name=dest.name))
             os.replace(part, dest)
         db_dest = inside(device.root, PHOTO_DB)
         db_dest.parent.mkdir(parents=True, exist_ok=True)
         part.unlink(missing_ok=True)
         write_file(part, new_db_bytes)
         if fingerprint(part) != new_sha:
-            raise OSError("Photo Database 写入前未通过校验。")
+            raise OSError(tr("Photo Database 写入前未通过校验。"))
         os.replace(part, db_dest)
     except Exception:
         part.unlink(missing_ok=True)
@@ -424,21 +425,21 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
     """
     artwork = photo_layout(device)
     if artwork is None:
-        raise ValueError("当前连接的 iPod 机型不支持照片功能。")
+        raise ValueError(tr("当前连接的 iPod 机型不支持照片功能。"))
     formats = photo_formats(artwork)
     if not formats:
-        raise ValueError("当前机型未声明受支持的照片缩略图格式。")
+        raise ValueError(tr("当前机型未声明受支持的照片缩略图格式。"))
     raw_paths = list(paths)
     if not raw_paths:
         return 0
     if album_id is not None and new_album_name is not None:
-        raise ValueError("请只选择一个目标相册或新建一个相册。")
+        raise ValueError(tr("请只选择一个目标相册或新建一个相册。"))
 
     # Decode and validate all source images before locking or touching the device.
     decoded = []
     for idx, raw_path in enumerate(raw_paths, 1):
         p_raw = Path(raw_path)
-        report(counted(f"处理照片 {idx}/{len(raw_paths)} · {p_raw.name}", idx, len(raw_paths)))
+        report(counted(tr("处理照片 {idx}/{n} · {name}", idx=idx, n=len(raw_paths), name=p_raw.name), idx, len(raw_paths)))
         try:
             path = p_raw.resolve(strict=True)
             rgb, jpeg = _prepare_rgb_and_jpeg(path)
@@ -461,7 +462,7 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
         if new_album_name is not None:
             new_album_name = _validate_album_name(existing, new_album_name)
         elif album_id is not None and not any(a.album_id == album_id and a.kind is PhotoAlbumKind.ALBUM for a in existing.albums):
-            raise ValueError("所选相册不存在，请刷新后重试。")
+            raise ValueError(tr("所选相册不存在，请刷新后重试。"))
 
         # Load current shard tails per thumbnail format so new thumbnails append cleanly.
         shards = {}  # format_id -> [rel_path, shard_num, bytearray, prefix_dep_or_None]
@@ -483,7 +484,7 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
         pending_records = []  # (photo, orig_rel, used_shard_rels)
 
         for idx, (path, rgb, jpeg, mtime) in enumerate(decoded, 1):
-            report(counted(f"生成照片缩略图 {idx}/{len(decoded)} · {path.name}", idx, len(decoded)))
+            report(counted(tr("生成照片缩略图 {idx}/{n} · {name}", idx=idx, n=len(decoded), name=path.name), idx, len(decoded)))
             shard_snapshot = {fid: (st[0], st[1], len(st[2]), st[3]) for fid, st in shards.items()}
             orig_rel = f"{PHOTO_ORIGINALS}/CD{uuid4().hex[:12].upper()}.jpg"
             try:
@@ -614,7 +615,7 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
             albums=tuple(albums),
             formats=tuple(declared_formats.values()),
         )
-        report("核对并写入 iPod 照片库…")
+        report(tr("核对并写入 iPod 照片库…"))
         target = _photo_target(device, artwork)
         desired_snap = replace(lib.snapshot, photos=desired_photos)
         draft = lib.begin_draft(desired_snap)
@@ -632,7 +633,7 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
 def _commit_photo_edit(device, backups, mutator, *, delete_omissions=False, orphan_originals=()):
     artwork = photo_layout(device)
     if artwork is None:
-        raise ValueError("当前连接的 iPod 机型不支持照片功能。")
+        raise ValueError(tr("当前连接的 iPod 机型不支持照片功能。"))
     with device_lock(device):
         recover_photos(device, backups)
         db_path = inside(device.root, PHOTO_DB)
@@ -652,7 +653,7 @@ def _commit_photo_edit(device, backups, mutator, *, delete_omissions=False, orph
 def create_photo_album(device, name, backups, *, photo_ids=()):
     def edit(existing, artwork):
         if not existing.photos and not inside(device.root, PHOTO_DB).is_file():
-            raise ValueError("当前 iPod 还没有初始化照片库，请先添加至少一张照片，再新建相册。")
+            raise ValueError(tr("当前 iPod 还没有初始化照片库，请先添加至少一张照片，再新建相册。"))
         cleaned = _validate_album_name(existing, name)
         albums = list(existing.albums)
         if not any(a.kind is PhotoAlbumKind.MASTER for a in albums):
@@ -677,7 +678,7 @@ def rename_photo_album(device, album_id, name, backups):
     def edit(existing, _):
         target_alb = next((a for a in existing.albums if a.album_id == album_id and a.kind is PhotoAlbumKind.ALBUM), None)
         if target_alb is None:
-            raise ValueError("请选择可重命名的照片相册。")
+            raise ValueError(tr("请选择可重命名的照片相册。"))
         cleaned = _validate_album_name(existing, name, album_id=album_id)
         albums = tuple(replace(a, name=cleaned) if a.album_id == album_id else a for a in existing.albums)
         return replace(existing, albums=albums), ()
@@ -688,7 +689,7 @@ def delete_photo_album(device, album_id, backups):
     def edit(existing, _):
         target_alb = next((a for a in existing.albums if a.album_id == album_id and a.kind is PhotoAlbumKind.ALBUM), None)
         if target_alb is None:
-            raise ValueError("无法删除照片总库，请选择普通相册。")
+            raise ValueError(tr("无法删除照片总库，请选择普通相册。"))
         albums = tuple(a for a in existing.albums if a.album_id != album_id)
         return replace(existing, albums=albums), ()
     _commit_photo_edit(device, backups, edit, delete_omissions=True)
@@ -700,7 +701,7 @@ def delete_photos(device, photo_ids, backups):
         return
     def edit(existing, _):
         if not remove_set <= {p.photo_id for p in existing.photos}:
-            raise ValueError("选中的部分照片已不在当前照片库中，请刷新后重试。")
+            raise ValueError(tr("选中的部分照片已不在当前照片库中，请刷新后重试。"))
         kept = tuple(p for p in existing.photos if p.photo_id not in remove_set)
         kept_paths = {rep.relative_path.casefold() for p in kept for rep in p.representations}
         orphans = [
@@ -721,12 +722,12 @@ def export_photos(device, photos, directory, report=lambda _: None):
     """Export selected iPod photos (original Full Resolution JPEG if present, else largest thumbnail PNG)."""
     directory = Path(directory).resolve(strict=True)
     if directory.is_relative_to(device.root) or not directory.is_dir():
-        raise ValueError("请选择电脑上的导出文件夹。")
+        raise ValueError(tr("请选择电脑上的导出文件夹。"))
     artwork = photo_layout(device)
     formats = photo_formats(artwork)
     exported = 0
     for idx, photo in enumerate(photos, 1):
-        report(counted(f"导出照片 {idx}/{len(photos)} · #{photo.photo_id}", idx, len(photos)))
+        report(counted(tr("导出照片 {idx}/{n} · #{photo_id}", idx=idx, n=len(photos), photo_id=photo.photo_id), idx, len(photos)))
         orig = next((r for r in photo.representations if r.kind is PhotoRepresentationKind.FULL_RESOLUTION), None)
         if orig is not None:
             src = inside(device.root, orig.relative_path)

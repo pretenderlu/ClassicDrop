@@ -13,6 +13,7 @@ from iPodDB.library import PhotoAlbumKind, PhotoRepresentationKind
 from library import inside
 import native_photos
 import theme
+from i18n import tr
 
 
 def _fmt_date(ts):
@@ -48,7 +49,7 @@ def open_photo_lightbox(parent, px, device_root, photo, formats):
         return None
     dlg = tk.Toplevel(parent)
     dlg.withdraw()
-    dlg.title(f"照片预览 · #{photo.photo_id}（{img.width}×{img.height}）")
+    dlg.title(tr("照片预览 · #{photo_id}（{width}×{height}）", photo_id=photo.photo_id, width=img.width, height=img.height))
     dlg.configure(bg=theme.FLOW)
     if parent.winfo_viewable():
         dlg.transient(parent)
@@ -126,21 +127,21 @@ class PhotoPanel(tk.Frame):
 
         bar = tk.Frame(self, bg=theme.SURFACE)
         bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=px(0, 10))
-        self.add_btn = ttk.Button(bar, text="添加照片", style="Accent.TButton", command=lambda: self.on_add_files(self.active_album_id))
+        self.add_btn = ttk.Button(bar, text=tr("添加照片"), style="Accent.TButton", command=lambda: self.on_add_files(self.active_album_id))
         self.add_btn.pack(side="left")
-        self.folder_btn = ttk.Button(bar, text="导入图片文件夹", command=lambda: self.on_add_folder(self.active_album_id))
+        self.folder_btn = ttk.Button(bar, text=tr("导入图片文件夹"), command=lambda: self.on_add_folder(self.active_album_id))
         self.folder_btn.pack(side="left", padx=px(6, 12))
-        self.new_album_btn = ttk.Button(bar, text="新建相册", style="Tool.TButton", command=lambda: self.on_new_album(tuple(self.selected_ids)))
+        self.new_album_btn = ttk.Button(bar, text=tr("新建相册"), style="Tool.TButton", command=lambda: self.on_new_album(tuple(self.selected_ids)))
         self.new_album_btn.pack(side="left")
-        self.rename_album_btn = ttk.Button(bar, text="改相册名", style="Tool.TButton", command=lambda: self.on_rename_album(self.active_album_id))
+        self.rename_album_btn = ttk.Button(bar, text=tr("改相册名"), style="Tool.TButton", command=lambda: self.on_rename_album(self.active_album_id))
         self.rename_album_btn.pack(side="left", padx=px(5, 0))
-        self.del_album_btn = ttk.Button(bar, text="删除相册", style="Tool.TButton", command=lambda: self.on_delete_album(self.active_album_id))
+        self.del_album_btn = ttk.Button(bar, text=tr("删除相册"), style="Tool.TButton", command=lambda: self.on_delete_album(self.active_album_id))
         self.del_album_btn.pack(side="left", padx=px(5, 12))
-        self.select_all_btn = ttk.Button(bar, text="全选", style="Tool.TButton", command=self.select_all)
+        self.select_all_btn = ttk.Button(bar, text=tr("全选"), style="Tool.TButton", command=self.select_all)
         self.select_all_btn.pack(side="left")
-        self.export_btn = ttk.Button(bar, text="导出选中", style="Tool.TButton", command=self._trigger_export)
+        self.export_btn = ttk.Button(bar, text=tr("导出选中"), style="Tool.TButton", command=self._trigger_export)
         self.export_btn.pack(side="left", padx=px(5, 0))
-        self.delete_btn = ttk.Button(bar, text="删除选中", style="Tool.TButton", command=self._trigger_delete)
+        self.delete_btn = ttk.Button(bar, text=tr("删除选中"), style="Tool.TButton", command=self._trigger_delete)
         self.delete_btn.pack(side="left", padx=px(5, 0))
 
         # Left album sidebar
@@ -216,9 +217,9 @@ class PhotoPanel(tk.Frame):
         count_texts.extend(str(len(alb.photo_ids)) for alb in user_albums if alb.photo_ids)
         widest = max((self._count_font.measure(txt) for txt in count_texts), default=0)
         self.albums_tree.column("count", width=max(self.px(54), widest + self.px(18)))
-        self.albums_tree.insert("", "end", iid="0", text="所有照片", values=(total or "",))
+        self.albums_tree.insert("", "end", iid="0", text=tr("所有照片"), values=(total or "",))
         for i, alb in enumerate(user_albums, 1):
-            self.albums_tree.insert("", "end", iid=str(i), text=alb.name or "未命名相册", values=(len(alb.photo_ids) or "",))
+            self.albums_tree.insert("", "end", iid=str(i), text=alb.name or tr("未命名相册"), values=(len(alb.photo_ids) or "",))
         idx = self.album_keys.index(self.active_album_id) if self.active_album_id in self.album_keys else 0
         self.albums_tree.selection_set(str(idx))
         self._render_grid()
@@ -257,8 +258,8 @@ class PhotoPanel(tk.Frame):
         self._update_buttons()
 
         if not self.visible_photos:
-            msg = ("这里还没有照片\n点上方「添加照片」或直接把图片拖进来"
-                   if self.writable else "当前 iPod 上还没有照片")
+            msg = (tr("这里还没有照片\n点上方「添加照片」或直接把图片拖进来")
+                   if self.writable else tr("当前 iPod 上还没有照片"))
             self.empty_lbl.configure(text=msg)
             self.empty_lbl.place(relx=0.5, rely=0.45, anchor="center")
             return

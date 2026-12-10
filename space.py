@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import diagnostics
+from i18n import tr
 
 MB = 1024 * 1024
 GB = 1024 * MB
@@ -64,24 +65,24 @@ def check_temp_folder(path, *, forbidden=()):
     """Return the resolved folder when ClassicDrop can stage files there, else raise ValueError."""
     folder = Path(path).expanduser()
     if not folder.is_absolute():
-        raise ValueError("请选择一个完整路径的文件夹。")
+        raise ValueError(tr("请选择一个完整路径的文件夹。"))
     try:
         folder = folder.resolve(strict=True)
     except OSError:
-        raise ValueError(f"找不到这个文件夹：{path}") from None
+        raise ValueError(tr("找不到这个文件夹：{path}", path=path)) from None
     if not folder.is_dir():
-        raise ValueError(f"这不是文件夹：{path}")
+        raise ValueError(tr("这不是文件夹：{path}", path=path))
     for root in forbidden:
         try:
             if folder.is_relative_to(Path(root).resolve()):
-                raise ValueError("临时文件夹不能放在 iPod 上，请选择电脑上的磁盘。")
+                raise ValueError(tr("临时文件夹不能放在 iPod 上，请选择电脑上的磁盘。"))
         except OSError:
             continue
     try:
         with tempfile.NamedTemporaryFile(dir=folder, prefix="ClassicDrop-check-"):
             pass
     except OSError as exc:
-        raise ValueError(f"这个文件夹无法写入：{folder}\n{diagnostics.friendly_error(exc)}") from exc
+        raise ValueError(tr("这个文件夹无法写入：{folder}\n{value}", folder=folder, value=diagnostics.friendly_error(exc))) from exc
     return folder
 
 
@@ -111,32 +112,31 @@ def disk_full(exc):
 def temp_full_message(folder=None, *, needed=None, free=None):
     folder = Path(folder) if folder else temp_folder()
     free = free_space(folder) if free is None else free
-    lines = [f"电脑临时文件夹所在的磁盘空间不足：{folder}"]
+    lines = [tr("电脑临时文件夹所在的磁盘空间不足：{folder}", folder=folder)]
     if needed:
-        lines.append(f"这一步预计需要约 {human(needed)}，该磁盘只剩 {human(free or 0)}。")
+        lines.append(tr("这一步预计需要约 {value}，该磁盘只剩 {value2}。", value=human(needed), value2=human(free or 0)))
     elif free is not None:
-        lines.append(f"该磁盘只剩 {human(free)}。")
-    lines.append("这一批没有写入 iPod。请清理这个磁盘，或在「设置 → 传输 → 临时文件夹」换到空间更大的磁盘后重试。")
+        lines.append(tr("该磁盘只剩 {value}。", value=human(free)))
+    lines.append(tr("这一批没有写入 iPod。请清理这个磁盘，或在「设置 → 传输 → 临时文件夹」换到空间更大的磁盘后重试。"))
     return "\n".join(lines)
 
 
 def ipod_full_message(device_root, *, needed=None, done=None):
     free = free_space(device_root)
-    lines = ["iPod 的可用空间不足。"]
+    lines = [tr("iPod 的可用空间不足。")]
     if needed:
         short = max(0, needed - (free or 0))
-        lines.append(f"这次传输预计需要约 {human(needed)}，iPod 只剩 {human(free or 0)}，还差约 {human(short)}。")
+        lines.append(tr("这次传输预计需要约 {value}，iPod 只剩 {value2}，还差约 {value3}。", value=human(needed), value2=human(free or 0), value3=human(short)))
     elif free is not None:
-        lines.append(f"iPod 只剩 {human(free)}。")
-    lines.append(done or "这次没有写入任何歌曲。请少选一些，或先在 iPod 上删掉不需要的内容后重试。")
+        lines.append(tr("iPod 只剩 {value}。", value=human(free)))
+    lines.append(done or tr("这次没有写入任何歌曲。请少选一些，或先在 iPod 上删掉不需要的内容后重试。"))
     return "\n".join(lines)
 
 
 def backup_full_message(backups):
     free = free_space(backups)
-    left = f"，只剩 {human(free)}" if free is not None else ""
-    return (f"存放曲库备份的磁盘空间不足{left}：{backups}\n"
-            "这一批没有写入 iPod。请清理这个磁盘，或在「工具与备份」里删掉旧备份后重试。")
+    left = tr("，只剩 {value}", value=human(free)) if free is not None else ""
+    return (tr("存放曲库备份的磁盘空间不足{left}：{backups}\n这一批没有写入 iPod。请清理这个磁盘，或在「工具与备份」里删掉旧备份后重试。", left=left, backups=backups))
 
 
 def explain(exc, *, where, device_root=None, backups=None):
@@ -159,7 +159,7 @@ def explain(exc, *, where, device_root=None, backups=None):
         except (OSError, ValueError, TypeError):
             pass
     if where == "ipod" and device_root is not None:
-        text = ipod_full_message(device_root, done="iPod 已恢复到这一批开始之前的状态。请先删掉一些内容后重试。")
+        text = ipod_full_message(device_root, done=tr("iPod 已恢复到这一批开始之前的状态。请先删掉一些内容后重试。"))
     elif where == "backup" and backups is not None:
         text = backup_full_message(backups)
     else:

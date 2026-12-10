@@ -11,6 +11,7 @@ import tempfile
 from version import __version__
 import cpuarch
 import system
+from i18n import tr
 
 
 def self_test(output):
@@ -31,9 +32,9 @@ def self_test(output):
         target = WriteTarget(checksum=WriteChecksum.HASH58, firewire_guid=guid, database_version=0x30)
         data = create_empty_library("self-test", target, supports_podcasts=True).prepared.itunes
         if not verify_hashab(sign_hashab(data, guid), guid):
-            raise ValueError("hashab 签名校验失败")
+            raise ValueError(tr("hashab 签名校验失败"))
         if not verify_hash58(sign_hash58(data, guid), guid):
-            raise ValueError("hash58 签名校验失败")
+            raise ValueError(tr("hash58 签名校验失败"))
         from wasmtime import _ffi
         return _ffi.filename
 
@@ -45,7 +46,7 @@ def self_test(output):
         out = subprocess.run([get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-version"],
                              capture_output=True, text=True, timeout=30, **system.NO_WINDOW)
         if out.returncode or "ffmpeg version" not in out.stdout:
-            raise ValueError(out.stderr[-200:] or "ffmpeg -version 失败")
+            raise ValueError(out.stderr[-200:] or tr("ffmpeg -version 失败"))
         return out.stdout.splitlines()[0]
 
     check("ffmpeg", ffmpeg_check)
@@ -59,7 +60,7 @@ def self_test(output):
         mac = system.MAC
         tool = encoders.afconvert() if mac else encoders.refalac()
         if not tool:
-            raise ValueError("缺少 afconvert" if mac else "缺少 refalac64.exe")
+            raise ValueError(tr("缺少 afconvert") if mac else tr("缺少 refalac64.exe"))
         with tempfile.TemporaryDirectory(prefix="classicdrop-selftest") as tmp:
             tmp = Path(tmp)
             source = tmp / "tone.wav"
@@ -78,19 +79,19 @@ def self_test(output):
                     ["-f", "m4af", "-d", "aac", "-b", "256000", "-c", "2", "-l", "Stereo", "-s", "2", "-q", "127"],
                     ["-i", str(source)], "pcm_f32le", destination)
                 if not destination.is_file():
-                    raise ValueError("afconvert 没有产出 m4a")
+                    raise ValueError(tr("afconvert 没有产出 m4a"))
             else:
                 exe, env = tool
                 encoded = subprocess.run([exe, str(source), "-o", str(destination), "--silent"],
                                          capture_output=True, env=env, timeout=60, **system.NO_WINDOW)
                 if encoded.returncode or not destination.is_file():
-                    raise ValueError(encoded.stderr.decode("utf8", "replace")[-200:] or "refalac 编码失败")
+                    raise ValueError(encoded.stderr.decode("utf8", "replace")[-200:] or tr("refalac 编码失败"))
             from imageio_ffmpeg import get_ffmpeg_exe
             decoded = subprocess.run([get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error",
                               "-i", str(destination), "-f", "null", "-"],
                              capture_output=True, timeout=30, **system.NO_WINDOW)
             if decoded.returncode:
-                raise ValueError("ffmpeg 无法解码编码器输出")
+                raise ValueError(tr("ffmpeg 无法解码编码器输出"))
         return tool if mac else tool[0]
 
     check("afconvert" if system.MAC else "refalac", encoder_check)
@@ -103,10 +104,10 @@ def self_test(output):
             import certifi
             ca = Path(certifi.where())
             if not ca.is_file():
-                raise ValueError("缺少 certifi 根证书文件")
+                raise ValueError(tr("缺少 certifi 根证书文件"))
         count = ctx.cert_store_stats().get("x509_ca", 0)
         if count <= 0:
-            raise ValueError("未加载任何 CA 根证书")
+            raise ValueError(tr("未加载任何 CA 根证书"))
         return f"{count} CAs"
 
     check("certs", certs_check)
@@ -132,7 +133,7 @@ def self_test(output):
                       root / "vendor/iPodDB/iTunesDB/writer/calcHashAB.NOTICE"]
         missing = [path.name for path in wanted if not path.is_file()]
         if missing:
-            raise ValueError("缺少许可文件：" + "、".join(missing))
+            raise ValueError(tr("缺少许可文件：") + tr("、").join(missing))
         return f"{len(wanted)} files"
 
     check("licenses", licenses_check)

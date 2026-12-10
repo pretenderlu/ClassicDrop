@@ -1,4 +1,5 @@
 import gc
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ import tkinter as tk
 import unittest
 from unittest.mock import patch
 
+os.environ.setdefault("CLASSICDROP_LANGUAGE", "zh")
 import system
 import app
 from updates import PROJECT_URL, Release, UpdateError, UpdateInfo

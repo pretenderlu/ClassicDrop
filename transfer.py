@@ -31,6 +31,7 @@ from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_MODES, clean_lyrics, has_timesta
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, prepare_covers, publish_covers, settle_covers
 from removal import (GENIUS, checked_receipt, genius_source, merge_receipt, quarantine, removal_receipt,
                      settle_removal)
+from i18n import tr
 
 NEW_FILE = re.compile(r"iPod_Control/Music/F\d{2}/CD[0-9A-F]{12}\.(?:mp3|m4a|m4b|wav|m4v)", re.I)
 ALLOWED_EXTRAS = {SD, *(f"{SQLITE_DIR}/{name}" for name in SQLITE_NAMES)}
@@ -286,12 +287,12 @@ def has_pending_recovery(root):
 @contextmanager
 def device_lock(device):
     if not device.writable:
-        raise ValueError("设备处于只读状态，无法写入。")
+        raise ValueError(tr("设备处于只读状态，无法写入。"))
     path = inside(device.root, "iPod_Control/iTunes/iTunesLock")
     lock_target = inside(device.root, device.lock_target_relative)
     with system.lock_file(path, lock_target) as release_database:
         if not device.synthesized_db and fingerprint(inside(device.root, device.db_relative)) != device.version:
-            raise ValueError("读取后曲库已改变。请刷新设备，再传入歌曲。")
+            raise ValueError(tr("读取后曲库已改变。请刷新设备，再传入歌曲。"))
         yield release_database
 
 
@@ -306,12 +307,12 @@ def backup_bytes(destination, data, digest):
                 out.flush()
                 system.flush_to_disk(out.fileno())
             if fingerprint(temp) != digest:
-                raise OSError("电脑上的备份校验失败。")
+                raise OSError(tr("电脑上的备份校验失败。"))
             os.replace(temp, destination)
         finally:
             temp.unlink(missing_ok=True)
     if fingerprint(destination) != digest:
-        raise OSError(f"电脑上的备份文件未通过校验：{destination}")
+        raise OSError(tr("电脑上的备份文件未通过校验：{destination}", destination=destination))
     try:
         os.utime(destination, None)
         os.utime(destination.parent, None)
@@ -340,14 +341,14 @@ def _publish_extras(device, extra_records, extra_bytes):
     part = _stage_file(device, "extra.part")
     for rel, old_sha, new_sha, _ in extra_records:
         if rel not in ALLOWED_EXTRAS:
-            raise ValueError(f"伴随曲库路径无效：{rel}")
+            raise ValueError(tr("伴随曲库路径无效：{rel}", rel=rel))
         target = inside(device.root, rel)
         target.parent.mkdir(parents=True, exist_ok=True)
         part.unlink(missing_ok=True)
         write_file(part, extra_bytes[rel])
         actual_old = fingerprint(target) if target.is_file() else None
         if fingerprint(part) != new_sha or actual_old != old_sha:
-            raise OSError(f"伴随曲库写入前未通过校验：{target.name}")
+            raise OSError(tr("伴随曲库写入前未通过校验：{name}", name=target.name))
         os.replace(part, target)
 
 
@@ -361,27 +362,27 @@ def _settle_extras(device, extra_records, backup_dir, committed, part=None):
     part = part or _stage_file(device, "extra.part")
     for rel, old_sha, new_sha, backup_name in reversed(extra_records):
         if rel not in ALLOWED_EXTRAS:
-            raise ValueError(f"伴随曲库恢复记录路径无效：{rel}")
+            raise ValueError(tr("伴随曲库恢复记录路径无效：{rel}", rel=rel))
         target = inside(device.root, rel)
         actual = fingerprint(target) if target.is_file() else None
         wanted = new_sha if committed else old_sha
         if actual == wanted:
             continue
         if committed or actual not in (new_sha, None):
-            raise OSError(f"伴随曲库文件已变化，保留恢复记录：{target.name}")
+            raise OSError(tr("伴随曲库文件已变化，保留恢复记录：{name}", name=target.name))
         if old_sha is None:
             target.unlink(missing_ok=True)
         else:
             if backup_dir is None or not backup_name:
-                raise ValueError("请在发起操作的电脑上打开「恢复中断操作」。")
+                raise ValueError(tr("请在发起操作的电脑上打开「恢复中断操作」。"))
             data = (backup_dir / backup_name).read_bytes()
             if hashlib.sha256(data).hexdigest() != old_sha:
-                raise OSError(f"电脑上的伴随曲库备份未通过校验：{backup_name}")
+                raise OSError(tr("电脑上的伴随曲库备份未通过校验：{backup_name}", backup_name=backup_name))
             target.parent.mkdir(parents=True, exist_ok=True)
             part.unlink(missing_ok=True)
             write_file(part, data)
             if fingerprint(part) != old_sha:
-                raise OSError(f"恢复伴随曲库时校验失败：{target.name}")
+                raise OSError(tr("恢复伴随曲库时校验失败：{name}", name=target.name))
             os.replace(part, target)
 
 
@@ -459,22 +460,19 @@ def _repair_swap(root, stage, backups):
         if staged.is_file() and fingerprint(staged) == after and _swap_was_last_step(root, stage, plan):
             os.replace(staged, live)
             if fingerprint(live) != after:
-                raise OSError(f"把暂存的新曲库放回原位后校验失败。已保留暂存文件：{folder}")
+                raise OSError(tr("把暂存的新曲库放回原位后校验失败。已保留暂存文件：{folder}", folder=folder))
             diagnostics.log.warning("上次写入在替换曲库时中断，已把暂存的新曲库放回原位")
             return "forward"
         source = _library_backup(backups, Path(db_rel).name, before)
         if source is None:
             raise ValueError(
-                "上次写入在替换曲库索引的最后一步中断，设备上暂时没有曲库索引。"
-                "暂存的新曲库不完整，这台电脑上也没有那次写入前的备份，无法自动还原。\n"
-                "请把 iPod 接回当时操作的电脑，再打开 ClassicDrop。机内的音频文件都还在。\n"
-                f"暂存目录：{folder}")
+                tr("上次写入在替换曲库索引的最后一步中断，设备上暂时没有曲库索引。暂存的新曲库不完整，这台电脑上也没有那次写入前的备份，无法自动还原。\n请把 iPod 接回当时操作的电脑，再打开 ClassicDrop。机内的音频文件都还在。\n暂存目录：{folder}", folder=folder))
         temp = inside(root, db_rel + RESTORE_SUFFIX)
         temp.unlink(missing_ok=True)
         write_file(temp, source.read_bytes())
         if fingerprint(temp) != before:
             temp.unlink(missing_ok=True)
-            raise OSError("从电脑备份还原曲库时校验失败，设备未改动。")
+            raise OSError(tr("从电脑备份还原曲库时校验失败，设备未改动。"))
         os.replace(temp, live)
         diagnostics.log.warning("上次写入在替换曲库时中断，已用电脑上的备份还原原曲库")
         return "back"
@@ -516,7 +514,7 @@ def recover(device, backups=None):
     plan = None
     if journal.exists():
         if journal.stat().st_size > 32 * 1024 * 1024:
-            raise ValueError("中断记录超出可读取范围。")
+            raise ValueError(tr("中断记录超出可读取范围。"))
         plan = json.loads(journal.read_text(encoding="utf8"))
     deletion = plan is not None and plan.get("version") == 2
     covers = plan is not None and plan.get("version") == 3
@@ -528,31 +526,31 @@ def recover(device, backups=None):
     if extras:
         allowed.add("extra.part")
     if {p.name for p in folder.iterdir() if not system.junk_file(p.name)} - allowed:
-        raise ValueError(f"暂存目录内含有无法识别的文件，请检查：{folder}")
+        raise ValueError(tr("暂存目录内含有无法识别的文件，请检查：{folder}", folder=folder))
     if plan is not None:
         db_rel = plan.get("db") or device.db_relative
         if db_rel not in (DB, CDB):
-            raise ValueError("中断记录中的主曲库路径无效。")
+            raise ValueError(tr("中断记录中的主曲库路径无效。"))
         live = inside(device.root, db_rel)
         current = fingerprint(live) if live.is_file() else None
         synthesized = bool(plan.get("synthesized"))
         before_matches = (current is None if synthesized else current == plan["before"])
         committed = current == plan["after"]
         if plan["version"] not in (1, 2, 3) or not (before_matches or committed):
-            raise ValueError(f"曲库与中断记录不一致。已保留暂存文件：{folder}")
+            raise ValueError(tr("曲库与中断记录不一致。已保留暂存文件：{folder}", folder=folder))
         backup_dir = (Path(backups) / device.backup_key / plan["before"][:20]) if backups is not None else None
         if extras:
             _settle_extras(device, extras, backup_dir, committed=committed)
         if covers:
             receipt, cover_backup_dir = checked_receipt(device, plan, backups, "covers")
             if plan["files"] != receipt["files"]:
-                raise ValueError("暂存歌曲列表与电脑上的备份记录不符。")
+                raise ValueError(tr("暂存歌曲列表与电脑上的备份记录不符。"))
             settle_covers(device, receipt["covers"], cover_backup_dir, committed=committed)
         if deletion:
             settle_removal(device, plan, backups, committed=committed)
         elif before_matches:
             if not synthesized and current != device.version:
-                raise ValueError("请刷新曲库后重试恢复。")
+                raise ValueError(tr("请刷新曲库后重试恢复。"))
             if synthesized:
                 # A shuffle that only has iTunesSD is read from that file, and after an interruption it may
                 # have been read from the one this batch published. The one back in place now is what counts.
@@ -563,18 +561,18 @@ def recover(device, backups=None):
             removals = []
             for rel, size, sha in plan["files"]:
                 if not NEW_FILE.fullmatch(rel) or rel.casefold() in protected:
-                    raise ValueError("中断记录中有非本次可清理的音乐文件。")
+                    raise ValueError(tr("中断记录中有非本次可清理的音乐文件。"))
                 candidate = inside(device.root, rel)
                 if candidate.exists():
                     if candidate.stat().st_size != size or fingerprint(candidate) != sha:
-                        raise ValueError(f"暂存的歌曲已被改动，已保留：{rel}")
+                        raise ValueError(tr("暂存的歌曲已被改动，已保留：{rel}", rel=rel))
                     removals.append(candidate)
             for file in removals:
                 file.unlink()
         if plan.get("counts") and committed:
             _retire_play_counts(device, plan["counts"])
     elif _stage_file(device, "media.part").exists() or _stage_file(device, "new.db").exists():
-        raise ValueError(f"缺少传输记录，已保留暂存文件：{folder}")
+        raise ValueError(tr("缺少传输记录，已保留暂存文件：{folder}", folder=folder))
     if covers:
         _stage_file(device, "cover.part").unlink(missing_ok=True)
     if extras:
@@ -598,31 +596,31 @@ def recover_lyrics(device, backups=None):
         if system.junk_file(entry.name):
             continue
         if entry.name not in base_allowed and not _LYRICS_ORIG_FILE.fullmatch(entry.name):
-            raise ValueError(f"歌词暂存目录内含有无法识别的文件，请检查：{folder}")
+            raise ValueError(tr("歌词暂存目录内含有无法识别的文件，请检查：{folder}", folder=folder))
     journal = _lyrics_stage_file(device, "plan.json")
     plan = None
     if journal.exists():
         if journal.stat().st_size > 16 * 1024 * 1024:
-            raise ValueError("歌词中断记录超出可读取范围。")
+            raise ValueError(tr("歌词中断记录超出可读取范围。"))
         plan = json.loads(journal.read_text(encoding="utf8"))
     if plan is not None:
         if plan.get("version") != 1:
-            raise ValueError(f"无法识别的歌词中断记录版本。已保留暂存文件：{folder}")
+            raise ValueError(tr("无法识别的歌词中断记录版本。已保留暂存文件：{folder}", folder=folder))
         db_rel = plan.get("db", DB)
         if db_rel not in (DB, CDB):
-            raise ValueError("歌词中断记录中的曲库路径无效。")
+            raise ValueError(tr("歌词中断记录中的曲库路径无效。"))
         current = fingerprint(inside(device.root, db_rel))
         marker_done = _lyrics_stage_file(device, "committed.ok").is_file()
         if plan["before"] == plan["after"]:
             if current != plan["before"]:
-                raise ValueError(f"曲库与歌词中断记录不一致。已保留暂存文件：{folder}")
+                raise ValueError(tr("曲库与歌词中断记录不一致。已保留暂存文件：{folder}", folder=folder))
             committed = marker_done
             rolled_back = not marker_done
         else:
             committed = current == plan["after"]
             rolled_back = current == plan["before"]
             if not (committed or rolled_back):
-                raise ValueError(f"曲库与歌词中断记录不一致。已保留暂存文件：{folder}")
+                raise ValueError(tr("曲库与歌词中断记录不一致。已保留暂存文件：{folder}", folder=folder))
         extras = plan.get("extras", ())
         backup_dir = (Path(backups) / device.backup_key / plan["before"][:20]) if backups is not None else None
         if extras:
@@ -632,18 +630,18 @@ def recover_lyrics(device, backups=None):
         if rolled_back:
             for rel, old_size, old_sha, new_size, new_sha, backup_name in plan.get("files", ()):
                 if not rel.casefold().startswith(MUSIC.casefold() + "/") or not _LYRICS_ORIG_FILE.fullmatch(backup_name):
-                    raise ValueError("歌词中断记录中的音频路径无效。")
+                    raise ValueError(tr("歌词中断记录中的音频路径无效。"))
                 live = inside(device.root, rel)
                 saved = _lyrics_stage_file(device, backup_name)
                 if live.is_file() and live.stat().st_size == old_size and fingerprint(live) == old_sha:
                     continue
                 if not saved.is_file() or saved.stat().st_size != old_size or fingerprint(saved) != old_sha:
-                    raise ValueError(f"无法验证歌词回滚副本，已保留现场：{rel}")
+                    raise ValueError(tr("无法验证歌词回滚副本，已保留现场：{rel}", rel=rel))
                 os.replace(saved, live)
                 if fingerprint(live) != old_sha:
-                    raise OSError(f"回滚歌词修改的音频后校验失败：{rel}")
+                    raise OSError(tr("回滚歌词修改的音频后校验失败：{rel}", rel=rel))
     elif _lyrics_stage_file(device, "media.part").exists() or _lyrics_stage_file(device, "new.db").exists():
-        raise ValueError(f"缺少歌词中断记录，已保留暂存文件：{folder}")
+        raise ValueError(tr("缺少歌词中断记录，已保留暂存文件：{folder}", folder=folder))
     for entry in list(folder.iterdir()):
         if not system.junk_file(entry.name):
             entry.unlink(missing_ok=True)
@@ -677,12 +675,12 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
     counts = None
     if ratings:
         if any(type(value) is not int or not 0 <= value <= 100 for value in ratings.values()):
-            raise ValueError("评级必须在 0 到 100 之间。")
+            raise ValueError(tr("评级必须在 0 到 100 之间。"))
         # Stars given on the iPod live in its Play Counts file and would override the library's,
         # so they are merged into the library here and the file is retired with the commit.
         device, counts = with_listening(device)
         if not set(ratings) <= {t.track_id for t in device.library.snapshot.tracks}:
-            raise ValueError("有曲目已不在当前曲库中。请刷新后再操作。")
+            raise ValueError(tr("有曲目已不在当前曲库中。请刷新后再操作。"))
         desired = replace(device.library.snapshot, tracks=tuple(
             replace(t, rating=ratings[t.track_id]) if t.track_id in ratings else t for t in device.library.snapshot.tracks))
     elif ready or repair_covers or (custom_covers and desired is None):
@@ -729,9 +727,9 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
                 except Exception as exc:
                     err = diagnostics.friendly_error(exc)
             if err is None and tid in add_by_tid and device.supports_podcasts and is_podcast(add_by_tid[tid].track):
-                tr = add_by_tid[tid].track
-                if (tr.album, tr.album_artist or tr.artist) in non_pod_albums:
-                    err = f"播客节目「{tr.album or '未命名'}」与同作者的音乐专辑同名，请区分播客节目名称后再传入。"
+                track = add_by_tid[tid].track
+                if (track.album, track.album_artist or track.artist) in non_pod_albums:
+                    err = tr("播客节目「{value}」与同作者的音乐专辑同名，请区分播客节目名称后再传入。", value=track.album or tr('未命名'))
             if err is not None:
                 diagnostics.log.warning("跳过冲突或变动的媒体「%s」：%s", label, err)
                 failed_out.append((orig_key, label, err))
@@ -776,7 +774,7 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
     covers, missing = prepare_covers(device, additions, desired, paths, stack, report, **cover_kwargs)
     if not covers and not additions and (desired is None or desired == before):
         return None, (0, missing if (repair_covers or custom_covers) else skipped, None)
-    report("生成曲库并核对原有曲目、播放列表及设备校验值…")
+    report(tr("生成曲库并核对原有曲目、播放列表及设备校验值…"))
     genius = None
     sqlite_set = None
     after_snapshot = None
@@ -797,7 +795,7 @@ def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_pl
         after_snapshot = prepared.snapshot
         if ratings and any((made.rating, made.play_count) != (wanted.rating, wanted.play_count)
                            for made, wanted in zip(prepared.snapshot.tracks, desired.tracks, strict=True)):
-            raise ValueError("新曲库的评级或播放次数与预期不一致。")
+            raise ValueError(tr("新曲库的评级或播放次数与预期不一致。"))
         if on_device is not None and prepared.genius is not None:
             genius = on_device, prepared.genius
     extra_bytes = {}
@@ -824,9 +822,9 @@ def _write_backups_and_plan(device, backups, database, new_hash, *, additions, c
         needed += peak
     if shutil.disk_usage(device.root).free < needed:
         raise space.NoSpaceError(space.ipod_full_message(
-            device.root, needed=needed, done="这一批没有写入。请先在 iPod 上删掉一些内容后重试。"))
+            device.root, needed=needed, done=tr("这一批没有写入。请先在 iPod 上删掉一些内容后重试。")))
     if Path(backups).resolve().is_relative_to(device.root):
-        raise ValueError("曲库备份必须存放在电脑上。")
+        raise ValueError(tr("曲库备份必须存放在电脑上。"))
     backup_dir = Path(backups) / device.backup_key / device.version[:20]
     backup = backup_bytes(backup_dir / Path(device.db_relative).name, device.original, device.version)
     receipt = None
@@ -900,15 +898,15 @@ def _commit_stage(device, backups, database, new_hash, backup, plan, receipt, ad
         staged_db = _stage_file(device, "new.db")
         write_file(staged_db, database)
         if fingerprint(staged_db) != new_hash:
-            raise OSError("iPod 上的暂存曲库校验失败。")
+            raise OSError(tr("iPod 上的暂存曲库校验失败。"))
         if receipt is not None:
             quarantine(device, receipt, report)
         total_bytes = sum(item.dependency.size for item in additions)
         done_bytes = 0
         for idx, item in enumerate(additions, 1):
             check(cancelled)
-            verb = ("正在写入视频" if is_video(item.track) else "正在写入播客" if is_podcast(item.track)
-                    else "复制并校验")
+            verb = (tr("正在写入视频") if is_video(item.track) else tr("正在写入播客") if is_podcast(item.track)
+                    else tr("复制并校验"))
             text = f"{verb} {idx}/{len(additions)} · {item.track.title}"
             report(copied(text, idx, len(additions), done_bytes, total_bytes))
             temp = _stage_file(device, "media.part")
@@ -925,45 +923,45 @@ def _commit_stage(device, backups, database, new_hash, backup, plan, receipt, ad
                 out.flush()
                 system.flush_to_disk(out.fileno())
             if temp.stat().st_size != item.dependency.size or fingerprint(temp) != item.dependency.sha256:
-                raise OSError(f"源文件变动或写入不完整：{item.source.name}")
+                raise OSError(tr("源文件变动或写入不完整：{name}", name=item.source.name))
             destination = inside(device.root, item.dependency.relative_path)
             destination.parent.mkdir(parents=True, exist_ok=True)
             # On Windows rename refuses to replace an existing destination.
             temp.rename(destination)
         if covers:
             check(cancelled)
-            report("写入并核对原厂封面索引及缩略图…")
+            report(tr("写入并核对原厂封面索引及缩略图…"))
             publish_covers(device, covers)
         if extra_records:
             check(cancelled)
-            report("写入并核对设备伴随曲库…")
+            report(tr("写入并核对设备伴随曲库…"))
             if device.synthesized_db:
                 # Release lock reference on iTunesSD before replacing it on Windows.
                 release_database()
             _publish_extras(device, extra_records, extra_bytes)
         # The last chance to stop. Everything so far is undone by recover(); from here on the batch goes in.
         check(cancelled)
-        report(committing("提交曲库…"))
+        report(committing(tr("提交曲库…")))
         live = inside(device.root, device.db_relative)
         if not device.synthesized_db and fingerprint(live) != device.version:
-            raise ValueError("传输期间曲库发生变化。")
+            raise ValueError(tr("传输期间曲库发生变化。"))
         # Windows replace needs the destination closed; iTunesLock stays exclusive.
         release_database()
         os.replace(staged_db, live)
         if fingerprint(live) != new_hash:
-            raise OSError(f"写入后的曲库校验失败。电脑上的备份在：{backup}")
+            raise OSError(tr("写入后的曲库校验失败。电脑上的备份在：{backup}", backup=backup))
     except Exception as exc:
         try:
             recover(device, backups)
         except Exception as recovery_error:
-            raise OSError(f"{exc}\n恢复记录已保留。重新连接后点「恢复中断操作」。\n{recovery_error}") from exc
+            raise OSError(tr("{exc}\n恢复记录已保留。重新连接后点「恢复中断操作」。\n{recovery_error}", exc=exc, recovery_error=recovery_error)) from exc
         raise
     if removed:
-        report("曲库已提交，正在更新播放记录并释放存储空间…")
+        report(tr("曲库已提交，正在更新播放记录并释放存储空间…"))
     try:
         recover(device, backups)
     except (OSError, ValueError) as exc:
-        raise OSError(f"曲库已写入，暂存记录尚未处理完。请刷新后点「恢复中断操作」。\n{exc}") from exc
+        raise OSError(tr("曲库已写入，暂存记录尚未处理完。请刷新后点「恢复中断操作」。\n{exc}", exc=exc)) from exc
 
 
 def transfer(device, files, backups, report=lambda _: None, *, desired=None, remove_ids=(),
@@ -984,24 +982,24 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
     begun (the line reported with committing=True) it is no longer looked at.
     """
     if cover_mode not in COVER_MODES:
-        raise ValueError("不支持的封面填充方式。")
+        raise ValueError(tr("不支持的封面填充方式。"))
     if lyrics_mode not in LYRICS_MODES:
-        raise ValueError("不支持的歌词处理方式。")
+        raise ValueError(tr("不支持的歌词处理方式。"))
     removed = frozenset(remove_ids)
     library_edit = desired is not None or bool(custom_covers)
     if sum((bool(files) or bool(extra_playlist_track_ids), library_edit, bool(removed),
             delete_playlist_id is not None, repair_covers, bool(ratings))) > 1:
-        raise ValueError("传歌、删除和其他编辑需要分别提交。")
+        raise ValueError(tr("传歌、删除和其他编辑需要分别提交。"))
     if playlist_id is not None and new_playlist_name is not None:
-        raise ValueError("一次传输只能选择一个目标播放列表。")
+        raise ValueError(tr("一次传输只能选择一个目标播放列表。"))
     if (playlist_id is not None or new_playlist_name is not None) and not (files or extra_playlist_track_ids):
-        raise ValueError("请先选择要传入播放列表的歌曲。")
+        raise ValueError(tr("请先选择要传入播放列表的歌曲。"))
     if not device.writable:
-        raise ValueError("设备处于只读状态。")
+        raise ValueError(tr("设备处于只读状态。"))
     if device.synthesized_db and inside(device.root, STAGE).exists():
         # A shuffle without an iTunesDB is read from iTunesSD, possibly the one an unfinished batch published.
         # Settling that batch changes the file again, so writing on top of what was read could lose songs.
-        raise ValueError("这台 iPod 上有一批没有完成的写入。请先点「工具与备份 → 恢复中断操作」，再重新操作。")
+        raise ValueError(tr("这台 iPod 上有一批没有完成的写入。请先点「工具与备份 → 恢复中断操作」，再重新操作。"))
     if new_playlist_name is not None:
         validate_playlist_name(device.library.snapshot, new_playlist_name)
     ordered_files = tuple(files)
@@ -1132,10 +1130,10 @@ def _settle_replace_journal(device, backups, report=lambda _: None):
     if not journal_path.is_file():
         return 0
     if journal_path.stat().st_size > 16 * 1024 * 1024:
-        raise ValueError("替换中断记录超出可读取范围。")
+        raise ValueError(tr("替换中断记录超出可读取范围。"))
     data = json.loads(journal_path.read_text(encoding="utf8"))
     if data.get("version") != 1 or not isinstance(data.get("pairs"), list):
-        raise ValueError("替换中断记录格式无效，已保留现场。")
+        raise ValueError(tr("替换中断记录格式无效，已保留现场。"))
     pairs = [(int(o), int(n)) for o, n in data["pairs"]]
     stats_raw = data.get("stats") or {}
     new_to_stats = {int(k): (int(v[0]), int(v[1])) for k, v in stats_raw.items()}
@@ -1148,7 +1146,7 @@ def _settle_replace_journal(device, backups, report=lambda _: None):
     active_pairs = [(o, n) for o, n in pairs if n in live_ids]
 
     if not data.get("migrated") and active_pairs:
-        report(f"正在将原曲歌单与评级迁移至新曲目（{len(active_pairs)} 项）…")
+        report(tr("正在将原曲歌单与评级迁移至新曲目（{n} 项）…", n=len(active_pairs)))
         old_to_new = {o: n for o, n in active_pairs if o in live_ids}
         migrated = _apply_replace_migration(
             snap, old_to_new, new_to_stats, target_playlist_id=target_pl_id,
@@ -1163,7 +1161,7 @@ def _settle_replace_journal(device, backups, report=lambda _: None):
 
     remaining_old = [o for o, n in pairs if o in live_ids and n in live_ids]
     if remaining_old:
-        report(f"正在清理被替换的原曲目（{len(remaining_old)} 项）…")
+        report(tr("正在清理被替换的原曲目（{n} 项）…", n=len(remaining_old)))
         transfer(cur_dev, (), backups, report, remove_ids=remaining_old, remove_music_only=False)
 
     journal_path.unlink(missing_ok=True)
@@ -1207,7 +1205,7 @@ def send_batches(device, keys, reviewed, formats, *, lyrics_mode=DEFAULT_LYRICS_
     for index, key in enumerate(keys, 1):
         check(cancelled)
         if total >= 50 and (index == 1 or index % 50 == 0 or index == total):
-            report(counted(f"正在估算所需空间 {index}/{total}", index, total))
+            report(counted(tr("正在估算所需空间 {index}/{total}", index=index, total=total), index, total))
         song = reviewed[key]
         mode = formats.get(key, song.mode)
         if not device.supports_alac and mode in ALAC_MODES:
@@ -1374,8 +1372,7 @@ def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *
                 replaced_count = _settle_replace_journal(dev2, backups, report)
             except Exception as exc:
                 raise OSError(
-                    f"新曲目已安全写入 iPod，但替换收尾（迁移歌单或清理原曲）中断。"
-                    f"重新连接后点「工具与备份 → 恢复中断操作」即可自动完成剩余替换。\n{exc}"
+                    tr("新曲目已安全写入 iPod，但替换收尾（迁移歌单或清理原曲）中断。重新连接后点「工具与备份 → 恢复中断操作」即可自动完成剩余替换。\n{exc}", exc=exc)
                 ) from exc
 
     if stopped is not None:
@@ -1434,7 +1431,7 @@ def scan_device_lyrics(device, report=lambda _: None):
             continue
         scanned += 1
         if idx == 1 or idx % 25 == 0 or idx == len(tracks):
-            report(counted(f"正在检查机内歌词 {idx}/{len(tracks)} · {track.title}", idx, len(tracks)))
+            report(counted(tr("正在检查机内歌词 {idx}/{n} · {title}", idx=idx, n=len(tracks), title=track.title), idx, len(tracks)))
         raw = read_embedded_lyrics(path)
         norm = normalize_newlines(raw).strip("\n") if raw else ""
         if norm:
@@ -1465,16 +1462,16 @@ def update_device_lyrics(device, updates, backups, report=lambda _: None):
     Returns (rewritten_audio_count, flag_only_count, backup_path_or_None).
     """
     if not device.writable:
-        raise ValueError("设备处于只读状态，无法写入歌词。")
+        raise ValueError(tr("设备处于只读状态，无法写入歌词。"))
     if not device.supports_lyrics:
-        raise ValueError("当前连接的 iPod 机型不支持原厂歌词显示。")
+        raise ValueError(tr("当前连接的 iPod 机型不支持原厂歌词显示。"))
     if not updates:
         return 0, 0, None
     temp_root = Path(tempfile.gettempdir()).resolve()
     if temp_root.is_relative_to(device.root):
-        raise ValueError("修改歌词需要电脑上的临时目录。")
+        raise ValueError(tr("修改歌词需要电脑上的临时目录。"))
     if Path(backups).resolve().is_relative_to(device.root):
-        raise ValueError("曲库备份必须存放在电脑上。")
+        raise ValueError(tr("曲库备份必须存放在电脑上。"))
 
     with device_lock(device) as release_database, tempfile.TemporaryDirectory(
         prefix="ClassicDrop-lyrics-", dir=temp_root
@@ -1494,14 +1491,14 @@ def update_device_lyrics(device, updates, backups, report=lambda _: None):
         for idx, (tid, raw_text) in enumerate(updates.items(), 1):
             track = by_id.get(tid)
             if track is None:
-                raise ValueError("有曲目已不在当前曲库中，请刷新后再试。")
+                raise ValueError(tr("有曲目已不在当前曲库中，请刷新后再试。"))
             rel = track.metadata.location
             if not rel or not rel.casefold().startswith(MUSIC.casefold() + "/") or not supports_embedded_lyrics(rel):
-                raise ValueError(f"「{track.title}」的音频格式不支持写入 iPod 原厂歌词（仅支持 MP3 和 M4A）。")
+                raise ValueError(tr("「{title}」的音频格式不支持写入 iPod 原厂歌词（仅支持 MP3 和 M4A）。", title=track.title))
             live = inside(device.root, rel)
             if not live.is_file():
-                raise ValueError(f"设备上找不到「{track.title}」的音频文件。")
-            report(counted(f"准备歌词 {idx}/{total} · {track.title}", idx, total))
+                raise ValueError(tr("设备上找不到「{title}」的音频文件。", title=track.title))
+            report(counted(tr("准备歌词 {idx}/{total} · {title}", idx=idx, total=total, title=track.title), idx, total))
             new_text = normalize_newlines(raw_text).strip("\n") if raw_text else ""
             cur_text = normalize_newlines(read_embedded_lyrics(live)).strip("\n")
             old_size = live.stat().st_size
@@ -1518,10 +1515,10 @@ def update_device_lyrics(device, updates, backups, report=lambda _: None):
                 tmp_copy = Path(workdir) / f"lyr-{idx}{live.suffix.lower()}"
                 shutil.copyfile(live, tmp_copy)
                 if not write_embedded_lyrics(tmp_copy, new_text):
-                    raise ValueError(f"「{track.title}」的音频格式不支持写入歌词。")
+                    raise ValueError(tr("「{title}」的音频格式不支持写入歌词。", title=track.title))
                 verify_text = normalize_newlines(read_embedded_lyrics(tmp_copy)).strip("\n")
                 if verify_text != new_text:
-                    raise OSError(f"写入歌词后复读校验不一致：{track.title}")
+                    raise OSError(tr("写入歌词后复读校验不一致：{title}", title=track.title))
                 new_size = tmp_copy.stat().st_size
                 new_sha = fingerprint(tmp_copy)
                 backup_name = f"old-{len(file_swaps) + 1}{live.suffix.lower()}"
@@ -1551,7 +1548,7 @@ def update_device_lyrics(device, updates, backups, report=lambda _: None):
         res_kwargs = {"lyrics": tuple(prepared_lyrics)}
         if sqlite_sources:
             res_kwargs["sqlite_sources"] = sqlite_sources
-        report("核对曲库歌词标志与设备校验值…")
+        report(tr("核对曲库歌词标志与设备校验值…"))
         prepared = prepared_database(
             device, (), desired,
             lyrics_updates=tuple(updated_tracks),
@@ -1569,7 +1566,7 @@ def update_device_lyrics(device, updates, backups, report=lambda _: None):
                   + sum(old_sz + max(0, new_sz - old_sz) for _, _, old_sz, _, new_sz, _, _ in file_swaps)
                   + (max((new_sz for _, _, _, _, new_sz, _, _ in file_swaps), default=0)))
         if shutil.disk_usage(device.root).free < needed:
-            raise OSError("iPod 可用空间不足，无法安全暂存歌词修改。")
+            raise OSError(tr("iPod 可用空间不足，无法安全暂存歌词修改。"))
 
         backup_dir = Path(backups) / device.backup_key / device.version[:20]
         backup = backup_bytes(backup_dir / Path(device.db_relative).name, device.original, device.version)
@@ -1601,7 +1598,7 @@ def update_device_lyrics(device, updates, backups, report=lambda _: None):
         try:
             # 1. Stage verified originals on iPod first so pre-commit crash can always restore byte-for-byte.
             for idx, (rel, _, old_sz, old_sh, _, _, bname) in enumerate(file_swaps, 1):
-                report(counted(f"备份原音频 {idx}/{len(file_swaps)}…", idx, len(file_swaps)))
+                report(counted(tr("备份原音频 {idx}/{n}…", idx=idx, n=len(file_swaps)), idx, len(file_swaps)))
                 src_live = inside(device.root, rel)
                 dst_bak = _lyrics_stage_file(device, bname)
                 with src_live.open("rb") as src, dst_bak.open("xb") as out:
@@ -1609,62 +1606,62 @@ def update_device_lyrics(device, updates, backups, report=lambda _: None):
                     out.flush()
                     system.flush_to_disk(out.fileno())
                 if dst_bak.stat().st_size != old_sz or fingerprint(dst_bak) != old_sh:
-                    raise OSError(f"暂存原音频副本校验失败：{rel}")
+                    raise OSError(tr("暂存原音频副本校验失败：{rel}", rel=rel))
 
             write_file(_lyrics_stage_file(device, "plan.tmp"), json.dumps(plan, separators=(",", ":")).encode("utf8"))
             os.replace(_lyrics_stage_file(device, "plan.tmp"), _lyrics_stage_file(device, "plan.json"))
             staged_db = _lyrics_stage_file(device, "new.db")
             write_file(staged_db, database)
             if fingerprint(staged_db) != new_hash:
-                raise OSError("iPod 上的暂存曲库校验失败。")
+                raise OSError(tr("iPod 上的暂存曲库校验失败。"))
 
             # 2. Replace modified audio files via atomic stage part + SHA-256 verification.
             part = _lyrics_stage_file(device, "media.part")
             for idx, (rel, tmp_copy, _, _, new_sz, new_sh, _) in enumerate(file_swaps, 1):
-                report(counted(f"写入更新后的歌词音频 {idx}/{len(file_swaps)}…", idx, len(file_swaps)))
+                report(counted(tr("写入更新后的歌词音频 {idx}/{n}…", idx=idx, n=len(file_swaps)), idx, len(file_swaps)))
                 part.unlink(missing_ok=True)
                 with tmp_copy.open("rb") as src, part.open("xb") as out:
                     shutil.copyfileobj(src, out, 1024 * 1024)
                     out.flush()
                     system.flush_to_disk(out.fileno())
                 if part.stat().st_size != new_sz or fingerprint(part) != new_sh:
-                    raise OSError(f"写入歌词音频校验失败：{rel}")
+                    raise OSError(tr("写入歌词音频校验失败：{rel}", rel=rel))
                 os.replace(part, inside(device.root, rel))
 
             if extra_records:
-                report("更新设备伴随歌词库…")
+                report(tr("更新设备伴随歌词库…"))
                 ex_part = _lyrics_stage_file(device, "extra.part")
                 for rel, _, new_ex_sha, _ in extra_records:
                     if rel not in ALLOWED_EXTRAS:
-                        raise ValueError(f"伴随曲库路径无效：{rel}")
+                        raise ValueError(tr("伴随曲库路径无效：{rel}", rel=rel))
                     target_ex = inside(device.root, rel)
                     target_ex.parent.mkdir(parents=True, exist_ok=True)
                     ex_part.unlink(missing_ok=True)
                     write_file(ex_part, extra_bytes[rel])
                     if fingerprint(ex_part) != new_ex_sha:
-                        raise OSError(f"伴随曲库写入校验失败：{target_ex.name}")
+                        raise OSError(tr("伴随曲库写入校验失败：{name}", name=target_ex.name))
                     os.replace(ex_part, target_ex)
 
-            report("提交曲库…")
+            report(tr("提交曲库…"))
             live_db = inside(device.root, device.db_relative)
             if fingerprint(live_db) != device.version:
-                raise ValueError("修改歌词期间曲库发生变化。")
+                raise ValueError(tr("修改歌词期间曲库发生变化。"))
             release_database()
             if new_hash != device.version:
                 os.replace(staged_db, live_db)
                 if fingerprint(live_db) != new_hash:
-                    raise OSError(f"写入后的曲库校验失败。电脑上的备份在：{backup}")
+                    raise OSError(tr("写入后的曲库校验失败。电脑上的备份在：{backup}", backup=backup))
             write_file(_lyrics_stage_file(device, "committed.ok"), b"ok")
         except Exception as exc:
             try:
                 recover_lyrics(device, backups)
             except Exception as rec_err:
-                raise OSError(f"{exc}\n恢复记录已保留。重新连接后点「恢复中断操作」。\n{rec_err}") from exc
+                raise OSError(tr("{exc}\n恢复记录已保留。重新连接后点「恢复中断操作」。\n{rec_err}", exc=exc, rec_err=rec_err)) from exc
             raise
         try:
             recover_lyrics(device, backups)
         except (OSError, ValueError) as exc:
-            raise OSError(f"歌词已写入，暂存记录尚未清理完。请刷新后点「恢复中断操作」。\n{exc}") from exc
+            raise OSError(tr("歌词已写入，暂存记录尚未清理完。请刷新后点「恢复中断操作」。\n{exc}", exc=exc)) from exc
         try:
             prune_backups(backups, device=device, keep=DEFAULT_BACKUP_KEEP,
                           protected_keys=frozenset({backup.parent.name}))
@@ -1686,32 +1683,32 @@ def organize_device_lyrics(device, backups, report=lambda _: None):
 def export_tracks(device, tracks, directory, report=lambda _: None):
     directory = Path(directory).resolve(strict=True)
     if directory.is_relative_to(device.root) or not directory.is_dir():
-        raise ValueError("请选择电脑上的导出文件夹。")
+        raise ValueError(tr("请选择电脑上的导出文件夹。"))
     if not device.synthesized_db and fingerprint(inside(device.root, device.db_relative)) != device.version:
-        raise ValueError("曲库已改变。请刷新设备。")
+        raise ValueError(tr("曲库已改变。请刷新设备。"))
     written = 0
     for track in tracks:
         try:
             location = track.metadata.location
             if not location.casefold().startswith(MUSIC.casefold() + "/"):
-                raise ValueError("这首歌没有可导出的本地音乐路径。")
+                raise ValueError(tr("这首歌没有可导出的本地音乐路径。"))
             source = inside(device.root, location)
             suffix = source.suffix.lower()
             if not re.fullmatch(r"\.[a-z0-9]{1,5}", suffix):
-                raise ValueError("设备文件扩展名无效。")
+                raise ValueError(tr("设备文件扩展名无效。"))
             title = " - ".join(s for s in (track.artist, track.title) if s)
             stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title)[:100].strip(" .") or str(track.track_id)
             if Path(stem + suffix).is_reserved():
                 stem = "_" + stem
             if not source.is_file():
-                raise ValueError("设备上找不到这首歌的音频文件。")
+                raise ValueError(tr("设备上找不到这首歌的音频文件。"))
             actual_size = source.stat().st_size
             if actual_size != track.size_bytes:
                 diagnostics.log.warning(
                     "导出音频大小与曲库记录不符，仍按实际文件导出：%s（曲库 %d 字节，磁盘 %d 字节）",
                     source.name, track.size_bytes, actual_size,
                 )
-            report(counted(f"导出 {written + 1}/{len(tracks)} · {track.title}", written + 1, len(tracks)))
+            report(counted(tr("导出 {value}/{n} · {title}", value=written + 1, n=len(tracks), title=track.title), written + 1, len(tracks)))
             with tempfile.NamedTemporaryFile(dir=directory, prefix=".classicdrop-", delete=False) as staged:
                 temp = Path(staged.name)
             try:
@@ -1721,7 +1718,7 @@ def export_tracks(device, tracks, directory, report=lambda _: None):
                     system.flush_to_disk(dst.fileno())
                 digest = fingerprint(temp)
                 if digest != fingerprint(source):
-                    raise OSError("导出文件校验失败。")
+                    raise OSError(tr("导出文件校验失败。"))
                 index = 1
                 while True:
                     name = stem if index == 1 else f"{stem} ({index})"
@@ -1741,5 +1738,5 @@ def export_tracks(device, tracks, directory, report=lambda _: None):
             finally:
                 temp.unlink(missing_ok=True)
         except Exception as exc:
-            raise OSError(f"已新导出 {written} 首。处理「{track.title}」时出错：{diagnostics.friendly_error(exc)}") from exc
+            raise OSError(tr("已新导出 {written} 首。处理「{title}」时出错：{value}", written=written, title=track.title, value=diagnostics.friendly_error(exc))) from exc
     return written

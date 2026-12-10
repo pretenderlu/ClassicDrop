@@ -17,6 +17,7 @@ from music_import import Cover, scan_inputs, thumbnail
 import podcast_feed
 import system
 import theme
+from i18n import tr
 
 PODCAST_CACHE = system.DATA / "PodcastCache"
 EPISODE_PAGE = 60
@@ -40,7 +41,7 @@ class PodcastFeedDialog(tk.Toplevel):
                  synced_guids=frozenset(), synced_titles=frozenset(), synced_books=frozenset()):
         super().__init__(parent)
         self.withdraw()
-        self.title("播客与有声书")
+        self.title(tr("播客与有声书"))
         self.px = theme.scaler(parent)
         self.parent = parent
         self.previous_grab = parent.grab_current()
@@ -76,9 +77,9 @@ class PodcastFeedDialog(tk.Toplevel):
         self.timer = None
 
         self.input_var = tk.StringVar(self)
-        self.source_var = tk.StringVar(self, SOURCES[0])
+        self.source_var = tk.StringVar(self, tr(SOURCES[0]))
         self.audiobook_var = tk.BooleanVar(self, False)
-        self.status_var = tk.StringVar(self, "在左侧点选订阅查看单集，或在上方搜索播客 / LibriVox 有声书，也可以粘贴 RSS 地址。")
+        self.status_var = tk.StringVar(self, tr("在左侧点选订阅查看单集，或在上方搜索播客 / LibriVox 有声书，也可以粘贴 RSS 地址。"))
         self.count_var = tk.StringVar(self)
         self._layout()
         self.bind("<Escape>", lambda _: self.cancel())
@@ -109,9 +110,9 @@ class PodcastFeedDialog(tk.Toplevel):
         side_head = tk.Frame(side, bg=theme.SIDE, padx=px(12), pady=px(10))
         side_head.grid(row=0, sticky="ew")
         side_head.columnconfigure(0, weight=1)
-        tk.Label(side_head, text="我的订阅", bg=theme.SIDE, fg=theme.NAVY, anchor="w",
+        tk.Label(side_head, text=tr("我的订阅"), bg=theme.SIDE, fg=theme.NAVY, anchor="w",
                  font=(theme.FONT, 11, "bold")).grid(row=0, column=0, sticky="w")
-        ttk.Button(side_head, text="+ 发现", style="Tool.TButton", command=self.show_discover).grid(row=0, column=1, sticky="e")
+        ttk.Button(side_head, text=tr("+ 发现"), style="Tool.TButton", command=self.show_discover).grid(row=0, column=1, sticky="e")
 
         sub_wrap = tk.Frame(side, bg=theme.SIDE)
         sub_wrap.grid(row=1, sticky="nsew", padx=px(6, 2), pady=px(0, 8))
@@ -141,16 +142,16 @@ class PodcastFeedDialog(tk.Toplevel):
         row = tk.Frame(top, bg=theme.BAR)
         row.grid(row=0, sticky="ew")
         row.columnconfigure(1, weight=1)
-        self.source_box = ttk.Combobox(row, textvariable=self.source_var, values=SOURCES, state="readonly", width=14)
+        self.source_box = ttk.Combobox(row, textvariable=self.source_var, values=[tr(s) for s in SOURCES], state="readonly", width=14)
         self.source_box.grid(row=0, column=0, padx=px(0, 8))
         self.source_box.bind("<<ComboboxSelected>>", lambda _: self._source_changed())
         self.entry = ttk.Entry(row, textvariable=self.input_var)
         self.entry.grid(row=0, column=1, sticky="ew", padx=px(0, 8))
         self.entry.bind("<Return>", lambda _: self.go())
-        self.go_button = ttk.Button(row, text="搜索 / 读取 RSS", command=self.go)
+        self.go_button = ttk.Button(row, text=tr("搜索 / 读取 RSS"), command=self.go)
         self.go_button.grid(row=0, column=2)
-        tk.Label(top, textvariable=self.status_var, bg=theme.BAR, fg=theme.MUTED, anchor="w",
-                 font=(theme.FONT, 9)).grid(row=1, sticky="ew", pady=px(6, 0))
+        theme.wrap_to_width(tk.Label(top, textvariable=self.status_var, bg=theme.BAR, fg=theme.MUTED, anchor="w",
+                                     justify="left", font=(theme.FONT, 9)), px(400)).grid(row=1, sticky="ew", pady=px(6, 0))
 
         body = tk.Frame(main, bg=theme.SURFACE, padx=px(12), pady=px(8))
         body.grid(row=1, sticky="nsew")
@@ -174,16 +175,16 @@ class PodcastFeedDialog(tk.Toplevel):
         hdr_btns.grid(row=0, column=2, padx=px(8, 0))
         # The user knows whether a show is an audiobook read in parts; downloads then arrive as audiobooks.
         # Below the buttons rather than beside them, so long show titles keep their room.
-        self.audiobook_check = ttk.Checkbutton(self.show_header, text="作为有声书导入（按章节顺序排列）",
+        self.audiobook_check = ttk.Checkbutton(self.show_header, text=tr("作为有声书导入（按章节顺序排列）"),
                                                variable=self.audiobook_var, command=self._toggle_audiobook)
         self.audiobook_check.grid(row=1, column=2, sticky="e", pady=px(4, 0))
-        self.sub_toggle_btn = ttk.Button(hdr_btns, text="订阅", command=self.toggle_current_subscription)
+        self.sub_toggle_btn = ttk.Button(hdr_btns, text=tr("订阅"), command=self.toggle_current_subscription)
         self.sub_toggle_btn.pack(side="left", padx=px(0, 5))
-        self.refresh_feed_btn = ttk.Button(hdr_btns, text="刷新", command=self.refresh_current_feed)
+        self.refresh_feed_btn = ttk.Button(hdr_btns, text=tr("刷新"), command=self.refresh_current_feed)
         self.refresh_feed_btn.pack(side="left", padx=px(0, 5))
-        self.recent_button = ttk.Button(hdr_btns, text="选最新 5 期", command=lambda: self._select_recent(5))
+        self.recent_button = ttk.Button(hdr_btns, text=tr("选最新 5 期"), command=lambda: self._select_recent(5))
         self.recent_button.pack(side="left", padx=px(0, 5))
-        ttk.Button(hdr_btns, text="全不选", command=lambda: self._select_recent(0)).pack(side="left")
+        ttk.Button(hdr_btns, text=tr("全不选"), command=lambda: self._select_recent(0)).pack(side="left")
 
         list_wrap = tk.Frame(body, bg=theme.SURFACE)
         list_wrap.grid(row=1, sticky="nsew")
@@ -210,8 +211,8 @@ class PodcastFeedDialog(tk.Toplevel):
                  font=(theme.FONT, 9)).grid(row=0, column=0, sticky="w")
         btns = tk.Frame(foot, bg=theme.BAR)
         btns.grid(row=0, column=1, sticky="e")
-        ttk.Button(btns, text="取消", command=self.cancel).pack(side="left", padx=px(0, 6))
-        self.download_button = ttk.Button(btns, text="下载并导入预览", style="Accent.TButton",
+        ttk.Button(btns, text=tr("取消"), command=self.cancel).pack(side="left", padx=px(0, 6))
+        self.download_button = ttk.Button(btns, text=tr("下载并导入预览"), style="Accent.TButton",
                                           command=self.download_selected, state="disabled")
         self.download_button.pack(side="left")
 
@@ -224,9 +225,9 @@ class PodcastFeedDialog(tk.Toplevel):
         self.sub_cards = {}
         px = self.px
         if not self.subscriptions:
-            tk.Label(self.sub_frame, text="还没有订阅节目\n在右侧搜索或粘贴 RSS 添加",
-                     bg=theme.SIDE, fg=theme.MUTED, justify="center", pady=px(28),
-                     font=(theme.FONT, 9)).grid(row=0, sticky="ew")
+            theme.wrap_to_width(tk.Label(self.sub_frame, text=tr("还没有订阅节目\n在右侧搜索或粘贴 RSS 添加"),
+                                         bg=theme.SIDE, fg=theme.MUTED, justify="center", pady=px(28),
+                                         font=(theme.FONT, 9)), px(160)).grid(row=0, sticky="ew")
             return
         for idx, sub in enumerate(self.subscriptions):
             active = sub.feed_url == self.active_sub_url
@@ -243,12 +244,12 @@ class PodcastFeedDialog(tk.Toplevel):
             if cached is not None:
                 cv.create_image(px(18) + 1, px(18) + 1, image=cached)
             else:
-                cv.create_text(px(18) + 1, px(18) + 1, text="播", fill=theme.MUTED, font=(theme.FONT, 8))
+                cv.create_text(px(18) + 1, px(18) + 1, text=tr("播"), fill=theme.MUTED, font=(theme.FONT, 8))
             t_lbl = tk.Label(card, text=sub.title, bg=bg, fg=theme.NAVY, anchor="w",
                              font=(theme.FONT, 9, "bold"), cursor="hand2")
             t_lbl.grid(row=0, column=1, sticky="ew")
-            who = sub.author or "RSS 订阅"
-            a_lbl = tk.Label(card, text=f"有声书 · {who}" if sub.is_audiobook else who, bg=bg, fg=theme.MUTED, anchor="w",
+            who = sub.author or tr("RSS 订阅")
+            a_lbl = tk.Label(card, text=tr("有声书 · {who}", who=who) if sub.is_audiobook else who, bg=bg, fg=theme.MUTED, anchor="w",
                              font=(theme.FONT, 8), cursor="hand2")
             a_lbl.grid(row=1, column=1, sticky="ew")
             for w in (card, cv, t_lbl, a_lbl):
@@ -301,13 +302,13 @@ class PodcastFeedDialog(tk.Toplevel):
         self.entry.focus_set()
 
     def _librivox_mode(self):
-        return self.source_var.get() == SOURCES[1]
+        return self.source_var.get() == tr(SOURCES[1])
 
     def _discover_hint(self):
         if self._librivox_mode():
-            return ("LibriVox 是志愿者朗读的公版书，免费、没有版权限制，以英文为主。\n"
-                    "按书名开头（如「Pride」）或作者姓氏（如「Austen」）搜索，点「订阅」可收藏到左侧。")
-        return "搜索喜爱的播客节目（如「声东击西」「忽左忽右」「Lex Fridman」）或粘贴 RSS 地址，点击「订阅」即可常驻左侧。"
+            return (tr("LibriVox 是志愿者朗读的公版书，免费、没有版权限制，以英文为主。\n"
+                    "按书名开头（如「Pride」）或作者姓氏（如「Austen」）搜索，点「订阅」可收藏到左侧。"))
+        return tr("搜索喜爱的播客节目（如「声东击西」「忽左忽右」「Lex Fridman」）或粘贴 RSS 地址，点击「订阅」即可常驻左侧。")
 
     def _source_changed(self):
         if self.busy or self.downloading:
@@ -321,8 +322,9 @@ class PodcastFeedDialog(tk.Toplevel):
     def _is_audiobook(self):
         return bool(self.audiobook_var.get())
 
-    def _unit(self):
-        return "章" if self._is_audiobook() else "期"
+    def _unit(self, n):
+        """The counter word for n episodes or chapters ("episodes" in English)."""
+        return tr("章" if self._is_audiobook() else "期", n=n)
 
     def _toggle_audiobook(self):
         """Mark the feed shown as an audiobook (or not): remembered for a subscription, listed in reading order."""
@@ -334,10 +336,10 @@ class PodcastFeedDialog(tk.Toplevel):
                                                                kind="audiobook" if book else "podcast")
             self._render_subscriptions()
         self._show_episodes()
-        self.status_var.set(("以后从这里下载的单集会作为有声书导入，按章节顺序排列。" if book else
-                             "以后从这里下载的单集会作为播客导入。")
-                            + ("在导入预览里仍可修改。" if self._is_subscribed(self.feed.feed_url) else
-                               "订阅后会记住这个选择，在导入预览里仍可修改。"))
+        self.status_var.set((tr("以后从这里下载的单集会作为有声书导入，按章节顺序排列。") if book else
+                             tr("以后从这里下载的单集会作为播客导入。"))
+                            + (tr("在导入预览里仍可修改。") if self._is_subscribed(self.feed.feed_url) else
+                               tr("订阅后会记住这个选择，在导入预览里仍可修改。")))
 
     def subscribe_item(self, show_or_feed):
         self.subscriptions = podcast_feed.add_subscription(show_or_feed, self.subscriptions_path)
@@ -345,7 +347,7 @@ class PodcastFeedDialog(tk.Toplevel):
         self._refresh_sub_button()
         if self.feed is None and self.shows:
             self._render_shows(self.shows)
-        self.status_var.set(f"已订阅「{show_or_feed.title}」。")
+        self.status_var.set(tr("已订阅「{title}」。", title=show_or_feed.title))
 
     def unsubscribe_url(self, feed_url, title=""):
         self.subscriptions = podcast_feed.remove_subscription(feed_url, self.subscriptions_path)
@@ -355,7 +357,7 @@ class PodcastFeedDialog(tk.Toplevel):
         self._refresh_sub_button()
         if self.feed is None and self.shows:
             self._render_shows(self.shows)
-        self.status_var.set(f"已取消订阅「{title or feed_url}」。")
+        self.status_var.set(tr("已取消订阅「{value}」。", value=title or feed_url))
 
     def toggle_current_subscription(self):
         if self.feed is None:
@@ -374,7 +376,7 @@ class PodcastFeedDialog(tk.Toplevel):
         if self.feed is None:
             return
         subscribed = self._is_subscribed(self.feed.feed_url)
-        self.sub_toggle_btn.configure(text="已订阅（点击退订）" if subscribed else "+ 订阅节目")
+        self.sub_toggle_btn.configure(text=tr("已订阅（点击退订）") if subscribed else tr("+ 订阅节目"))
 
     def _clear(self):
         for child in self.items_frame.winfo_children():
@@ -385,15 +387,16 @@ class PodcastFeedDialog(tk.Toplevel):
 
     def _placeholder(self, text):
         self._clear()
-        tk.Label(self.items_frame, text=text, bg=theme.SURFACE, fg=theme.MUTED,
-                 pady=self.px(44), font=(theme.FONT, 10)).grid(row=0, sticky="ew")
+        theme.wrap_to_width(tk.Label(self.items_frame, text=text, bg=theme.SURFACE, fg=theme.MUTED, justify="center",
+                                     padx=self.px(24), pady=self.px(44), font=(theme.FONT, 10)),
+                            self.px(400)).grid(row=0, sticky="ew")
 
     def go(self):
         if self.busy or self.downloading:
             return
         text = self.input_var.get().strip()
         if not text:
-            self.status_var.set("请输入播客节目名或 RSS 地址。")
+            self.status_var.set(tr("请输入播客节目名或 RSS 地址。"))
             self.entry.focus_set()
             return
         if text.lower().startswith(("http://", "https://")):
@@ -415,8 +418,8 @@ class PodcastFeedDialog(tk.Toplevel):
         self.download_button.configure(state="disabled")
         self.count_var.set("")
         librivox = self._librivox_mode()
-        self.status_var.set(f"正在检索{'有声书' if librivox else '播客'}「{query}」…")
-        self._placeholder("正在检索 LibriVox 书目…" if librivox else "正在检索 Apple Podcasts 目录…")
+        self.status_var.set(tr("正在检索{value}「{query}」…", value=tr('有声书') if librivox else tr('播客'), query=query))
+        self._placeholder(tr("正在检索 LibriVox 书目…") if librivox else tr("正在检索 Apple Podcasts 目录…"))
         messages, cancelled = self.messages, self.cancelled
 
         def worker():
@@ -438,8 +441,8 @@ class PodcastFeedDialog(tk.Toplevel):
         self.go_button.configure(state="disabled")
         self.download_button.configure(state="disabled")
         self.count_var.set("")
-        self.status_var.set("正在读取 RSS 单集列表…")
-        self._placeholder("正在读取 RSS 订阅源…")
+        self.status_var.set(tr("正在读取 RSS 单集列表…"))
+        self._placeholder(tr("正在读取 RSS 订阅源…"))
         messages, cancelled = self.messages, self.cancelled
 
         def worker():
@@ -459,17 +462,17 @@ class PodcastFeedDialog(tk.Toplevel):
         self._clear()
         if not shows:
             if self._librivox_mode():
-                self.status_var.set("LibriVox 没有找到匹配的书。它按书名开头或作者姓氏匹配，书名大多是英文。")
-                self._placeholder("没有找到匹配的有声书。")
+                self.status_var.set(tr("LibriVox 没有找到匹配的书。它按书名开头或作者姓氏匹配，书名大多是英文。"))
+                self._placeholder(tr("没有找到匹配的有声书。"))
             else:
-                self.status_var.set("未找到匹配的播客节目，可以直接粘贴 RSS 订阅链接。")
-                self._placeholder("没有找到匹配的播客。")
+                self.status_var.set(tr("未找到匹配的播客节目，可以直接粘贴 RSS 订阅链接。"))
+                self._placeholder(tr("没有找到匹配的播客。"))
             return
         px = self.px
         if self._librivox_mode():
-            self.status_var.set(f"找到 {len(shows)} 本有声书，可直接点「订阅」收藏或「查看章节」。")
+            self.status_var.set(tr("找到 {n} 本有声书，可直接点「订阅」收藏或「查看章节」。", n=len(shows)))
         else:
-            self.status_var.set(f"找到 {len(shows)} 个播客节目，可直接点「订阅」收藏或「查看单集」。")
+            self.status_var.set(tr("找到 {n} 个播客节目，可直接点「订阅」收藏或「查看单集」。", n=len(shows)))
         for idx, show in enumerate(shows):
             card = tk.Frame(self.items_frame, bg=theme.SURFACE, padx=px(10), pady=px(8),
                             highlightthickness=1, highlightbackground=theme.LINE, cursor="hand2")
@@ -491,12 +494,12 @@ class PodcastFeedDialog(tk.Toplevel):
             subscribed = self._is_subscribed(show.feed_url)
             sub_btn = ttk.Button(
                 actions,
-                text="✓ 已订阅" if subscribed else "+ 订阅",
+                text=tr("✓ 已订阅") if subscribed else tr("+ 订阅"),
                 command=(lambda s=show: self.unsubscribe_url(s.feed_url, s.title)) if subscribed
                 else (lambda s=show: self.subscribe_item(s)),
             )
             sub_btn.pack(side="left", padx=px(0, 5))
-            ttk.Button(actions, text="查看章节" if show.kind == "audiobook" else "查看单集",
+            ttk.Button(actions, text=tr("查看章节") if show.kind == "audiobook" else tr("查看单集"),
                        command=lambda s=show: self._open_show(s)).pack(side="left")
             for w in (card, cv, t_lbl, s_lbl):
                 w.bind("<Button-1>", lambda _, s=show: self._open_show(s))
@@ -554,12 +557,12 @@ class PodcastFeedDialog(tk.Toplevel):
             self.photos["show_header"] = photo
             self.show_canvas.create_image(px(26) + 1, px(26) + 1, image=photo)
         else:
-            self.show_canvas.create_text(px(26) + 1, px(26) + 1, text="播客", fill=theme.MUTED, font=(theme.FONT, 8))
+            self.show_canvas.create_text(px(26) + 1, px(26) + 1, text=tr("播客"), fill=theme.MUTED, font=(theme.FONT, 8))
         self.show_header.grid()
 
         if not feed.episodes:
-            self.status_var.set("该 RSS 源中没有可下载的音频或视频单集。")
-            self._placeholder("未找到单集。")
+            self.status_var.set(tr("该 RSS 源中没有可下载的音频或视频单集。"))
+            self._placeholder(tr("未找到单集。"))
             self.show_sub_lbl.configure(text=feed.author)
             return
         self._show_episodes()
@@ -576,7 +579,7 @@ class PodcastFeedDialog(tk.Toplevel):
             self.ordered = tuple(sorted(feed.episodes, key=lambda e: e.published))
         else:
             self.ordered = feed.episodes
-        self.recent_button.configure(text="选接下来 5 章" if self._is_audiobook() else "选最新 5 期")
+        self.recent_button.configure(text=tr("选接下来 5 章") if self._is_audiobook() else tr("选最新 5 期"))
         self._add_episodes()
         self.canvas.yview_moveto(0)
 
@@ -609,11 +612,11 @@ class PodcastFeedDialog(tk.Toplevel):
             chk.grid(row=0, column=0, rowspan=2, padx=px(0, 8))
             badges = []
             if synced:
-                badges.append("已传到 iPod")
+                badges.append(tr("已传到 iPod"))
             if unsupported_vid:
-                badges.append("视频 · 当前机型不支持")
+                badges.append(tr("视频 · 当前机型不支持"))
             elif ep.is_video:
-                badges.append("视频播客")
+                badges.append(tr("视频播客"))
             suffix = f"  [{' · '.join(badges)}]" if badges else ""
             t_lbl = tk.Label(card, text=ep.title + suffix, bg=theme.SURFACE,
                              fg=theme.MUTED if (unsupported_vid or synced) else theme.NAVY, anchor="w",
@@ -626,18 +629,19 @@ class PodcastFeedDialog(tk.Toplevel):
             for w in (card, t_lbl, m_lbl):
                 _bind_mousewheel(self.canvas, w)
             self.episode_rows.append((ep, var, unsupported_vid))
-        shown, total, unit = len(self.episode_rows), len(self.ordered), self._unit()
+        shown, total = len(self.episode_rows), len(self.ordered)
+        unit = self._unit(total)
         left = total - shown
         if left:
-            later = "后面的" if self._is_audiobook() else "更早的"
-            self.more_button = ttk.Button(self.items_frame, text=f"再显示 {min(left, EPISODE_PAGE)} {unit}（还有 {left} {unit}{later}）",
+            later = tr("后面的") if self._is_audiobook() else tr("更早的")
+            self.more_button = ttk.Button(self.items_frame, text=tr("再显示 {value} {unit}（还有 {left} {unit}{later}）", value=min(left, EPISODE_PAGE), unit=self._unit(min(left, EPISODE_PAGE)), left=left, later=later),
                                           command=self._add_episodes)
             self.more_button.grid(row=shown, pady=px(4, 10))
             _bind_mousewheel(self.canvas, self.more_button)
-        self.show_sub_lbl.configure(text=" · ".join(p for p in (feed.author, f"共 {total} {unit}") if p))
-        first_part = "前" if self._is_audiobook() else "最新 "
-        shown_text = f"共 {total} {unit}" if not left else f"共 {total} {unit}，显示{first_part}{shown} {unit}"
-        self.status_var.set(f"已加载「{feed.title}」{shown_text}，勾选后点「下载并导入预览」。")
+        self.show_sub_lbl.configure(text=" · ".join(p for p in (feed.author, tr("共 {total} {unit}", total=total, unit=unit)) if p))
+        first_part = tr("前") if self._is_audiobook() else tr("最新 ")
+        shown_text = tr("共 {total} {unit}", total=total, unit=unit) if not left else tr("共 {total} {unit}，显示{first_part}{shown} {unit}", total=total, unit=unit, first_part=first_part, shown=shown)
+        self.status_var.set(tr("已加载「{title}」{shown_text}，勾选后点「下载并导入预览」。", title=feed.title, shown_text=shown_text))
         self._update_count()
 
     def _select_recent(self, count):
@@ -655,7 +659,7 @@ class PodcastFeedDialog(tk.Toplevel):
 
     def _update_count(self):
         chosen = sum(1 for _, var, disabled in self.episode_rows if not disabled and var.get())
-        self.count_var.set(f"已勾选 {chosen} 章有声书" if self._is_audiobook() else f"已勾选 {chosen} 期播客")
+        self.count_var.set(tr("已勾选 {chosen} 章有声书", chosen=chosen) if self._is_audiobook() else tr("已勾选 {chosen} 期播客", chosen=chosen))
         self.download_button.configure(state="normal" if chosen and not self.downloading else "disabled")
 
     def download_selected(self):
@@ -668,7 +672,7 @@ class PodcastFeedDialog(tk.Toplevel):
         self.go_button.configure(state="disabled")
         self.download_button.configure(state="disabled")
         book = self._is_audiobook()
-        self.status_var.set(f"准备下载 {len(selected)} {self._unit()}…")
+        self.status_var.set(tr("准备下载 {n} {value}…", n=len(selected), value=self._unit(len(selected))))
         feed = self.feed
         # A book's chapters are numbered by their place in the book, so the iPod plays and lists them in order.
         chapter = {id(ep): n for n, ep in enumerate(self.ordered, 1)} if book else {}
@@ -686,13 +690,13 @@ class PodcastFeedDialog(tk.Toplevel):
             show_cover = None
             if show_cover_bytes:
                 try:
-                    show_cover = Cover.from_bytes(show_cover_bytes, "播客封面")
+                    show_cover = Cover.from_bytes(show_cover_bytes, tr("播客封面"))
                 except Exception:
                     show_cover = None
             for idx, ep in enumerate(selected, 1):
                 if cancelled.is_set():
                     return
-                messages.put(("dl_status", gen, f"正在下载 {idx}/{len(selected)} · {ep.title}…"))
+                messages.put(("dl_status", gen, tr("正在下载 {idx}/{n} · {title}…", idx=idx, n=len(selected), title=ep.title)))
                 try:
                     path = podcast_feed.download_episode(
                         ep, dest_dir, index=idx, total=len(selected),
@@ -709,7 +713,7 @@ class PodcastFeedDialog(tk.Toplevel):
                         allow_video=allow_video,
                     )
                     if scan_errs or not songs:
-                        errors.append(f"{ep.title}：{scan_errs[0] if scan_errs else '无法读取下载的音频'}")
+                        errors.append(tr("{title}：{value}", title=ep.title, value=scan_errs[0] if scan_errs else tr('无法读取下载的音频')))
                         continue
                     song = songs[0]
                     ep_cover = song.cover or show_cover
@@ -717,7 +721,7 @@ class PodcastFeedDialog(tk.Toplevel):
                         raw = podcast_feed.download_cover(ep.image_url)
                         if raw:
                             try:
-                                ep_cover = Cover.from_bytes(raw, "单集封面")
+                                ep_cover = Cover.from_bytes(raw, tr("单集封面"))
                             except Exception:
                                 pass
                     kind = "video_podcast" if song.is_video else "audiobook" if book else "podcast"
@@ -734,7 +738,7 @@ class PodcastFeedDialog(tk.Toplevel):
                         description=ep.description,
                     ))
                 except Exception as exc:
-                    errors.append(f"{ep.title}：{diagnostics.friendly_error(exc)}")
+                    errors.append(tr("{title}：{value}", title=ep.title, value=diagnostics.friendly_error(exc)))
             if not cancelled.is_set():
                 messages.put(("dl_done", gen, downloaded, errors))
 
@@ -779,7 +783,7 @@ class PodcastFeedDialog(tk.Toplevel):
                 elif kind == "error":
                     self.busy = False
                     self.go_button.configure(state="normal")
-                    self.status_var.set(f"读取失败：{msg[2]}")
+                    self.status_var.set(tr("读取失败：{value}", value=msg[2]))
                     self._placeholder(msg[2])
                 elif kind == "dl_status":
                     self.status_var.set(msg[2])
@@ -789,12 +793,12 @@ class PodcastFeedDialog(tk.Toplevel):
                     self.go_button.configure(state="normal")
                     if not downloaded:
                         self._update_count()
-                        messagebox.showerror("下载播客失败", "\n\n".join(errors[:6]) or "未能下载任何单集。", parent=self)
+                        messagebox.showerror(tr("下载播客失败"), "\n\n".join(errors[:6]) or tr("未能下载任何单集。"), parent=self)
                         continue
                     if errors:
                         messagebox.showwarning(
-                            "部分播客下载失败",
-                            f"已成功下载 {len(downloaded)} 期，另有 {len(errors)} 期失败：\n\n" + "\n".join(errors[:5]),
+                            tr("部分播客下载失败"),
+                            tr("已成功下载 {n} 期，另有 {n2} 期失败：\n\n", n=len(downloaded), n2=len(errors)) + "\n".join(errors[:5]),
                             parent=self,
                         )
                     self._close()

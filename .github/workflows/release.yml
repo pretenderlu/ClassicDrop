@@ -13,6 +13,7 @@ permissions:
 
 env:
   PYTHONUTF8: "1"
+  CLASSICDROP_LANGUAGE: zh  # the tests read the Chinese interface
 
 jobs:
   windows:
@@ -207,4 +208,4 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --draft \
             --title "ClassicDrop $GITHUB_REF_NAME" \
-            --notes "发布说明待补充。"
+            --notes "$(printf '发布说明待补充。\n\n---\n<!-- en -->\nRelease notes to come.')"

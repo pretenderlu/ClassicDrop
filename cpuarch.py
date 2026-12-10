@@ -11,6 +11,7 @@ import platform
 import subprocess
 import sys
 import sysconfig
+from i18n import tr
 
 _WINDOWS = sys.platform.startswith("win")
 _PROCESS_NAMES = {"win-amd64": "x64", "win-arm64": "ARM64", "win32": "x86"}
@@ -64,8 +65,8 @@ def describe():
     if process == host:
         return process
     if sys.platform == "darwin":
-        return f"{process}（电脑为 Apple 芯片，Rosetta 转译）"
-    return f"{process}（电脑为 {host}，模拟运行）"
+        return tr("{process}（电脑为 Apple 芯片，Rosetta 转译）", process=process)
+    return tr("{process}（电脑为 {host}，模拟运行）", process=process, host=host)
 
 
 def import_wasmtime():

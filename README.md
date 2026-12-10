@@ -1,10 +1,14 @@
 # ClassicDrop 2.3.0
 
+[English](README.en.md)
+
 Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classic（已在 2009 年末 160 GB 薄款上真机验证）、iPod video（5/5.5 代，5.5 代已真机测试）、iPod 1–4 代、iPod mini（1/2 代）、iPod nano（1–7 代）与 iPod shuffle（1–4 代，第 4 代已真机测试），所有日常操作都在本地完成，见「支持的机型」。支持 Windows 10/11 x64、macOS 12+（Apple 芯片）与 macOS 10.13+（Intel 芯片，10.13–11 为二进制兼容、尚未实机测试）；在 Windows 11 ARM64 电脑上以模拟方式运行 x64 版（Windows 10 ARM64 不能运行 x64 程序，不支持）。
+
+界面有简体中文和英文两种，默认跟随系统语言，可在「工具与备份 → 设置… → 外观 → 语言」切换。
 
 ## 安装与更新
 
-从 [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) 或中国大陆镜像 [CNB 发行版](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)（免登录直下）下载 `ClassicDropSetup-v2.3.0.exe` 并运行。程序装在 `%LOCALAPPDATA%\Programs\ClassicDrop`，安装和卸载都不需要管理员权限。同一页面的 `ClassicDrop-Windows-x64.zip` 是免安装版，解压后运行其中的 ClassicDrop.exe。
+从 [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) 或中国大陆镜像 [CNB 发行版](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)（免登录直下）下载 `ClassicDropSetup-v2.3.0.exe` 并运行。安装程序按 Windows 的语言显示中文或英文。程序装在 `%LOCALAPPDATA%\Programs\ClassicDrop`，安装和卸载都不需要管理员权限。同一页面的 `ClassicDrop-Windows-x64.zip` 是免安装版，解压后运行其中的 ClassicDrop.exe。
 
 启动后程序会查询最新的正式版本（优先 GitHub，无法访问时自动切换至 CNB 国内镜像）。窗口右下角有「请我喝一杯」（自愿支持作者的独立二维码弹窗）、GitHub 链接、「反馈」和当前版本号。点「反馈」会打开一个小窗口，列出诊断信息（软件版本、Windows 版本、iPod 机型、最近一次报错和最近的运行日志）供先过目，再复制到剪贴板并打开 GitHub 的新建 Issue 页面。运行日志存在 `%LOCALAPPDATA%\ClassicDrop\Logs`，最多 3 个文件、每个 1 MB，会自动轮替。日志里会记录歌曲文件名；设备序列号、FireWire GUID 和设备名称一律不写入，写日志和诊断信息前会被替换成「[已隐藏]」，你的用户文件夹显示为 `~`。点版本号可以查看各个版本的更新记录。有新版本时，版本号旁边会出现一个红点，更新记录里会多出「下载并安装」按钮。点它之后程序下载安装包（GitHub 连接失败或中断时会自动切换至 CNB 镜像下载），核对 SHA-256 校验值，再自动安装并重新打开。正在传歌，或待传列表里还有歌曲时，需要先处理完再更新。也可以随时点「工具与备份 → 检查更新」。下载失败时可以重试，或打开发布页手动下载。查询只访问发布接口，不上传任何曲库或设备信息。
 
@@ -96,7 +100,7 @@ Windows 与 macOS 下的非 iOS 纯音频 iPod 曲库工具。覆盖 iPod classi
 
 「所有歌曲」和歌单的右上方可以切换「全部 / 专辑 / 歌手」，程序会记住上次的选择，首次启动按专辑显示。三种方式的上方都以 Cover Flow 的样式排开专辑封面。选「全部」时下方列出所有歌曲，选中一首歌，封面带会滑到它的专辑，点一张封面则跳到这张专辑的第一首。选「专辑」时，左侧列出带封面的专辑，下方只显示正面那张专辑的曲目。曲目按音轨号排列，最前面一列显示音轨号，多碟专辑显示为「碟号-音轨号」。专辑名已经显示在封面带下方，这里的曲目表不再重复「专辑」一列。选「歌手」时，左侧列出歌手，点一位后封面带只排出这位歌手的专辑，点「全部歌手」排出所有专辑。点两侧的封面、滚动鼠标滚轮或按左右方向键可以换专辑，左侧列表会同步。封面取自 iPod 上已有的原厂缩略图，正面附近的封面会在空闲时读取更清晰的版本。在歌单中调整顺序时使用「全部」。
 
-「工具与备份 → 设置…」（或按 Ctrl+,，Mac 上 Cmd+,）打开设置窗口，集中了主题、无损默认规格、重复歌曲处理、临时文件夹、非正方形封面、在线封面地区、歌词处理、视频画面适配和字幕字体、字号这些默认选项，改动立即生效并保存。它们和浏览方式一起保存在 `%LOCALAPPDATA%\ClassicDrop\settings.json`。系统自带的菜单、提示框和文件选择窗口沿用 Windows 的外观。
+「工具与备份 → 设置…」（或按 Ctrl+,，Mac 上 Cmd+,）打开设置窗口，集中了主题、界面语言（跟随系统 / 简体中文 / English，切换后窗口立即换成该语言）、无损默认规格、重复歌曲处理、临时文件夹、非正方形封面、在线封面地区、歌词处理、视频画面适配和字幕字体、字号这些默认选项，改动立即生效并保存。它们和浏览方式一起保存在 `%LOCALAPPDATA%\ClassicDrop\settings.json`。系统自带的菜单、提示框和文件选择窗口沿用 Windows 的外观。
 
 在「所有歌曲」或歌单中可搜索歌名、歌手和专辑。曲目表的「评级」和「播放」两列显示每首歌的星级和播放次数，包括在 iPod 上打的星和上次同步后新增的播放。这些来自曲库和 iPod 自己的 `Play Counts` 记录。打星就像在 iPod 上一样：鼠标移到「评级」列会显出 5 个位置的空槽，点第几颗就是几星，点当前的星则清除。连点几首歌的评级会攒在一起，最后一次点击约 2 秒后一次写入；写入前状态栏会显示「有 N 首歌曲的评级待保存」，旁边的「撤销」可以全部取消。选中一首或多首歌，右键点「评级」也可以设为 1 到 5 星或清除。保存评级时，程序会像 iTunes 同步那样把 `Play Counts` 里的星级和播放次数合并进曲库，再移除这个文件，改动前的文件备份在电脑上。传歌和补齐封面时也会这样合并。删除歌曲和修改歌单不合并，会保留这个文件。右键或点「选中项操作」可以导出原始音频到电脑，双击一首歌可修改机内曲库的歌名、歌手和专辑。
 
@@ -137,8 +141,8 @@ py -3.12 -m venv .venv
 & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\ClassicDrop.iss
 ```
 
-版本号只写在 `version.py`。推送与它一致的 `v*` 标签后，GitHub Actions 会运行测试、打包，并创建草稿 Release。核对附件、写好更新说明并手动发布后，已安装的程序才会收到更新提示。构建产物可以跑 `dist\ClassicDrop\ClassicDrop.exe --self-test 报告.json` 自检：校验 wasmtime、HASH58/HASHAB 签名、FFmpeg、refalac、tkdnd 和随包的许可文件，全部通过才返回 0。
+版本号只写在 `version.py`。推送与它一致的 `v*` 标签后，GitHub Actions 会运行测试、打包，并创建草稿 Release。核对附件、写好更新说明并手动发布后，已安装的程序才会收到更新提示。更新说明中英双语：先写中文，再单独一行 `<!-- en -->`，后面写英文；程序只显示与界面语言相同的那一半。构建产物可以跑 `dist\ClassicDrop\ClassicDrop.exe --self-test 报告.json` 自检：校验 wasmtime、HASH58/HASHAB 签名、FFmpeg、refalac、tkdnd 和随包的许可文件，全部通过才返回 0。
 
-本项目使用 GPL-3.0-or-later。曲库读写、设备校验和索引处理复用 [iOpenPod](https://github.com/TheRealSavi/iOpenPod/tree/5e48bd7b6ea0903a1ffc5f7a44c02bacac5496d0) 的 iPodDB 和 device_registry，源码随附于 vendor，版权归属见 vendor/COPYING.md。其中 iPodDB 有 13 个文件经本项目修改，每个文件首行有标注，改了什么、为什么改、哪天改的都记在 vendor/PATCHES.md。音频标签使用 [Mutagen](https://github.com/quodlibet/mutagen)，文件拖放使用 [tkinterdnd2](https://github.com/Eliav2/tkinterdnd2)。测试音频为本项目生成的短正弦波。
+本项目使用 GPL-3.0-or-later。曲库读写、设备校验和索引处理复用 [iOpenPod](https://github.com/TheRealSavi/iOpenPod/tree/5e48bd7b6ea0903a1ffc5f7a44c02bacac5496d0) 的 iPodDB 和 device_registry，源码随附于 vendor，版权归属见 vendor/COPYING.md。其中 iPodDB 有 13 个文件经本项目修改，每个文件首行有标注，改了什么、为什么改、哪天改的都记在 vendor/PATCHES.md。音频标签使用 [Mutagen](https://github.com/quodlibet/mutagen)，文件拖放使用 [tkinterdnd2](https://github.com/Eliav2/tkinterdnd2)。测试音频为本项目生成的短正弦波。安装程序的简体中文文字来自 Inno Setup 的翻译（`installer/ChineseSimplified.isl`）。
 
 转换使用 imageio-ffmpeg 0.8.1 的 Windows x64 wheel 所附 FFmpeg 9.0.2。Python 封装使用 BSD-2-Clause，此 FFmpeg 构建使用 GPL-3.0-or-later。构建脚本从锁定版本的 wheel 复制转码器。参见 [imageio-ffmpeg 发布包](https://pypi.org/project/imageio-ffmpeg/0.8.1/)、[FFmpeg 对应源码](https://github.com/FFmpeg/FFmpeg/tree/n9.0.2) 和 [Windows 构建信息](https://www.gyan.dev/ffmpeg/builds/)。

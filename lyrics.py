@@ -15,6 +15,7 @@ from mutagen.mp4 import MP4
 from mutagen.trueaudio import TrueAudio
 from mutagen.wave import WAVE
 from mutagen.wavpack import WavPack
+from i18n import tr
 
 LYRICS_MODES = {
     "clean": "自动清理时间戳（默认，适配 iPod）",
@@ -100,7 +101,7 @@ def read_lyrics_file(path):
     p = Path(path).resolve(strict=True)
     size = p.stat().st_size
     if size > MAX_LYRICS_BYTES:
-        raise ValueError(f"歌词文件过大（超过 {MAX_LYRICS_BYTES // 1024} KB）：{p.name}")
+        raise ValueError(tr("歌词文件过大（超过 {value} KB）：{name}", value=MAX_LYRICS_BYTES // 1024, name=p.name))
     if size == 0:
         return ""
     return decode_lyrics_bytes(p.read_bytes())

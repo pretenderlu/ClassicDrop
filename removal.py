@@ -19,6 +19,7 @@ from iPodDB.sidecars import (MAX_SIDECAR_BYTES, genius_playlist_number, is_playb
                              remap_playback_sidecar)
 from iPodDB.SQLiteDB.genius import GeniusData, GeniusDatabase, parse_genius_database, serialize_genius_database
 from library import DB, MEDIA_SUFFIXES, MUSIC, STAGE, fingerprint, inside, write_file
+from i18n import tr
 
 GENIUS = "Extras.itdb"
 MAX_GENIUS = 128 * 1024 * 1024
@@ -38,12 +39,12 @@ def genius_source(device, removed):
     if not path.exists():
         return serialize_genius_database(GeniusDatabase(GeniusData())), None
     if not path.is_file() or path.stat().st_size > MAX_GENIUS:
-        raise ValueError("iPod 上的 Genius 数据（Extras.itdb）无法读取，已停止删除。")
+        raise ValueError(tr("iPod 上的 Genius 数据（Extras.itdb）无法读取，已停止删除。"))
     data = path.read_bytes()
     try:
         parse_genius_database(data)
     except Exception as error:
-        raise ValueError(f"iPod 上的 Genius 数据（Extras.itdb）已损坏，已停止删除。\n{error}") from error
+        raise ValueError(tr("iPod 上的 Genius 数据（Extras.itdb）已损坏，已停止删除。\n{error}", error=error)) from error
     return data, data
 
 
@@ -78,7 +79,7 @@ def _remap(name, data, before, after, old_ids, new_ids):
     if name.casefold() == "itunesstats":
         counts = parse_itunes_stats(data)
         if len(counts.entries) > len(old_ids):
-            raise ValueError("播放记录数超过原曲目数。")
+            raise ValueError(tr("播放记录数超过原曲目数。"))
         word = 3 if counts.format == "iTunesStats24" else 4
         offset = word * 2
         keep = set(new_ids)
@@ -89,7 +90,7 @@ def _remap(name, data, before, after, old_ids, new_ids):
                 rows.append(data[offset:offset + size])
             offset += size
         return len(rows).to_bytes(word, "little") + data[word:2 * word] + b"".join(rows) + data[offset:]
-    raise ValueError("无法识别播放记录格式。")
+    raise ValueError(tr("无法识别播放记录格式。"))
 
 
 def _music_file(device, location):
@@ -119,7 +120,7 @@ def removal_receipt(device, desired, after_hash, report, genius=None):
         if path is None or path in protected or path in media or not path.exists():
             continue
         if not path.is_file():
-            raise ValueError(f"音频文件不可用，已停止删除：{path.name}")
+            raise ValueError(tr("音频文件不可用，已停止删除：{name}", name=path.name))
         stamp = _file_stamp(path)
         if stamp[0] != track.size_bytes:
             diagnostics.log.warning(
@@ -130,12 +131,12 @@ def removal_receipt(device, desired, after_hash, report, genius=None):
     updates = {}
     for name, path in _sidecars(device).items():
         if not path.is_file() or path.stat().st_size > MAX_SIDECAR_BYTES:
-            raise ValueError(f"无法核对设备上的播放记录：{name}")
+            raise ValueError(tr("无法核对设备上的播放记录：{name}", name=name))
         data = path.read_bytes()
         try:
             result = _remap(name, data, before, after, old_ids, new_ids)
         except ValueError as error:
-            raise ValueError(f"无法保留《{name}》的播放记录，已停止删除。\n{error}") from error
+            raise ValueError(tr("无法保留《{name}》的播放记录，已停止删除。\n{error}", name=name, error=error)) from error
         if result == data:
             new = "same"
         elif result is None:
@@ -149,7 +150,7 @@ def removal_receipt(device, desired, after_hash, report, genius=None):
         path = inside(device.root, "iPod_Control/iTunes/" + GENIUS)
         readonly = system.is_readonly(path.stat())
         updates[GENIUS] = [_digest(old), "same" if new == old else base64.b64encode(new).decode("ascii"), readonly]
-    report(f"已核对 {len(media)} 个独立音频文件。")
+    report(tr("已核对 {n} 个独立音频文件。", n=len(media)))
     return dict(before=device.version, after=after_hash, guid=device.backup_key,
                 media=list(media.values()), sidecars=updates)
 
@@ -159,12 +160,12 @@ def merge_receipt(device, after_hash, counts):
     updates = {}
     for name, path in _sidecars(device).items():
         if not path.is_file() or path.stat().st_size > MAX_SIDECAR_BYTES:
-            raise ValueError(f"无法核对设备上的播放记录：{name}")
+            raise ValueError(tr("无法核对设备上的播放记录：{name}", name=name))
         data = path.read_bytes()
         readonly = system.is_readonly(path.stat())
         retire = name.casefold() == "play counts"
         if retire and data != counts:
-            raise ValueError("设备上的播放记录已变化，请刷新后重试。")
+            raise ValueError(tr("设备上的播放记录已变化，请刷新后重试。"))
         updates[name] = [_digest(data), None if retire else "same", readonly]
     return dict(before=device.version, after=after_hash, guid=device.backup_key, media=[], sidecars=updates)
 
@@ -176,33 +177,33 @@ def quarantine(device, receipt, report):
     for i, (relative, stamp) in enumerate(receipt["media"]):
         path = inside(device.root, relative)
         if _file_stamp(path) != stamp:
-            raise ValueError(f"歌曲在操作期间已变化，请刷新后重试：{path.name}")
+            raise ValueError(tr("歌曲在操作期间已变化，请刷新后重试：{name}", name=path.name))
         if i % 100 == 0 or i + 1 == count:
-            report(counted(f"准备删除 {i + 1}/{count} · {path.name}", i + 1, count))
+            report(counted(tr("准备删除 {value}/{count} · {name}", value=i + 1, count=count, name=path.name), i + 1, count))
         path.rename(slots / str(i))
     files = _sidecars(device)
     if GENIUS in receipt["sidecars"]:
         files[GENIUS] = inside(device.root, "iPod_Control/iTunes/" + GENIUS)
     if (files.keys() != receipt["sidecars"].keys() or any(not path.is_file() for path in files.values()) or
             any(fingerprint(path) != receipt["sidecars"][name][0] for name, path in files.items())):
-        raise ValueError("设备上的播放记录已变化，请刷新后重试。")
+        raise ValueError(tr("设备上的播放记录已变化，请刷新后重试。"))
 
 
 def checked_receipt(device, plan, backups, kind):
     for key in ("before", "after", "receipt"):
         if not re.fullmatch(r"[0-9a-f]{64}", plan[key]):
-            raise ValueError("操作记录的校验值无效。")
+            raise ValueError(tr("操作记录的校验值无效。"))
     if backups is None:
-        raise ValueError("请在发起操作的电脑上打开「恢复中断操作」。")
+        raise ValueError(tr("请在发起操作的电脑上打开「恢复中断操作」。"))
     path = Path(backups) / device.backup_key / plan["before"][:20] / (kind + "-" + plan["receipt"] + ".json")
     if not path.is_file():
-        raise ValueError(f"需要本次操作的电脑备份记录：{path}")
+        raise ValueError(tr("需要本次操作的电脑备份记录：{path}", path=path))
     data = path.read_bytes()
     if _digest(data) != plan["receipt"]:
-        raise ValueError("电脑上的操作记录未通过校验。")
+        raise ValueError(tr("电脑上的操作记录未通过校验。"))
     receipt = json.loads(data)
     if (receipt["before"], receipt["after"], receipt["guid"]) != (plan["before"], plan["after"], device.backup_key):
-        raise ValueError("操作记录与设备曲库不匹配。")
+        raise ValueError(tr("操作记录与设备曲库不匹配。"))
     return receipt, path.parent
 
 
@@ -212,12 +213,12 @@ def settle_removal(device, plan, backups, committed):
     if slots.exists():
         expected = {str(i) for i in range(len(receipt["media"]))}
         if any(p.name not in expected and not system.junk_file(p.name) for p in slots.iterdir()):
-            raise ValueError("暂存目录中出现其他文件，请检查后再恢复。")
+            raise ValueError(tr("暂存目录中出现其他文件，请检查后再恢复。"))
     for i, (relative, stamp) in enumerate(receipt["media"]):
         slot = inside(device.root, STAGE + "/removed/" + str(i))
         if slot.exists():
             if not slot.is_file() or _file_stamp(slot) != stamp:
-                raise ValueError(f"暂存音频已改变，已保留：{relative}")
+                raise ValueError(tr("暂存音频已改变，已保留：{relative}", relative=relative))
             if committed:
                 try:
                     slot.unlink()
@@ -229,13 +230,13 @@ def settle_removal(device, plan, backups, committed):
             else:
                 target = inside(device.root, relative)
                 if not system.WINDOWS and (target.exists() or target.is_symlink()):
-                    raise FileExistsError(f"原路径已存在文件，已保留暂存音频：{relative}")
+                    raise FileExistsError(tr("原路径已存在文件，已保留暂存音频：{relative}", relative=relative))
                 # Windows rename never overwrites a file recreated at the original path.
                 slot.rename(target)
         elif not committed:
             original = inside(device.root, relative)
             if not original.is_file():
-                raise ValueError(f"暂存音频和原文件均不可用：{relative}")
+                raise ValueError(tr("暂存音频和原文件均不可用：{relative}", relative=relative))
     if slots.is_dir():
         slots.rmdir()
     if committed:
@@ -256,12 +257,12 @@ def _apply_sidecars(device, updates):
                 live.chmod(stat.S_IREAD)
             continue
         if actual != old:
-            raise ValueError(f"播放记录已经改变，已保留现场：{name}")
+            raise ValueError(tr("播放记录已经改变，已保留现场：{name}", name=name))
         if result is not None:
             part.unlink(missing_ok=True)
             write_file(part, result)
             if fingerprint(part) != _digest(result):
-                raise OSError(f"播放记录写入校验失败：{name}")
+                raise OSError(tr("播放记录写入校验失败：{name}", name=name))
         if readonly:
             live.chmod(stat.S_IWRITE)
         try:

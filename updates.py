@@ -16,6 +16,8 @@ from version import __version__
 import cpuarch
 import diagnostics
 import system
+import i18n
+from i18n import tr
 
 REPOSITORY = "pretenderlu/ClassicDrop"
 PROJECT_URL = "https://github.com/" + REPOSITORY
@@ -31,14 +33,14 @@ STALL_BYTES = 256 * 1024
 
 def environment_lines(device=""):
     """Version, OS build and iPod model; nothing that identifies the user. Shared with the feedback report."""
-    return [f"- ClassicDrop：v{__version__}", f"- 系统：{system.os_label()}",
-            f"- 架构：{cpuarch.describe()}", f"- iPod：{device or '未连接'}"]
+    return [tr("- ClassicDrop：v{version}", version=__version__), tr("- 系统：{value}", value=system.os_label()),
+            tr("- 架构：{value}", value=cpuarch.describe()), tr("- iPod：{value}", value=device or tr('未连接'))]
 
 
 def issue_url(device=""):
     """New-issue page with the environment filled in and a placeholder for the copied diagnostics."""
-    body = "\n".join(["## 问题描述", "", "", "## 复现步骤", "", "", "## 环境", *environment_lines(device), "",
-                      "## 诊断信息", "", "（已复制到剪贴板，请粘贴到这里）", ""])
+    body = "\n".join([tr("## 问题描述"), "", "", tr("## 复现步骤"), "", "", tr("## 环境"), *environment_lines(device), "",
+                      tr("## 诊断信息"), "", tr("（已复制到剪贴板，请粘贴到这里）"), ""])
     return PROJECT_URL + "/issues/new?" + urlencode({"body": body})
 
 
@@ -84,10 +86,28 @@ class Release:
     notes: str
 
 
+# Release notes carry both languages: the Chinese, then a line with this marker, then the English. GitHub hides the
+# marker; the app shows the half in its own language. Notes without the marker are shown whole.
+ENGLISH_NOTES = "<!-- en -->"
+
+
+def notes_in_language(markdown, english=None):
+    """The part of bilingual release notes in the interface language (english=None asks i18n)."""
+    text = markdown.replace("\r\n", "\n")
+    marker = re.search(r"^[ \t]*" + re.escape(ENGLISH_NOTES) + r"[ \t]*$", text, re.M)
+    if not marker:
+        return text
+    english = i18n.english() if english is None else english
+    if english:
+        return text[marker.end():]
+    return re.sub(r"\n\s*(?:-{3,}|\*{3,}|_{3,})\s*$", "", text[:marker.start()].rstrip())  # the rule before the English
+
+
 def plain_notes(markdown):
-    """Release notes for a plain text box: Markdown marks are dropped, links keep their text."""
+    """Release notes for a plain text box, in the interface language: Markdown marks are dropped, links keep
+    their text."""
     lines = []
-    for line in markdown.replace("\r\n", "\n").split("\n"):
+    for line in notes_in_language(markdown).split("\n"):
         line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
         line = re.sub(r"\*\*|__|`", "", line)
         heading = re.match(r"#{1,6}\s+(.*)", line)
@@ -172,7 +192,7 @@ def _cnb_release_history(current_version, repository, timeout):
         payload = json.load(reply)
     rows = payload.get("releases") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
-        raise UpdateError("CNB 镜像返回的更新记录无法识别。")
+        raise UpdateError(tr("CNB 镜像返回的更新记录无法识别。"))
     published = sorted((r for r in rows if isinstance(r, dict) and not r.get("is_draft") and not r.get("draft")
                         and not r.get("is_prerelease") and not r.get("prerelease") and _cnb_tag(r)),
                        key=lambda r: version_key(_cnb_tag(r)), reverse=True)
@@ -195,7 +215,7 @@ def release_history(current_version=__version__, repository=REPOSITORY, timeout=
             diagnostics.log.info("CNB 镜像读取更新记录不可用：%s", secondary)
             raise primary
     if not isinstance(payload, list):
-        raise UpdateError("GitHub 返回的更新记录无法识别。")
+        raise UpdateError(tr("GitHub 返回的更新记录无法识别。"))
     published = sorted((r for r in payload if isinstance(r, dict) and not r.get("draft") and not r.get("prerelease")
                         and r.get("tag_name") and str(r.get("html_url", "")).startswith("https://github.com/")),
                        key=lambda r: version_key(str(r["tag_name"])), reverse=True)
@@ -300,16 +320,16 @@ def _fetch(info, url, temporary, progress):
     if digest.hexdigest() != info.sha256.lower():
         if offset:  # the joined pieces are wrong; start over rather than give up
             temporary.unlink(missing_ok=True)
-            raise _IncompleteDownload("续传后校验失败，重新下载")
-        raise UpdateError("更新包校验失败，已阻止安装。")
+            raise _IncompleteDownload(tr("续传后校验失败，重新下载"))
+        raise UpdateError(tr("更新包校验失败，已阻止安装。"))
 
 
 def download_update(info, destination, progress=None):
     """Download the installer to destination, checking its size and SHA-256. Falls back to mirror/alternate URLs."""
     if not info.download_url:
-        raise UpdateError("该版本没有可自动安装的" + (" macOS 更新包。" if system.MAC else " Windows 安装包。"))
+        raise UpdateError(tr("该版本没有可自动安装的") + (tr(" macOS 更新包。") if system.MAC else tr(" Windows 安装包。")))
     if not info.sha256:
-        raise UpdateError("该版本缺少安装包校验信息，请前往发布页手动下载。")
+        raise UpdateError(tr("该版本缺少安装包校验信息，请前往发布页手动下载。"))
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_suffix(".download")
@@ -352,14 +372,14 @@ def _download_from(info, urls, destination, temporary, progress):
                     last = exc
                 continue
             if not _retryable(exc):
-                raise UpdateError(f"下载失败：{diagnostics.friendly_error(exc)}") from exc
+                raise UpdateError(tr("下载失败：{value}", value=diagnostics.friendly_error(exc))) from exc
             if isinstance(exc, _StalledDownload):
                 diagnostics.log.info("下载更新卡住（%s），将换一个地址继续。", exc)
             else:
                 diagnostics.log.info("下载更新失败（%s），将尝试下一个地址。", exc)
             last = exc
     if isinstance(last, _StalledDownload):
-        raise UpdateError("更新包下载速度过慢，请稍后重试，或前往发布页手动下载。") from last
+        raise UpdateError(tr("更新包下载速度过慢，请稍后重试，或前往发布页手动下载。")) from last
     if isinstance(last, _IncompleteDownload):
-        raise UpdateError("更新包下载不完整，请重试。") from last
-    raise UpdateError(f"下载失败：{diagnostics.friendly_error(last)}")
+        raise UpdateError(tr("更新包下载不完整，请重试。")) from last
+    raise UpdateError(tr("下载失败：{value}", value=diagnostics.friendly_error(last)))

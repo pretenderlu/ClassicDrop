@@ -33,6 +33,7 @@ from mutagen.mp4 import Atoms, MP4, MP4Cover
 from mutagen.trueaudio import TrueAudio
 from mutagen.wave import WAVE
 from mutagen.wavpack import WavPack
+from i18n import tr
 
 ASK_FORMAT = {".flac", ".wav", ".dsf", ".dff", ".ape", ".wv", ".tta", ".aif", ".aiff"}
 LOSSLESS_CODECS = {".flac", ".ape", ".wv", ".tta", ".aif", ".aiff"}
@@ -106,13 +107,13 @@ def _read_dsf(path):
         header = DSFFile(stream)
         fmt, data = header.fmt_chunk, header.data_chunk
         if not (fmt.sampling_frequency and fmt.channel_num and fmt.sample_count and fmt.bits_per_sample in (1, 8)):
-            raise ValueError("DSF 的采样率、声道或采样参数无效。")
+            raise ValueError(tr("DSF 的采样率、声道或采样参数无效。"))
         size = os.fstat(stream.fileno()).st_size
         tag_start = header.dsd_chunk.offset_metdata_chunk
         audio_bytes = ((fmt.sample_count + 7) // 8) * fmt.channel_num
         if (audio_bytes > data.chunk_size - data.CHUNK_SIZE or tag_start > size
                 or data.chunk_offset + data.chunk_size > (tag_start or size)):
-            raise ValueError("DSF 音频数据不完整，或与标注的采样数不一致。")
+            raise ValueError(tr("DSF 音频数据不完整，或与标注的采样数不一致。"))
         stream.seek(0)
         return DSF(stream)
 
@@ -123,13 +124,13 @@ def _read_dff(path):
         audio = DSDIFF(stream)
         info = audio.info
         if not (info.sample_rate > 0 and info.channels > 0 and info.length > 0 and info.compression in ("DSD", "DST")):
-            raise ValueError("DFF 的采样率、声道或压缩方式无效。")
+            raise ValueError(tr("DFF 的采样率、声道或压缩方式无效。"))
         stream.seek(0)
         container = DSDIFFFile(stream)
         data = container["DSD" if info.compression == "DSD" else "DST"]
         if (container.root.offset + container.root.size > size or data.data_offset + data.data_size > size
                 or (info.compression == "DSD" and data.data_size % info.channels)):
-            raise ValueError("DFF 音频数据不完整，或与文件头标注的长度不一致。")
+            raise ValueError(tr("DFF 音频数据不完整，或与文件头标注的长度不一致。"))
     audio.filename = str(path)
     return audio
 
@@ -548,9 +549,9 @@ def _ffmpeg(arguments, timeout=900):
         process = subprocess.run([get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", *arguments],
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, **system.NO_WINDOW)
     except subprocess.TimeoutExpired as exc:
-        raise ValueError("处理音频超时。") from exc
+        raise ValueError(tr("处理音频超时。")) from exc
     if process.returncode:
-        raise ValueError("处理音频失败。\n" + process.stderr.decode("utf8", "replace").strip()[-900:])
+        raise ValueError(tr("处理音频失败。\n") + process.stderr.decode("utf8", "replace").strip()[-900:])
     return process.stdout.strip()
 
 
@@ -561,7 +562,7 @@ def _pcm_md5(path, rate, channels, codec, input_args=()):
                       "-threads:a", "1", "-fflags", "+bitexact", "-flags:a", "+bitexact", "-f", "md5", "pipe:1"])
     match = re.fullmatch(rb"MD5=([0-9a-fA-F]{32})", output)
     if not match:
-        raise ValueError("无法校验解码后的音频采样。")
+        raise ValueError(tr("无法校验解码后的音频采样。"))
     return int(match[1], 16)
 
 
@@ -579,16 +580,16 @@ def _verify_duration(source, info, destination, encoded, pcm=None):
     rate, channels = encoded.sample_rate, encoded.channels
     if info.length <= 0 or abs(encoded.length - info.length) <= 1.01 / rate:
         return
-    lengths = f"源文件头标注 {info.length:.3f} 秒，转换后为 {encoded.length:.3f} 秒。"
+    lengths = tr("源文件头标注 {length:.3f} 秒，转换后为 {length2:.3f} 秒。", length=info.length, length2=encoded.length)
     suffix = source.suffix.lower()
     if suffix not in (".flac", *MP4_AUDIO_SUFFIXES):
-        raise ValueError("音频时长未通过校验。" + lengths)
+        raise ValueError(tr("音频时长未通过校验。") + lengths)
     # FLAC headers can overstate duration and MP4 edit lists can trim encoder delay.
     bits = encoded.bits_per_sample
     codec = f"pcm_s{bits}le"
     pcm_md5 = _pcm_md5(pcm_path, rate, channels, codec, pcm_input)
     if pcm_md5 != _pcm_md5(destination, rate, channels, codec):
-        raise ValueError("转换前后的音频采样不一致。" + lengths)
+        raise ValueError(tr("转换前后的音频采样不一致。") + lengths)
     if suffix in MP4_AUDIO_SUFFIXES:
         return
     native_codec = FLAC_PCM.get(info.bits_per_sample, (None,))[0]
@@ -596,7 +597,7 @@ def _verify_duration(source, info, destination, encoded, pcm=None):
         if (info.sample_rate, info.channels, info.bits_per_sample) != (rate, channels, bits):
             pcm_md5 = _pcm_md5(pcm_path, info.sample_rate, info.channels, native_codec, pcm_input)
         if pcm_md5 != info.md5_signature:
-            raise _SourceIntegrityError("原始 FLAC 的音频采样与文件自带的 MD5 不一致。" + lengths)
+            raise _SourceIntegrityError(tr("原始 FLAC 的音频采样与文件自带的 MD5 不一致。") + lengths)
 
 
 def _flac_recovery(source, info, folder):
@@ -608,8 +609,8 @@ def _flac_recovery(source, info, folder):
     """
     codec, fmt = FLAC_PCM.get(info.bits_per_sample, (None, None))
     if codec is None:
-        raise ValueError("内部有无法解码的数据，音频不完整，未传入 iPod。可能是下载或拷贝不完整。"
-                         "可以用 foobar2000 的「验证完整性」检查，或重新获取文件后再传。")
+        raise ValueError(tr("内部有无法解码的数据，音频不完整，未传入 iPod。可能是下载或拷贝不完整。"
+                         "可以用 foobar2000 的「验证完整性」检查，或重新获取文件后再传。"))
     raw = Path(folder) / "clean.pcm"
     try:
         proc = subprocess.run([get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error",
@@ -619,7 +620,7 @@ def _flac_recovery(source, info, folder):
                                "-flags:a", "+bitexact", "-f", fmt, str(raw)],
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=900, **system.NO_WINDOW)
     except subprocess.TimeoutExpired as exc:
-        raise ValueError("音频容错解码超时，未传入 iPod。") from exc
+        raise ValueError(tr("音频容错解码超时，未传入 iPod。")) from exc
     detail = proc.stderr.decode("utf8", "replace").strip()
     if detail:
         diagnostics.log.warning("%s 容错解码：%s", source.name, detail[-900:])
@@ -633,42 +634,40 @@ def _flac_recovery(source, info, folder):
     unit = info.bits_per_sample // 8 * info.channels
     samples, odd = divmod(size, unit)
     if not info.md5_signature:
-        raise ValueError("内部有无法解码的数据，音频不完整，未传入 iPod。文件没有自带校验值，"
-                         "无法确认音频完整。可以用 foobar2000 的「验证完整性」检查，或重新获取文件后再传。")
+        raise ValueError(tr("内部有无法解码的数据，音频不完整，未传入 iPod。文件没有自带校验值，"
+                         "无法确认音频完整。可以用 foobar2000 的「验证完整性」检查，或重新获取文件后再传。"))
     if samples < info.total_samples and not odd:
-        raise ValueError("内部有无法解码的数据，音频不完整，未传入 iPod"
-                         f"（约在第 {int(samples / info.sample_rate)} 秒附近）。可能是下载或拷贝不完整。"
-                         "可以用 foobar2000 的「验证完整性」检查，或重新获取文件后再传。")
+        raise ValueError(tr("内部有无法解码的数据，音频不完整，未传入 iPod（约在第 {value} 秒附近）。可能是下载或拷贝不完整。可以用 foobar2000 的「验证完整性」检查，或重新获取文件后再传。", value=int(samples / info.sample_rate)))
     if proc.returncode or odd or samples != info.total_samples or \
             int.from_bytes(digest.digest(), "big") != info.md5_signature:
-        raise ValueError("内部有无法解码的数据，音频不完整，未传入 iPod。可能是下载或拷贝不完整。"
-                         "可以用 foobar2000 的「验证完整性」检查，或重新获取文件后再传。")
+        raise ValueError(tr("内部有无法解码的数据，音频不完整，未传入 iPod。可能是下载或拷贝不完整。"
+                         "可以用 foobar2000 的「验证完整性」检查，或重新获取文件后再传。"))
     return raw, ["-f", fmt, "-ar", str(info.sample_rate), "-ac", str(info.channels)]
 
 
 def _verify_cue_duration(expected, encoded, is_last):
     tolerance = 0.08 if is_last else 0.02
     if expected > 0 and abs(encoded.length - expected) > tolerance:
-        raise ValueError(f"分轨时长未通过校验。预期 {expected:.3f} 秒，转换后为 {encoded.length:.3f} 秒。")
+        raise ValueError(tr("分轨时长未通过校验。预期 {expected:.3f} 秒，转换后为 {length:.3f} 秒。", expected=expected, length=encoded.length))
 
 
 def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
              lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True):
     if mode not in (*ALAC_MODES, "aac"):
-        raise ValueError("未知的传输格式。")
+        raise ValueError(tr("未知的传输格式。"))
     audio = source_audio(source)
     info = audio.info
     if info.sample_rate <= 0 or info.channels <= 0:
-        raise ValueError("无法读取源文件的采样率或声道数。")
+        raise ValueError(tr("无法读取源文件的采样率或声道数。"))
     expected_cue_length = None
     if cue is not None:
         if cue.start_seconds >= info.length:
-            raise ValueError(f"第 {cue.track_number} 轨的起始时间超过整轨音频总时长。")
+            raise ValueError(tr("第 {track_number} 轨的起始时间超过整轨音频总时长。", track_number=cue.track_number))
         if cue.end_frames is not None and cue.end_frames / 75.0 > info.length + 0.5:
-            raise ValueError(f"第 {cue.track_number} 轨的结束时间超过整轨音频总时长。")
+            raise ValueError(tr("第 {track_number} 轨的结束时间超过整轨音频总时长。", track_number=cue.track_number))
         expected_cue_length = cue.duration_seconds(info.length)
         if expected_cue_length <= 0:
-            raise ValueError(f"第 {cue.track_number} 轨的时长无效。")
+            raise ValueError(tr("第 {track_number} 轨的时长无效。", track_number=cue.track_number))
     suffix = source.suffix.lower()
     if needs_48k_alac(audio):
         if not allow_alac:
@@ -680,11 +679,11 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
     alac_m4a = suffix in MP4_AUDIO_SUFFIXES and (getattr(info, "codec", "") or "").lower() == "alac"
     alac_m4a_cue = cue is not None and alac_m4a
     if mode in ("alac", "alac-fit") and suffix not in ASK_FORMAT and not alac_m4a_cue:
-        raise ValueError("请选择无损音频作为 ALAC 转换源。")
+        raise ValueError(tr("请选择无损音频作为 ALAC 转换源。"))
     if mode == "alac-cd" and not needs_48k_alac(audio) and suffix not in ASK_FORMAT and not alac_m4a:
-        raise ValueError("请选择无损音频作为 ALAC 转换源。")
+        raise ValueError(tr("请选择无损音频作为 ALAC 转换源。"))
     if mode == "alac" and not lossless_profile(source, audio, allow_alac_m4a=alac_m4a_cue):
-        raise ValueError("此音源需要适配。请在待传列表的「传输格式」中选择 ALAC 兼容转换或 AAC。")
+        raise ValueError(tr("此音源需要适配。请在待传列表的「传输格式」中选择 ALAC 兼容转换或 AAC。"))
     if mode == "alac-cd":
         rate = CD_ALAC_RATE
         bits = CD_ALAC_BITS
@@ -754,10 +753,8 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
         want = "mp4a.40.2" if mode == "aac" else "alac"
         if (encoded.codec != want or encoded.sample_rate != rate or encoded.channels != channels or encoded.length <= 0
                 or (mode != "aac" and encoded.bits_per_sample != bits)):
-            depth = "" if mode == "aac" else f"、{bits} 位"
-            raise ValueError(f"音频参数未通过校验。预期 {want}、{rate} Hz、{channels} 声道{depth}。"
-                             f"实际为 {encoded.codec}、{encoded.sample_rate} Hz、{encoded.channels} 声道、"
-                             f"{encoded.bits_per_sample} 位、{encoded.length:.3f} 秒。")
+            depth = "" if mode == "aac" else tr("、{bits} 位", bits=bits)
+            raise ValueError(tr("音频参数未通过校验。预期 {want}、{rate} Hz、{channels} 声道{depth}。实际为 {codec}、{sample_rate} Hz、{channels2} 声道、{bits_per_sample} 位、{length:.3f} 秒。", want=want, rate=rate, channels=channels, depth=depth, codec=encoded.codec, sample_rate=encoded.sample_rate, channels2=encoded.channels, bits_per_sample=encoded.bits_per_sample, length=encoded.length))
         if mode != "aac":
             if cue is not None:
                 _verify_cue_duration(expected_cue_length, encoded, cue.end_frames is None)
@@ -847,9 +844,9 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
             (item != song.key if isinstance(item, CueKey) else item.resolve() != song.path)
             or formats.get(item, song.mode) not in song.choices
             for item, song in reviewed.items())):
-        raise ValueError("预览的歌曲或传输格式与本批文件不一致。")
+        raise ValueError(tr("预览的歌曲或传输格式与本批文件不一致。"))
     if formats.keys() - set(files):
-        raise ValueError("所选传输格式与待传文件不一致。")
+        raise ValueError(tr("所选传输格式与待传文件不一致。"))
     live_pairs = []
     unreviewed_lyrics = {}  # item -> target_lyrics when an unreviewed copy-mode file needs a temp lyrics write
     sidecar_index = {}  # one listing of sidecar lyrics per folder for the whole batch
@@ -864,7 +861,7 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                 if not allow_alac and mode in ALAC_MODES:
                     formats[item] = "aac"
             elif isinstance(item, CueKey):
-                raise ValueError("CUE 分轨需要通过导入预览确认后传入。")
+                raise ValueError(tr("CUE 分轨需要通过导入预览确认后传入。"))
             elif is_video_file(item):
                 formats.setdefault(item, "video-fit")
             elif item.suffix.lower() in READERS:
@@ -910,7 +907,7 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
         return
     temp_root = Path(tempfile.gettempdir()).resolve()
     if temp_root.is_relative_to(device_root):
-        raise ValueError("转码需要电脑上的临时目录。")
+        raise ValueError(tr("转码需要电脑上的临时目录。"))
     with tempfile.TemporaryDirectory(prefix="ClassicDrop-audio-", dir=temp_root) as folder:
         output = []
         kept_indices = []
@@ -935,7 +932,7 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                     dest = Path(folder) / f"{index}.m4v"
                     ready = song.valid_preconverted(video_profile) if (song is not None and video_profile is not None) else None
                     if ready is not None:
-                        report(counted(f"正在复用已预转码视频 {index}/{total} · {label_name}", index, total))
+                        report(counted(tr("正在复用已预转码视频 {index}/{total} · {label_name}", index=index, total=total, label_name=label_name), index, total))
                         shutil.copyfile(ready.path, dest)
                         write_video_tags(dest, song=song, info=getattr(song, "video_info", None))
                         diagnostics.log.info("复用已预转码 iPod 视频：%s（%.1f MB）",
@@ -948,11 +945,11 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                         needs_reencode = bool(subtitle) or (framing is not None and not framing.is_default)
                         eff_mode = "video-fit" if needs_reencode else (mode if mode in ("video-fit", "video-copy") else "video-fit")
                         if eff_mode == "video-copy":
-                            prefix = f"正在准备视频 {index}/{total} · {label_name}"
+                            prefix = tr("正在准备视频 {index}/{total} · {label_name}", index=index, total=total, label_name=label_name)
                         elif subtitle:
-                            prefix = f"正在转码并烧录字幕 {index}/{total} · {label_name}"
+                            prefix = tr("正在转码并烧录字幕 {index}/{total} · {label_name}", index=index, total=total, label_name=label_name)
                         else:
-                            prefix = f"正在转码视频 {index}/{total} · {label_name}"
+                            prefix = tr("正在转码视频 {index}/{total} · {label_name}", index=index, total=total, label_name=label_name)
                         report(counted(prefix, index, total))
                         convert_video(source, dest, video_profile,
                                       mode=eff_mode,
@@ -962,12 +959,12 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                                       report=lambda pct, p=prefix: report(percent(f"{p} · {pct}%", pct)))
                 elif mode == "copy":
                     if cue is not None:
-                        raise ValueError("CUE 分轨必须转换后传入。")
+                        raise ValueError(tr("CUE 分轨必须转换后传入。"))
                     dest = Path(folder) / f"{index}{source.suffix}"
-                    info_verb = ("播客信息" if (song and song.is_podcast)
-                                 else "有声书信息" if (song and song.is_audiobook)
-                                 else "歌词与歌曲信息")
-                    report(counted(f"正在写入{info_verb} {index}/{total} · {label_name}", index, total))
+                    info_verb = (tr("播客信息") if (song and song.is_podcast)
+                                 else tr("有声书信息") if (song and song.is_audiobook)
+                                 else tr("歌词与歌曲信息"))
+                    report(counted(tr("正在写入{info_verb} {index}/{total} · {label_name}", info_verb=info_verb, index=index, total=total, label_name=label_name), index, total))
                     shutil.copyfile(source, dest)
                     if song:
                         song.write_tags(dest, False, lyrics_mode=lyrics_mode, supports_lyrics=supports_lyrics)
@@ -975,21 +972,21 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
                         write_embedded_lyrics(dest, unreviewed_lyrics[item])
                 else:
                     dest = Path(folder) / f"{index}.m4a"
-                    report(counted(f"正在转换 {index}/{total} · {label_name} → {LABELS.get(mode, mode)}", index, total))
+                    report(counted(tr("正在转换 {index}/{total} · {label_name} → {value}", index=index, total=total, label_name=label_name, value=LABELS.get(mode, mode)), index, total))
                     _convert(source, mode, dest, song=song, cue=cue, allow_alac=allow_alac,
                              lyrics_mode=lyrics_mode, supports_lyrics=supports_lyrics)
                 if song:
                     song.check_source()
                 end = source.stat()
                 if (stamp.st_size, stamp.st_mtime_ns) != (end.st_size, end.st_mtime_ns):
-                    raise ValueError("转换期间源文件发生变化，请重试。")
+                    raise ValueError(tr("转换期间源文件发生变化，请重试。"))
                 os.utime(dest, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
                 output.append(dest)
                 kept_indices.append(orig_idx)
             except (Cancelled, VideoTranscodeCancelled) as exc:
                 if dest is not None:
                     dest.unlink(missing_ok=True)
-                raise Cancelled("已取消。") from exc
+                raise Cancelled(tr("已取消。")) from exc
             except Exception as exc:
                 if dest is not None:
                     dest.unlink(missing_ok=True)

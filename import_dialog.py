@@ -20,10 +20,12 @@ from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_FILETYPES, LYRICS_MODES, has_tim
                     read_lyrics_file)
 from media_player import (AudioPlayer, ChunkedPlayback, VideoFrameStreamer, VideoPreviewDialog,
                           decode_audio_wav, format_clock, format_size)
-from music_import import COMMON_GENRES, Cover, FIELDS, cover_size, scan_inputs
+from music_import import COMMON_GENRES, COMMON_GENRES_EN, Cover, FIELDS, cover_size, scan_inputs
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, square_cover
 from online_covers import AlbumTarget, DEFAULT_COVER_REGION, normalize_region
 import system
+import i18n
+from i18n import tr, tr_types
 import theme
 from video_convert import (CLASSIC_VIDEO, DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, DEFAULT_VIDEO_FIT,
                            DEFAULT_VIDEO_FRAMING, SUBTITLE_SIZES, VIDEO_EXTENSIONS, VIDEO_FIT_MODES, VIDEO_KINDS,
@@ -73,11 +75,11 @@ def _paths_hint_kind(paths, default_kind="music"):
 
 
 def playlist_targets(snapshot, selected=None):
-    options = [(None, "仅传入曲库")]
+    options = [(None, tr("仅传入曲库"))]
     if snapshot:
         options.extend((p.playlist_id, p.name) for p in snapshot.playlists if editable_playlist(p))
     if isinstance(selected, NewPlaylist):
-        options.append((selected, f"{selected.name}（新建）"))
+        options.append((selected, tr("{name}（新建）", name=selected.name)))
     return options
 
 
@@ -94,7 +96,7 @@ class ImportDialog(tk.Toplevel):
         """on_open_settings(dialog) opens the 设置 window over this one; without it the link is not shown."""
         super().__init__(parent)
         self.withdraw()
-        self.title("导入预览")
+        self.title(tr("导入预览"))
         if parent.winfo_viewable():
             self.transient(parent)
         self.protocol("WM_DELETE_WINDOW", self.cancel)
@@ -206,13 +208,13 @@ class ImportDialog(tk.Toplevel):
         self.rowconfigure(1, weight=1)
         top = ttk.Frame(self, padding=px(12, 10, 12, 8), style="ImportBar.TFrame")
         top.grid(row=0, sticky="ew")
-        self.add_files = ttk.Button(top, text="添加文件", command=self.pick_files)
-        self.add_folder = ttk.Button(top, text="添加文件夹", command=self.pick_folder)
+        self.add_files = ttk.Button(top, text=tr("添加文件"), command=self.pick_files)
+        self.add_folder = ttk.Button(top, text=tr("添加文件夹"), command=self.pick_folder)
         self.add_files.pack(side="left")
         self.add_folder.pack(side="left", padx=px(5, 12))
-        ttk.Button(top, text="全选", command=self.select_all).pack(side="left")
-        ttk.Button(top, text="移出本次", command=self.remove_selected).pack(side="left", padx=px(5))
-        self.fetch_missing_button = ttk.Button(top, text="抓取缺失封面", command=self.fetch_missing_covers)
+        ttk.Button(top, text=tr("全选"), command=self.select_all).pack(side="left")
+        ttk.Button(top, text=tr("移出本次"), command=self.remove_selected).pack(side="left", padx=px(5))
+        self.fetch_missing_button = ttk.Button(top, text=tr("抓取缺失封面"), command=self.fetch_missing_covers)
         self.fetch_missing_button.pack(side="left", padx=px(0, 5))
         self.skipped = ttk.Button(top, command=self.show_errors)
         ttk.Label(top, textvariable=self.status, style="ImportBar.TLabel").pack(side="left", padx=px(10, 0))
@@ -225,7 +227,7 @@ class ImportDialog(tk.Toplevel):
         table.columnconfigure(0, weight=1)
         table.rowconfigure(0, weight=1)
         self.tree = ttk.Treeview(table, columns=(*FIELDS, "mode"), show="headings", selectmode="extended", height=8)
-        for key, label, width in zip((*FIELDS, "mode"), ("歌名", "歌手", "专辑", "格式"), (145, 92, 105, 130)):
+        for key, label, width in zip((*FIELDS, "mode"), (tr("歌名"), tr("歌手"), tr("专辑"), tr("格式")), (145, 92, 105, 130)):
             self.tree.heading(key, text=label, anchor="w")
             self.tree.column(key, width=self.px(width), minwidth=self.px(120 if key == "mode" else 44), anchor="w", stretch=True)
         self._update_table_headings(self._table_kind)
@@ -249,11 +251,11 @@ class ImportDialog(tk.Toplevel):
         self.canvas = tk.Canvas(cover_head, width=self.cover_side, height=self.cover_side, bd=0, highlightthickness=1,
                                 highlightbackground=theme.LINE, bg=theme.SIDE)
         self.canvas.grid(row=0, column=0, rowspan=4, sticky="nw", padx=px(0, 12))
-        self.search_cover_button = ttk.Button(cover_head, text="在线搜索封面", command=self.search_cover)
+        self.search_cover_button = ttk.Button(cover_head, text=tr("在线搜索封面"), command=self.search_cover)
         self.search_cover_button.grid(row=4, column=0, sticky="ew", padx=px(0, 12), pady=px(5, 0))
         audition_row = ttk.Frame(cover_head, style="Import.TFrame")
         audition_row.grid(row=4, column=1, sticky="ew", pady=px(5, 0))
-        self.audition_button = ttk.Button(audition_row, text="▶ 试听", command=self.toggle_audition)
+        self.audition_button = ttk.Button(audition_row, text=tr("▶ 试听"), command=self.toggle_audition)
         self.audition_button.pack(side="left")
         self.audition_clock = ttk.Label(audition_row, text="", style="Import.TLabel", foreground=theme.MUTED,
                                         font=(theme.FONT, 8))
@@ -263,9 +265,9 @@ class ImportDialog(tk.Toplevel):
         self.cover_name.grid(row=0, column=1, sticky="ew", pady=px(0, 4))
         art = ttk.Frame(cover_head, style="Import.TFrame")
         art.grid(row=1, column=1, sticky="w", pady=px(0, 6))
-        self.replace_button = ttk.Button(art, text="更换封面", command=self.pick_cover)
+        self.replace_button = ttk.Button(art, text=tr("更换封面"), command=self.pick_cover)
         self.replace_button.pack(side="left", padx=px(0, 6))
-        self.clear_button = ttk.Button(art, text="移除封面", command=lambda: self.set_cover(None))
+        self.clear_button = ttk.Button(art, text=tr("移除封面"), command=lambda: self.set_cover(None))
         self.clear_button.pack(side="left")
         # The default is changed in 设置; here it only says what the preview on the left follows.
         self.cover_mode_note = ttk.Label(cover_head, style="Import.TLabel", foreground=theme.MUTED,
@@ -291,7 +293,7 @@ class ImportDialog(tk.Toplevel):
         vctrl = ttk.Frame(self.video_head, style="Import.TFrame")
         vctrl.grid(row=1, sticky="ew")
         vctrl.columnconfigure(1, weight=1)
-        self.video_play_btn = ttk.Button(vctrl, text="▶ 试看", width=7, command=self.toggle_video_preview)
+        self.video_play_btn = ttk.Button(vctrl, text=tr("▶ 试看"), width=7, command=self.toggle_video_preview)
         self.video_play_btn.grid(row=0, column=0, padx=px(0, 6))
         self.video_pos_var = tk.DoubleVar(self, 0.0)
         self.video_slider = ttk.Scale(vctrl, from_=0.0, to=1.0, variable=self.video_pos_var,
@@ -302,22 +304,22 @@ class ImportDialog(tk.Toplevel):
         self.video_time_lbl = ttk.Label(vctrl, text="0:00", style="Import.TLabel", foreground=theme.MUTED,
                                         font=(theme.FONT, 8))
         self.video_time_lbl.grid(row=0, column=2, padx=px(6, 5))
-        self.video_popout_btn = ttk.Button(vctrl, text="大窗", width=5, command=self.open_video_popout)
+        self.video_popout_btn = ttk.Button(vctrl, text=tr("大窗"), width=5, command=self.open_video_popout)
         self.video_popout_btn.grid(row=0, column=3)
         vfit = ttk.Frame(self.video_head, style="Import.TFrame")
         vfit.grid(row=2, sticky="ew", pady=px(3, 0))
         vfit.columnconfigure(1, weight=1)
-        ttk.Label(vfit, text="画面适配", style="Import.TLabel", foreground=theme.MUTED,
+        ttk.Label(vfit, text=tr("画面适配"), style="Import.TLabel", foreground=theme.MUTED,
                   font=(theme.FONT, 8)).grid(row=0, column=0, sticky="w", padx=px(0, 6))
-        self.video_fit_box = ttk.Combobox(vfit, state="readonly", values=list(VIDEO_FIT_MODES.values()))
+        self.video_fit_box = ttk.Combobox(vfit, state="readonly", values=[tr(v) for v in VIDEO_FIT_MODES.values()])
         self.video_fit_box.grid(row=0, column=1, sticky="ew", padx=px(0, 6))
-        self.video_fit_box.set(VIDEO_FIT_MODES[self.video_fit])
+        self.video_fit_box.set(tr(VIDEO_FIT_MODES[self.video_fit]))
         self.video_fit_box.bind("<<ComboboxSelected>>", self.change_video_fit)
-        self.video_crop_btn = ttk.Button(vfit, text="裁切与预转码…", command=lambda: self.open_video_popout(start_view="crop"))
+        self.video_crop_btn = ttk.Button(vfit, text=tr("裁切与预转码…"), command=lambda: self.open_video_popout(start_view="crop"))
         self.video_crop_btn.grid(row=0, column=2)
         self.video_head.grid_remove()
         self.field_labels = {}
-        title_lbl = ttk.Label(edit, text="视频标题" if self._inspector_video else "歌名",
+        title_lbl = ttk.Label(edit, text=tr("视频标题") if self._inspector_video else tr("歌名"),
                               style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 9))
         title_lbl.grid(row=1, sticky="w", pady=px(3, 1))
         self.field_labels["title"] = title_lbl
@@ -326,16 +328,16 @@ class ImportDialog(tk.Toplevel):
 
         self.meta_fields = ttk.Frame(edit, style="Import.TFrame")
         self.meta_fields.grid(row=3, sticky="ew")
-        self.field_labels["artist"] = ttk.Label(self.meta_fields, text="歌手", style="Import.TLabel",
+        self.field_labels["artist"] = ttk.Label(self.meta_fields, text=tr("歌手"), style="Import.TLabel",
                                                 foreground=theme.MUTED, font=(theme.FONT, 9))
         self.entries["artist"] = ttk.Entry(self.meta_fields, textvariable=self.values["artist"])
-        self.field_labels["album"] = ttk.Label(self.meta_fields, text="专辑", style="Import.TLabel",
+        self.field_labels["album"] = ttk.Label(self.meta_fields, text=tr("专辑"), style="Import.TLabel",
                                                foreground=theme.MUTED, font=(theme.FONT, 9))
         self.entries["album"] = ttk.Entry(self.meta_fields, textvariable=self.values["album"])
         # 音乐类型: pick a common genre or type any other. Music only; videos, podcasts and audiobooks keep theirs.
-        self.genre_label = ttk.Label(self.meta_fields, text="音乐类型", style="Import.TLabel",
+        self.genre_label = ttk.Label(self.meta_fields, text=tr("音乐类型"), style="Import.TLabel",
                                      foreground=theme.MUTED, font=(theme.FONT, 9))
-        self.genre_box = ttk.Combobox(self.meta_fields, textvariable=self.genre_value, values=COMMON_GENRES,
+        self.genre_box = ttk.Combobox(self.meta_fields, textvariable=self.genre_value, values=COMMON_GENRES_EN if i18n.english() else COMMON_GENRES,
                                       height=12)
         self._arrange_meta_fields(self._inspector_video)
 
@@ -343,9 +345,9 @@ class ImportDialog(tk.Toplevel):
         kind_fmt.grid(row=4, sticky="ew", pady=px(3, 0))
         kind_fmt.columnconfigure(0, weight=2)
         kind_fmt.columnconfigure(1, weight=3)
-        ttk.Label(kind_fmt, text="内容分类", style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 9)).grid(
+        ttk.Label(kind_fmt, text=tr("内容分类"), style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 9)).grid(
             row=0, column=0, sticky="w", padx=px(0, 8), pady=px(0, 1))
-        ttk.Label(kind_fmt, text="传输格式", style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 9)).grid(
+        ttk.Label(kind_fmt, text=tr("传输格式"), style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 9)).grid(
             row=0, column=1, sticky="w", pady=px(0, 1))
         self.kind_box = ttk.Combobox(kind_fmt, width=9, state="readonly")
         self.kind_box.grid(row=1, column=0, sticky="ew", padx=px(0, 8))
@@ -359,30 +361,30 @@ class ImportDialog(tk.Toplevel):
         sub_top = ttk.Frame(self.sub_row, style="Import.TFrame")
         sub_top.grid(row=0, sticky="ew")
         sub_top.columnconfigure(0, weight=1)
-        self.sub_label = ttk.Label(sub_top, text="字幕：无", style="Import.TLabel", foreground=theme.MUTED,
+        self.sub_label = ttk.Label(sub_top, text=tr("字幕：无"), style="Import.TLabel", foreground=theme.MUTED,
                                    font=(theme.FONT, 9))
         self.sub_label.grid(row=0, column=0, sticky="w")
-        self.sub_pick_btn = ttk.Button(sub_top, text="选字幕", command=self.pick_subtitle)
+        self.sub_pick_btn = ttk.Button(sub_top, text=tr("选字幕"), command=self.pick_subtitle)
         self.sub_pick_btn.grid(row=0, column=1, padx=px(6, 4))
-        self.sub_clear_btn = ttk.Button(sub_top, text="清除", command=lambda: self.set_subtitle(None))
+        self.sub_clear_btn = ttk.Button(sub_top, text=tr("清除"), command=lambda: self.set_subtitle(None))
         self.sub_clear_btn.grid(row=0, column=2)
         sub_style = ttk.Frame(self.sub_row, style="Import.TFrame")
         sub_style.grid(row=1, sticky="ew", pady=px(3, 0))
         sub_style.columnconfigure(1, weight=3)
         sub_style.columnconfigure(3, weight=2)
-        ttk.Label(sub_style, text="字体", style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 8)).grid(
+        ttk.Label(sub_style, text=tr("字体"), style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 8)).grid(
             row=0, column=0, sticky="w", padx=px(0, 4))
-        font_labels = [lbl for _, lbl in self.font_choices] + ["自定义字体…"]
+        font_labels = [tr(lbl) for _, lbl in self.font_choices] + [tr("自定义字体…")]
         self.sub_font_box = ttk.Combobox(sub_style, state="readonly", width=12, values=font_labels)
         self.sub_font_box.grid(row=0, column=1, sticky="ew", padx=px(0, 8))
-        self.sub_font_box.set(subtitle_font_label(self.subtitle_font))
+        self.sub_font_box.set(tr(subtitle_font_label(self.subtitle_font)))
         self.sub_font_box.bind("<<ComboboxSelected>>", self.change_subtitle_font)
-        ttk.Label(sub_style, text="字号", style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 8)).grid(
+        ttk.Label(sub_style, text=tr("字号"), style="Import.TLabel", foreground=theme.MUTED, font=(theme.FONT, 8)).grid(
             row=0, column=2, sticky="w", padx=px(0, 4))
         self.sub_size_box = ttk.Combobox(sub_style, state="readonly", width=8,
-                                         values=[lbl for lbl, _ in SUBTITLE_SIZES.values()])
+                                         values=[tr(lbl) for lbl, _ in SUBTITLE_SIZES.values()])
         self.sub_size_box.grid(row=0, column=3, sticky="ew")
-        self.sub_size_box.set(SUBTITLE_SIZES[self.subtitle_size][0])
+        self.sub_size_box.set(tr(SUBTITLE_SIZES[self.subtitle_size][0]))
         self.sub_size_box.bind("<<ComboboxSelected>>", self.change_subtitle_size)
         self.sub_row.grid_remove()
         self.lyrics_row = ttk.Frame(edit, style="Import.TFrame")
@@ -391,14 +393,14 @@ class ImportDialog(tk.Toplevel):
         lyr_top = ttk.Frame(self.lyrics_row, style="Import.TFrame")
         lyr_top.grid(row=0, sticky="ew")
         lyr_top.columnconfigure(0, weight=1)
-        self.lyrics_label = ttk.Label(lyr_top, text="歌词：无", style="Import.TLabel", foreground=theme.MUTED,
+        self.lyrics_label = ttk.Label(lyr_top, text=tr("歌词：无"), style="Import.TLabel", foreground=theme.MUTED,
                                       font=(theme.FONT, 9))
         self.lyrics_label.grid(row=0, column=0, sticky="w")
-        self.lyrics_edit_btn = ttk.Button(lyr_top, text="编辑歌词", command=self.edit_lyrics)
+        self.lyrics_edit_btn = ttk.Button(lyr_top, text=tr("编辑歌词"), command=self.edit_lyrics)
         self.lyrics_edit_btn.grid(row=0, column=1, padx=px(6, 4))
-        self.lyrics_import_btn = ttk.Button(lyr_top, text="导入 .lrc", command=self.pick_lyrics_file)
+        self.lyrics_import_btn = ttk.Button(lyr_top, text=tr("导入 .lrc"), command=self.pick_lyrics_file)
         self.lyrics_import_btn.grid(row=0, column=2)
-        self.settings_link = tk.Label(edit, text="默认规格、封面方式和歌词处理在「设置」里更改", bg=theme.SURFACE,
+        self.settings_link = tk.Label(edit, text=tr("默认规格、封面方式和歌词处理在「设置」里更改"), bg=theme.SURFACE,
                                       fg=theme.BLUE, cursor="hand2", font=(theme.FONT, 9), anchor="w")
         self.settings_link.bind("<Button-1>", lambda _: self.open_settings())
         if self.on_open_settings is not None:
@@ -428,23 +430,23 @@ class ImportDialog(tk.Toplevel):
         self.set_new_playlist(new_playlist or isinstance(selected_target, NewPlaylist))
         buttons = ttk.Frame(footer, style="ImportBar.TFrame")
         buttons.grid(row=0, column=1, sticky="e")
-        ttk.Button(buttons, text="取消", command=self.cancel).pack(side="left", padx=px(4))
-        self.queue_button = ttk.Button(buttons, text="保存到待传" if self.editing else "加入待传",
+        ttk.Button(buttons, text=tr("取消"), command=self.cancel).pack(side="left", padx=px(4))
+        self.queue_button = ttk.Button(buttons, text=tr("保存到待传") if self.editing else tr("加入待传"),
                                       command=lambda: self.finish(False),
                                       style="TButton" if self.device_name else "Accent.TButton")
         self.queue_button.pack(side="left", padx=px(4))
-        self.send_button = ttk.Button(buttons, text="确认传入 iPod", style="Accent.TButton", command=lambda: self.finish(True))
+        self.send_button = ttk.Button(buttons, text=tr("确认传入 iPod"), style="Accent.TButton", command=lambda: self.finish(True))
         if self.device_name:
             self.send_button.pack(side="left", padx=px(4, 0))
 
     def _update_table_headings(self, kind):
         self._table_kind = kind
         labels = {
-            "video": ("视频标题", "作者", "专辑/剧集", "格式"),
-            "podcast": ("单集标题", "主播", "播客节目", "格式"),
-            "audiobook": ("章节标题", "作者", "书名", "格式"),
-            "mixed": ("标题", "作者/歌手", "专辑/书名/节目", "格式"),
-        }.get(kind, ("歌名", "歌手", "专辑", "格式"))
+            "video": (tr("视频标题"), tr("作者"), tr("专辑/剧集"), tr("格式")),
+            "podcast": (tr("单集标题"), tr("主播"), tr("播客节目"), tr("格式")),
+            "audiobook": (tr("章节标题"), tr("作者"), tr("书名"), tr("格式")),
+            "mixed": (tr("标题"), tr("作者/歌手"), tr("专辑/书名/节目"), tr("格式")),
+        }.get(kind, (tr("歌名"), tr("歌手"), tr("专辑"), tr("格式")))
         for col, text in zip((*FIELDS, "mode"), labels):
             self.tree.heading(col, text=text, anchor="w")
 
@@ -479,8 +481,8 @@ class ImportDialog(tk.Toplevel):
 
     def set_new_playlist(self, active):
         self.creating_playlist = active
-        self.target_label.configure(text="列表名称" if active else "传入位置")
-        self.new_list_button.configure(text="取消新建" if active else "新建播放列表")
+        self.target_label.configure(text=tr("列表名称") if active else tr("传入位置"))
+        self.new_list_button.configure(text=tr("取消新建") if active else tr("新建播放列表"))
         if active:
             self.target.grid_remove()
             self.playlist_entry.grid(row=0, column=1, sticky="ew")
@@ -494,12 +496,12 @@ class ImportDialog(tk.Toplevel):
             self.target.grid(row=0, column=1, sticky="ew")
 
     def pick_files(self):
-        types = ALL_MEDIA_TYPES if self.allow_video else AUDIO_TYPES
-        title = "选择音乐、有声书、播客或视频文件" if self.allow_video else "选择音乐、有声书或播客文件"
+        types = tr_types(ALL_MEDIA_TYPES if self.allow_video else AUDIO_TYPES)
+        title = tr("选择音乐、有声书、播客或视频文件") if self.allow_video else tr("选择音乐、有声书或播客文件")
         self.scan(filedialog.askopenfilenames(parent=self, title=title, filetypes=types))
 
     def pick_folder(self):
-        folder = filedialog.askdirectory(parent=self, title="选择媒体文件夹（包含子文件夹）", mustexist=True)
+        folder = filedialog.askdirectory(parent=self, title=tr("选择媒体文件夹（包含子文件夹）"), mustexist=True)
         if folder:
             self.scan([folder])
 
@@ -518,7 +520,7 @@ class ImportDialog(tk.Toplevel):
         if not self.rows:
             self._update_table_headings(scan_hint)
             self._apply_inspector_layout(scan_hint == "video")
-        self.status.set("正在读取视频信息…" if scan_hint == "video" else "正在扫描文件夹和媒体信息…")
+        self.status.set(tr("正在读取视频信息…") if scan_hint == "video" else tr("正在扫描文件夹和媒体信息…"))
         known = {**self.known, **self.rows}
         messages, cancelled = self.messages, self.cancelled
         default_kind = "music" if (self.default_kind == "podcast" and not self.allow_podcasts) else self.default_kind
@@ -591,23 +593,23 @@ class ImportDialog(tk.Toplevel):
                 self._first()
                 self._ready()
                 if not songs:
-                    self.status.set("本次未找到可读取的音频、视频或 CUE 分轨表。" if self.allow_video
-                                    else "本次未找到可读取的音频文件或 CUE 分轨表。")
+                    self.status.set(tr("本次未找到可读取的音频、视频或 CUE 分轨表。") if self.allow_video
+                                    else tr("本次未找到可读取的音频文件或 CUE 分轨表。"))
                 return
         except Empty:
             self.timer = self.after(55, self._poll)
 
     def show_errors(self):
-        messagebox.showinfo("已跳过的文件", "\n\n".join(self.errors[:12]) +
-                            (f"\n\n另有 {len(self.errors) - 12} 项。" if len(self.errors) > 12 else ""), parent=self)
+        messagebox.showinfo(tr("已跳过的文件"), "\n\n".join(self.errors[:12]) +
+                            (tr("\n\n另有 {value} 项。", value=len(self.errors) - 12) if len(self.errors) > 12 else ""), parent=self)
 
     def _row(self, song):
         if song.is_video and song.valid_preconverted(self.video_profile) is not None:
-            mode_text = "已预转码 M4V"
+            mode_text = tr("已预转码 M4V")
         else:
-            mode_text = LABELS[song.mode]
+            mode_text = tr(LABELS[song.mode])
         if song.media_kind != "music":
-            mode_text = f"{MEDIA_KIND_NAMES.get(song.media_kind, song.media_kind)} · {mode_text}"
+            mode_text = f"{tr(MEDIA_KIND_NAMES.get(song.media_kind, song.media_kind))} · {mode_text}"
         values = (song.title, song.artist, song.album, mode_text)
         iid = str(song.key)
         self.key_by_iid[iid] = song.key
@@ -628,13 +630,13 @@ class ImportDialog(tk.Toplevel):
         kind = _batch_kind(self.rows.values()) if self.rows else self._table_kind
         self._update_table_headings(kind)
         count_label = {
-            "video": f"本次共 {len(self.rows)} 部视频",
-            "podcast": f"本次共 {len(self.rows)} 期播客",
-            "audiobook": f"本次共 {len(self.rows)} 条有声书",
-            "mixed": f"本次共 {len(self.rows)} 个项目",
-        }.get(kind, f"本次共 {len(self.rows)} 首")
-        self.status.set(f"{count_label}　·　" +
-                        (f"设备「{self.device_name}」" if self.device_name else "可先加入待传，连接可写 iPod 后传入。"))
+            "video": tr("本次共 {n} 部视频", n=len(self.rows)),
+            "podcast": tr("本次共 {n} 期播客", n=len(self.rows)),
+            "audiobook": tr("本次共 {n} 条有声书", n=len(self.rows)),
+            "mixed": tr("本次共 {n} 个项目", n=len(self.rows)),
+        }.get(kind, tr("本次共 {n} 首", n=len(self.rows)))
+        self.status.set(tr("{count_label}　·　", count_label=count_label) +
+                        (tr("设备「{device_name}」", device_name=self.device_name) if self.device_name else tr("可先加入待传，连接可写 iPod 后传入。")))
         for widget in (self.add_files, self.add_folder):
             widget.configure(state="disabled" if self.scanning else "normal")
         self.queue_button.configure(state="normal" if not self.scanning and (self.rows or self.editing) else "disabled")
@@ -642,7 +644,7 @@ class ImportDialog(tk.Toplevel):
         has_missing = any(s.cover is None and not s.is_video for s in self.rows.values())
         self.fetch_missing_button.configure(state="normal" if has_missing and not self.scanning else "disabled")
         if self.errors:
-            self.skipped.configure(text=f"已跳过 {len(self.errors)} 项")
+            self.skipped.configure(text=tr("已跳过 {n} 项", n=len(self.errors)))
             self.skipped.pack(side="right")
 
     def _selection(self, _=None):
@@ -664,8 +666,8 @@ class ImportDialog(tk.Toplevel):
                     choices.append("alac-cd")
             modes = {s.mode for s in songs}
             editable = choices and (len(choices) > 1 or modes != {choices[0]})
-            self.mode.configure(values=[MODE_NAMES[k] for k in choices], state="readonly" if editable else "disabled")
-            self.mode.set(MODE_NAMES[modes.pop()] if len(modes) == 1 else "保留各曲设置" if songs else "")
+            self.mode.configure(values=[tr(MODE_NAMES[k]) for k in choices], state="readonly" if editable else "disabled")
+            self.mode.set(tr(MODE_NAMES[modes.pop()]) if len(modes) == 1 else tr("保留各曲设置") if songs else "")
 
             all_video = bool(songs) and all(s.is_video for s in songs)
             all_audio = bool(songs) and all(not s.is_video for s in songs)
@@ -677,20 +679,20 @@ class ImportDialog(tk.Toplevel):
                 kind_keys = []
             kinds = {s.media_kind for s in songs}
             kind_editable = len(kind_keys) > 1
-            self.kind_box.configure(values=[MEDIA_KIND_NAMES[k] for k in kind_keys],
+            self.kind_box.configure(values=[tr(MEDIA_KIND_NAMES[k]) for k in kind_keys],
                                     state="readonly" if kind_editable else "disabled")
-            self.kind_box.set(MEDIA_KIND_NAMES.get(next(iter(kinds)), "") if len(kinds) == 1 else "多项混合" if songs else "")
+            self.kind_box.set(tr(MEDIA_KIND_NAMES.get(next(iter(kinds)), "")) if len(kinds) == 1 else tr("多项混合") if songs else "")
 
             # Adapt inspector labels and show optional .srt subtitle bar only for videos.
             if all_video:
                 is_tv = kinds == {"tv_show"}
-                labels = ("剧集标题", "作者/导演", "剧集名称") if is_tv else ("视频标题", "作者/艺人", "专辑/合集")
+                labels = (tr("剧集标题"), tr("作者/导演"), tr("剧集名称")) if is_tv else (tr("视频标题"), tr("作者/艺人"), tr("专辑/合集"))
             elif kinds == {"podcast"}:
-                labels = ("单集标题", "主播/作者", "播客节目")
+                labels = (tr("单集标题"), tr("主播/作者"), tr("播客节目"))
             elif kinds == {"audiobook"}:
-                labels = ("章节标题", "作者/朗读者", "书名")
+                labels = (tr("章节标题"), tr("作者/朗读者"), tr("书名"))
             else:
-                labels = ("歌名", "歌手", "专辑")
+                labels = (tr("歌名"), tr("歌手"), tr("专辑"))
             for key, text in zip(FIELDS, labels):
                 self.field_labels[key].configure(text=text)
             self._apply_inspector_layout(all_video)
@@ -716,23 +718,23 @@ class ImportDialog(tk.Toplevel):
             if all_video and self.video_profile:
                 subs = {s.subtitle for s in songs}
                 common_sub = next(iter(subs)) if len(subs) == 1 else None
-                sub_text = common_sub.name if common_sub else ("多项字幕" if len(subs) > 1 else "无")
-                self.sub_label.configure(text=f"内嵌字幕：{sub_text}")
+                sub_text = common_sub.name if common_sub else (tr("多项字幕") if len(subs) > 1 else tr("无"))
+                self.sub_label.configure(text=tr("内嵌字幕：{sub_text}", sub_text=sub_text))
                 has_sub = any(s.subtitle for s in songs)
                 self.sub_clear_btn.configure(state="normal" if has_sub else "disabled")
                 self.sub_font_box.configure(state="readonly" if has_sub else "disabled")
                 self.sub_size_box.configure(state="readonly" if has_sub else "disabled")
                 fonts = {s.subtitle_font for s in songs}
                 sizes = {s.subtitle_size for s in songs}
-                self.sub_font_box.set(subtitle_font_label(next(iter(fonts))) if len(fonts) == 1 else "多项混合")
-                self.sub_size_box.set(SUBTITLE_SIZES.get(next(iter(sizes)), SUBTITLE_SIZES[DEFAULT_SUBTITLE_SIZE])[0]
-                                      if len(sizes) == 1 else "多项混合")
+                self.sub_font_box.set(tr(subtitle_font_label(next(iter(fonts)))) if len(fonts) == 1 else tr("多项混合"))
+                self.sub_size_box.set(tr(SUBTITLE_SIZES.get(next(iter(sizes)), SUBTITLE_SIZES[DEFAULT_SUBTITLE_SIZE])[0])
+                                      if len(sizes) == 1 else tr("多项混合"))
                 framings = {normalize_video_framing(s.video_framing) for s in songs}
                 if len(framings) == 1:
                     fr = next(iter(framings))
-                    self.video_fit_box.set("自定义裁切" if fr.is_custom else VIDEO_FIT_MODES[fr.fit])
+                    self.video_fit_box.set(tr("自定义裁切") if fr.is_custom else tr(VIDEO_FIT_MODES[fr.fit]))
                 else:
-                    self.video_fit_box.set("多项混合")
+                    self.video_fit_box.set(tr("多项混合"))
                 self.video_fit_box.configure(state="readonly")
                 self.video_crop_btn.configure(state="normal" if len(songs) == 1 else "disabled")
                 self.sub_row.grid()
@@ -743,10 +745,10 @@ class ImportDialog(tk.Toplevel):
                 if len(songs) == 1 and not songs[0].is_video:
                     self.audition_button.configure(state="normal")
                     if self._playing_key != songs[0].key:
-                        self.audition_button.configure(text="▶ 试听")
+                        self.audition_button.configure(text=tr("▶ 试听"))
                         self.audition_clock.configure(text="")
                 else:
-                    self.audition_button.configure(state="disabled", text="▶ 试听")
+                    self.audition_button.configure(state="disabled", text=tr("▶ 试听"))
                     self.audition_clock.configure(text="")
             self._hint(songs)
         finally:
@@ -757,62 +759,61 @@ class ImportDialog(tk.Toplevel):
         if len(songs) == 1:
             s = songs[0]
             lines.append(s.display_name)
-            missing = [label for i, label in ((1, "歌手"), (2, "专辑")) if not s.original_text[i] and getattr(s, FIELDS[i])]
+            missing = [label for i, label in ((1, tr("歌手")), (2, tr("专辑"))) if not s.original_text[i] and getattr(s, FIELDS[i])]
             if missing:
-                lines.append("已补全" + "、".join(missing))
+                lines.append(tr("已补全") + tr("、").join(missing))
         elif songs:
             sk = _batch_kind(songs)
             sel_msg = {
-                "video": f"已选 {len(songs)} 部视频，修改将应用到所选视频。",
-                "podcast": f"已选 {len(songs)} 期播客，修改将应用到所选播客。",
-                "mixed": f"已选 {len(songs)} 项，修改将应用到所选项目。",
-            }.get(sk, f"已选 {len(songs)} 首，修改将应用到所选歌曲。")
+                "video": tr("已选 {n} 部视频，修改将应用到所选视频。", n=len(songs)),
+                "podcast": tr("已选 {n} 期播客，修改将应用到所选播客。", n=len(songs)),
+                "mixed": tr("已选 {n} 项，修改将应用到所选项目。", n=len(songs)),
+            }.get(sk, tr("已选 {n} 首，修改将应用到所选歌曲。", n=len(songs)))
             lines.append(sel_msg)
         if not self.allow_alac and songs:
-            lines.append("当前机型不支持 ALAC，已自动改用 AAC-LC。")
+            lines.append(tr("当前机型不支持 ALAC，已自动改用 AAC-LC。"))
         if any(s.cue is not None for s in songs):
-            lines.append("将按 CUE 自动分轨并转为独立曲目。")
+            lines.append(tr("将按 CUE 自动分轨并转为独立曲目。"))
         if any(s.path.suffix.lower() in DSD_FILES for s in songs):
-            lines.append("DSF、DFF 的 DSD 音频会先转换为 PCM。")
+            lines.append(tr("DSF、DFF 的 DSD 音频会先转换为 PCM。"))
         if any(s.mode == "alac-48" for s in songs):
-            lines.append(f"高规格音源统一转为 {LABELS['alac-48']}，最多双声道。")
+            lines.append(tr("高规格音源统一转为 {value}，最多双声道。", value=tr(LABELS['alac-48'])))
         if any(s.mode == "alac-cd" for s in songs):
-            lines.append(f"将转为 {LABELS['alac-cd']}（CD 品质），最多双声道。")
+            lines.append(tr("将转为 {value}（CD 品质），最多双声道。", value=tr(LABELS['alac-cd'])))
         if any(s.mode == "alac-fit" for s in songs):
-            lines.append("兼容转换保留采样率，最多输出双声道。")
+            lines.append(tr("兼容转换保留采样率，最多输出双声道。"))
         elif any(s.mode == "aac" for s in songs):
-            lines.append("AAC-LC 使用立体声 256 / 单声道 128 kbps。")
+            lines.append(tr("AAC-LC 使用立体声 256 / 单声道 128 kbps。"))
         if any(s.is_video for s in songs):
             vinfo = songs[0].video_info if len(songs) == 1 else None
-            sub_note = "，烧录内嵌字幕" if any(s.subtitle for s in songs) else ""
+            sub_note = tr("，烧录内嵌字幕") if any(s.subtitle for s in songs) else ""
             fr = normalize_video_framing(songs[0].video_framing) if len(songs) == 1 else None
-            frame_note = f"，{fr.summary()}" if (fr is not None and not fr.is_default) else ""
+            frame_note = tr("，{value}", value=fr.summary()) if (fr is not None and not fr.is_default) else ""
             ready_one = songs[0].valid_preconverted(self.video_profile) if len(songs) == 1 else None
             if ready_one is not None:
                 lines.append(
-                    f"✓ 已预转码实机成片（{ready_one.width}×{ready_one.height} M4V · {format_size(ready_one.size_bytes)}），"
-                    "导入时将直接写入 iPod 无需重转。"
+                    tr("✓ 已预转码实机成片（{width}×{height} M4V · {value}），导入时将直接写入 iPod 无需重转。", width=ready_one.width, height=ready_one.height, value=format_size(ready_one.size_bytes))
                 )
             elif vinfo and self.video_profile:
-                action = "直传" if songs[0].mode == "video-copy" else f"适配屏幕 {self.video_profile.screen_width}×{self.video_profile.screen_height} M4V"
-                lines.append(f"视频 {vinfo.width}×{vinfo.height}（{action}{frame_note}{sub_note}）。")
+                action = tr("直传") if songs[0].mode == "video-copy" else tr("适配屏幕 {screen_width}×{screen_height} M4V", screen_width=self.video_profile.screen_width, screen_height=self.video_profile.screen_height)
+                lines.append(tr("视频 {width}×{height}（{action}{frame_note}{sub_note}）。", width=vinfo.width, height=vinfo.height, action=action, frame_note=frame_note, sub_note=sub_note))
             elif self.video_profile:
                 ready_n = sum(1 for s in songs if s.is_video and s.valid_preconverted(self.video_profile) is not None)
                 if ready_n:
-                    lines.append(f"已选视频中有 {ready_n} 部已预转码成片，其余将适配屏幕 {self.video_profile.screen_width}×{self.video_profile.screen_height} M4V{sub_note}。")
+                    lines.append(tr("已选视频中有 {ready_n} 部已预转码成片，其余将适配屏幕 {screen_width}×{screen_height} M4V{sub_note}。", ready_n=ready_n, screen_width=self.video_profile.screen_width, screen_height=self.video_profile.screen_height, sub_note=sub_note))
                 else:
-                    lines.append(f"视频将适配屏幕 {self.video_profile.screen_width}×{self.video_profile.screen_height} M4V{frame_note}{sub_note}。")
+                    lines.append(tr("视频将适配屏幕 {screen_width}×{screen_height} M4V{frame_note}{sub_note}。", screen_width=self.video_profile.screen_width, screen_height=self.video_profile.screen_height, frame_note=frame_note, sub_note=sub_note))
         if any(s.is_podcast for s in songs):
-            lines.append("作为播客导入：开启断点续播、随机播歌自动跳过，并进入原厂「播客」菜单。")
+            lines.append(tr("作为播客导入：开启断点续播、随机播歌自动跳过，并进入原厂「播客」菜单。"))
         if any(s.is_audiobook for s in songs):
-            lines.append("作为有声书导入：开启断点续播、随机播歌自动跳过，并进入原厂「有声书」菜单。")
+            lines.append(tr("作为有声书导入：开启断点续播、随机播歌自动跳过，并进入原厂「有声书」菜单。"))
         if not self.supports_covers and any(s.cover for s in songs):
-            lines.append("这台设备不显示封面，封面仍会写进歌曲文件，以后导出到别处时还在。")
+            lines.append(tr("这台设备不显示封面，封面仍会写进歌曲文件，以后导出到别处时还在。"))
         elif self.supports_covers and self._cover_size and self._cover_size[0] != self._cover_size[1]:
             width, height = self._cover_size
-            lines.append(f"原图 {width}×{height}，将按「{COVER_MODES[self.cover_mode]}」生成设备封面。")
+            lines.append(tr("原图 {width}×{height}，将按「{value}」生成设备封面。", width=width, height=height, value=tr(COVER_MODES[self.cover_mode])))
         if not self.supports_lyrics and any(s.lyrics for s in songs if not s.is_video):
-            lines.append("当前机型不支持原厂歌词显示。")
+            lines.append(tr("当前机型不支持原厂歌词显示。"))
         self.hint.configure(text="\n".join(lines))
         if lines:
             self.hint_box.grid()
@@ -822,7 +823,7 @@ class ImportDialog(tk.Toplevel):
     def _show_cover(self, songs):
         covers = {s.cover for s in songs}
         common = next(iter(covers)) if len(covers) == 1 else None
-        note = "多张封面" if len(covers) > 1 else "无封面"
+        note = tr("多张封面") if len(covers) > 1 else tr("无封面")
         self.photo = None
         self.preview_image = None
         self._cover_size = None
@@ -835,7 +836,7 @@ class ImportDialog(tk.Toplevel):
                 self.photo = ImageTk.PhotoImage(preview, master=self)
                 note = common.label
             except (OSError, ValueError, MutagenError, Image.DecompressionBombError):
-                note = "封面无法读取"
+                note = tr("封面无法读取")
         self.canvas.delete("all")
         center = self.cover_side // 2 + 1
         if self.photo:
@@ -844,7 +845,7 @@ class ImportDialog(tk.Toplevel):
                 x0, y0, x1, y1 = self.canvas.bbox(item)
                 self.canvas.create_rectangle(x0 - 1, y0 - 1, x1, y1, outline=theme.LINE)
         else:
-            self.canvas.create_text(center, center, text="多张封面" if len(covers) > 1 else "无预览", fill=theme.MUTED)
+            self.canvas.create_text(center, center, text=tr("多张封面") if len(covers) > 1 else tr("无预览"), fill=theme.MUTED)
         self.cover_name.configure(text=note)
         self.replace_button.configure(state="normal" if songs else "disabled")
         self.clear_button.configure(state="normal" if any(s.cover for s in songs) else "disabled")
@@ -872,7 +873,7 @@ class ImportDialog(tk.Toplevel):
                 self.rows[p] = replace(song, genre=value)
 
     def change_kind(self, _=None):
-        selected = next((k for k, v in MEDIA_KIND_NAMES.items() if v == self.kind_box.get()), None)
+        selected = next((k for k, v in MEDIA_KIND_NAMES.items() if tr(v) == self.kind_box.get()), None)
         if not selected:
             return
         import time as _time
@@ -894,7 +895,7 @@ class ImportDialog(tk.Toplevel):
         self._selection()
 
     def pick_subtitle(self):
-        path = filedialog.askopenfilename(parent=self, title="选择外挂字幕（SRT）", filetypes=[("SRT 字幕", "*.srt")])
+        path = filedialog.askopenfilename(parent=self, title=tr("选择外挂字幕（SRT）"), filetypes=[(tr("SRT 字幕"), "*.srt")])
         if path:
             self.set_subtitle(Path(path).resolve())
 
@@ -912,7 +913,7 @@ class ImportDialog(tk.Toplevel):
         self._selection()
 
     def change_video_fit(self, _=None):
-        chosen = next((k for k, v in VIDEO_FIT_MODES.items() if v == self.video_fit_box.get()), None)
+        chosen = next((k for k, v in VIDEO_FIT_MODES.items() if tr(v) == self.video_fit_box.get()), None)
         if not chosen:
             return
         self.video_fit = chosen
@@ -933,16 +934,16 @@ class ImportDialog(tk.Toplevel):
 
     def change_subtitle_font(self, _=None):
         chosen = self.sub_font_box.get()
-        if chosen == "自定义字体…":
-            path = filedialog.askopenfilename(parent=self, title="选择字幕字体文件",
-                                              filetypes=[("字体文件", "*.ttf *.otf *.ttc")])
+        if chosen == tr("自定义字体…"):
+            path = filedialog.askopenfilename(parent=self, title=tr("选择字幕字体文件"),
+                                              filetypes=[(tr("字体文件"), "*.ttf *.otf *.ttc")])
             if not path:
-                self.sub_font_box.set(subtitle_font_label(self.subtitle_font))
+                self.sub_font_box.set(tr(subtitle_font_label(self.subtitle_font)))
                 return
             key = str(Path(path).resolve())
             self.sub_font_box.set(subtitle_font_label(key))
         else:
-            key = next((k for k, lbl in self.font_choices if lbl == chosen), None)
+            key = next((k for k, lbl in self.font_choices if tr(lbl) == chosen), None)
             if not key:
                 return
         self.subtitle_font = key
@@ -958,7 +959,7 @@ class ImportDialog(tk.Toplevel):
 
     def change_subtitle_size(self, _=None):
         chosen = self.sub_size_box.get()
-        key = next((k for k, (lbl, _) in SUBTITLE_SIZES.items() if lbl == chosen), None)
+        key = next((k for k, (lbl, _) in SUBTITLE_SIZES.items() if tr(lbl) == chosen), None)
         if not key:
             return
         self.subtitle_size = key
@@ -1013,8 +1014,8 @@ class ImportDialog(tk.Toplevel):
             self.video_preview_image = None
             self.video_canvas.delete("all")
             self.video_canvas.create_text(self.video_box_w // 2, self.video_box_h // 2,
-                                          text=f"已选 {len(songs)} 部视频", fill=theme.MUTED)
-            self.video_play_btn.configure(state="disabled", text="▶ 试看")
+                                          text=tr("已选 {n} 部视频", n=len(songs)), fill=theme.MUTED)
+            self.video_play_btn.configure(state="disabled", text=tr("▶ 试看"))
             self.video_popout_btn.configure(state="disabled")
             self.video_slider.configure(state="disabled")
             self.video_time_lbl.configure(text="")
@@ -1070,7 +1071,7 @@ class ImportDialog(tk.Toplevel):
         if img is None:
             self.video_preview_image = None
             self.video_canvas.create_text(self.video_box_w // 2, self.video_box_h // 2,
-                                          text="无法读取画面", fill=theme.MUTED)
+                                          text=tr("无法读取画面"), fill=theme.MUTED)
             return
         song = self.rows.get(self._video_key)
         s_font = song.subtitle_font if song else self.subtitle_font
@@ -1115,7 +1116,7 @@ class ImportDialog(tk.Toplevel):
         if song is None or not song.is_video:
             return
         self._stop_playback(keep_video_wav=True)
-        self.video_play_btn.configure(text="▶ 试看")
+        self.video_play_btn.configure(text=tr("▶ 试看"))
 
         def apply_framing(new_framing, new_preconverted=None):
             cur = self.rows.get(key)
@@ -1134,7 +1135,7 @@ class ImportDialog(tk.Toplevel):
             if cur is None:
                 return
             try:
-                cover = Cover.from_bytes(jpeg_bytes, f"视频截帧 · {format_clock(ts)}")
+                cover = Cover.from_bytes(jpeg_bytes, tr("视频截帧 · {value}", value=format_clock(ts)))
             except (OSError, ValueError, Image.DecompressionBombError):
                 return
             self.rows[key] = replace(cur, cover=cover)
@@ -1154,7 +1155,7 @@ class ImportDialog(tk.Toplevel):
             return
         if self._playing_video:
             self._stop_playback(keep_video_wav=True)
-            self.video_play_btn.configure(text="▶ 试看")
+            self.video_play_btn.configure(text=tr("▶ 试看"))
             src_path, eff_fr, _ = self._inline_video_source(song)
             self._load_video_frame_at(src_path, self._video_ts, eff_fr)
             return
@@ -1170,7 +1171,7 @@ class ImportDialog(tk.Toplevel):
         self._video_ts = start_s
         self._video_play_start = start_s
         self._video_play_wall = time.monotonic()
-        self.video_play_btn.configure(text="⏸ 暂停")
+        self.video_play_btn.configure(text=tr("⏸ 暂停"))
         scr_w = self.video_profile.screen_width if self.video_profile else CLASSIC_VIDEO.screen_width
         scr_h = self.video_profile.screen_height if self.video_profile else CLASSIC_VIDEO.screen_height
         has_audio = bool(song.video_info and song.video_info.has_audio)
@@ -1213,16 +1214,16 @@ class ImportDialog(tk.Toplevel):
         if self._playing_key == song.key and not self._playing_video and audition is not None:
             if audition.state == "playing":
                 audition.pause()
-                self.audition_button.configure(text="▶ 继续")
+                self.audition_button.configure(text=tr("▶ 继续"))
                 return
             if audition.state == "paused":
                 audition.resume()
-                self.audition_button.configure(text="⏸ 暂停")
+                self.audition_button.configure(text=tr("⏸ 暂停"))
                 return
         self._stop_playback()
         self._playing_key = song.key
         self._playing_video = False
-        self.audition_button.configure(text="准备中…", state="disabled")
+        self.audition_button.configure(text=tr("准备中…"), state="disabled")
         self.audition_clock.configure(text="")
         dur_s = None
         if song.cue:
@@ -1310,7 +1311,7 @@ class ImportDialog(tk.Toplevel):
                 elif self._video_streamer.eof.is_set() and self._video_pending_frame is None and (
                         self._video_duration <= 0 or now_s >= self._video_duration - 0.15):
                     self._stop_playback(keep_video_wav=True)
-                    self.video_play_btn.configure(text="▶ 试看")
+                    self.video_play_btn.configure(text=tr("▶ 试看"))
                     active = False
         elif self._playing_key is not None and self._audition is not None:
             audition = self._audition
@@ -1319,17 +1320,17 @@ class ImportDialog(tk.Toplevel):
             if st == "error":
                 self.status.set(audition.error)
                 self._stop_playback()
-                self.audition_button.configure(state="normal", text="▶ 试听")
+                self.audition_button.configure(state="normal", text=tr("▶ 试听"))
                 self.audition_clock.configure(text="")
             elif st == "ended":
                 self._stop_playback()
-                self.audition_button.configure(state="normal", text="▶ 试听")
+                self.audition_button.configure(state="normal", text=tr("▶ 试听"))
                 self.audition_clock.configure(text="")
             else:
                 active = True
                 if audition.ready:
                     if str(self.audition_button["state"]) == "disabled":
-                        self.audition_button.configure(state="normal", text="⏸ 暂停")
+                        self.audition_button.configure(state="normal", text=tr("⏸ 暂停"))
                     total = audition.duration_ms / 1000
                     self.audition_clock.configure(
                         text=f"{format_clock(audition.position_ms / 1000)} / "
@@ -1355,7 +1356,7 @@ class ImportDialog(tk.Toplevel):
             self._video_wav_key = None
 
     def change_mode(self, _=None):
-        selected = next((k for k, v in MODE_NAMES.items() if v == self.mode.get()), None)
+        selected = next((k for k, v in MODE_NAMES.items() if tr(v) == self.mode.get()), None)
         if not selected:
             return
         for p in self.selected_paths:
@@ -1378,30 +1379,30 @@ class ImportDialog(tk.Toplevel):
             eff = song.effective_lyrics(self.lyrics_mode)
             if not eff:
                 if song.lyrics and self.lyrics_mode == "none" and not song.lyrics_edited:
-                    text = "歌词：已忽略（当前设为不导入）"
+                    text = tr("歌词：已忽略（当前设为不导入）")
                 else:
-                    text = "歌词：无"
+                    text = tr("歌词：无")
             elif song.lyrics_edited:
-                text = "歌词：已手动编辑（含时间戳）" if has_timestamps(eff) else "歌词：已手动编辑（纯文本）"
+                text = tr("歌词：已手动编辑（含时间戳）") if has_timestamps(eff) else tr("歌词：已手动编辑（纯文本）")
             else:
-                src = song.lyrics_source or "已有歌词"
+                src = song.lyrics_source or tr("已有歌词")
                 if len(src) > 16:
                     src = src[:14] + "…"
                 if has_timestamps(song.lyrics):
-                    note = "将自动清理时间戳" if self.lyrics_mode == "clean" else "保留原时间戳"
-                    text = f"歌词：{src}（{note}）"
+                    note = tr("将自动清理时间戳") if self.lyrics_mode == "clean" else tr("保留原时间戳")
+                    text = tr("歌词：{src}（{note}）", src=src, note=note)
                 else:
-                    text = f"歌词：{src}（纯文本）"
+                    text = tr("歌词：{src}（纯文本）", src=src)
             self.lyrics_label.configure(text=text)
             self.lyrics_edit_btn.configure(state="normal")
             self.lyrics_import_btn.configure(state="normal")
         elif audio_songs:
             with_lyr = sum(1 for s in audio_songs if s.effective_lyrics(self.lyrics_mode))
-            self.lyrics_label.configure(text=f"歌词：{with_lyr}/{len(audio_songs)} 首含歌词")
+            self.lyrics_label.configure(text=tr("歌词：{with_lyr}/{n} 首含歌词", with_lyr=with_lyr, n=len(audio_songs)))
             self.lyrics_edit_btn.configure(state="disabled")
             self.lyrics_import_btn.configure(state="disabled")
         else:
-            self.lyrics_label.configure(text="歌词：无")
+            self.lyrics_label.configure(text=tr("歌词：无"))
             self.lyrics_edit_btn.configure(state="disabled")
             self.lyrics_import_btn.configure(state="disabled")
 
@@ -1435,14 +1436,14 @@ class ImportDialog(tk.Toplevel):
         song = self.rows.get(key)
         if not song or song.is_video:
             return
-        chosen = filedialog.askopenfilename(parent=self, title="选择歌词文件（.lrc / .txt）",
-                                            filetypes=LYRICS_FILETYPES)
+        chosen = filedialog.askopenfilename(parent=self, title=tr("选择歌词文件（.lrc / .txt）"),
+                                            filetypes=tr_types(LYRICS_FILETYPES))
         if not chosen:
             return
         try:
             raw = read_lyrics_file(chosen)
         except Exception as exc:
-            messagebox.showerror("读取歌词失败", str(exc), parent=self)
+            messagebox.showerror(tr("读取歌词失败"), str(exc), parent=self)
             return
         self.rows[key] = replace(
             song,
@@ -1477,9 +1478,9 @@ class ImportDialog(tk.Toplevel):
 
     def _show_cover_mode_note(self):
         if not self.supports_covers:
-            text = "设备上不显示，封面仍写进文件"
+            text = tr("设备上不显示，封面仍写进文件")
         else:
-            text = f"非正方形封面：{COVER_MODES[self.cover_mode]}"
+            text = tr("非正方形封面：{value}", value=tr(COVER_MODES[self.cover_mode]))
         self.cover_mode_note.configure(text=text)
 
     def _apply_lossless_mode(self, selected):
@@ -1501,12 +1502,12 @@ class ImportDialog(tk.Toplevel):
         self._hint(songs)
 
     def pick_cover(self):
-        path = filedialog.askopenfilename(parent=self, title="选择专辑封面", filetypes=[("图片", "*.jpg *.jpeg *.png *.webp *.bmp")])
+        path = filedialog.askopenfilename(parent=self, title=tr("选择专辑封面"), filetypes=[(tr("图片"), "*.jpg *.jpeg *.png *.webp *.bmp")])
         if path:
             try:
                 self.set_cover(Cover.from_file(path))
             except (OSError, ValueError, Image.DecompressionBombError) as exc:
-                messagebox.showerror("读取封面", diagnostics.friendly_error(exc), parent=self)
+                messagebox.showerror(tr("读取封面"), diagnostics.friendly_error(exc), parent=self)
 
     def set_cover(self, cover):
         for p in self.selected_paths:
@@ -1532,9 +1533,9 @@ class ImportDialog(tk.Toplevel):
 
         def apply_online(data, cand, apply_meta):
             try:
-                cover = Cover.from_bytes(data, f"在线封面 · {cand.source}")
+                cover = Cover.from_bytes(data, tr("在线封面 · {source}", source=cand.source))
             except (OSError, ValueError, Image.DecompressionBombError) as exc:
-                messagebox.showerror("应用在线封面", diagnostics.friendly_error(exc), parent=self)
+                messagebox.showerror(tr("应用在线封面"), diagnostics.friendly_error(exc), parent=self)
                 return
             for p in keys:
                 if p not in self.rows:
@@ -1572,7 +1573,7 @@ class ImportDialog(tk.Toplevel):
             group_key = ("album", artist.casefold(), album.casefold()) if album else ("track", key)
             groups.setdefault(group_key, []).append(key)
         if not groups:
-            messagebox.showinfo("抓取缺失封面", "本次待导入歌曲都已经拥有封面。", parent=self)
+            messagebox.showinfo(tr("抓取缺失封面"), tr("本次待导入歌曲都已经拥有封面。"), parent=self)
             return
         targets = []
         for gkey, song_keys in groups.items():
@@ -1588,7 +1589,7 @@ class ImportDialog(tk.Toplevel):
                 if not song_keys:
                     continue
                 try:
-                    cover = Cover.from_bytes(data, f"在线封面 · {cand.source}")
+                    cover = Cover.from_bytes(data, tr("在线封面 · {source}", source=cand.source))
                 except (OSError, ValueError, Image.DecompressionBombError):
                     continue
                 applied_albums += 1
@@ -1608,9 +1609,9 @@ class ImportDialog(tk.Toplevel):
             self._selection()
             self._ready()
             if applied_songs:
-                self.status.set(f"已为 {applied_albums} 张专辑（{applied_songs} 首歌曲）应用在线封面。")
+                self.status.set(tr("已为 {applied_albums} 张专辑（{applied_songs} 首歌曲）应用在线封面。", applied_albums=applied_albums, applied_songs=applied_songs))
 
-        BatchCoverDialog(self, targets=targets, on_apply=apply_batch, heading="批量抓取缺失封面",
+        BatchCoverDialog(self, targets=targets, on_apply=apply_batch, heading=tr("批量抓取缺失封面"),
                          region=self.cover_region, on_region_change=self._set_cover_region)
 
     def select_all(self, _=None):
@@ -1637,12 +1638,12 @@ class ImportDialog(tk.Toplevel):
                 self.tree.selection_set(str(key))
                 self.tree.see(str(key))
                 if song.is_video:
-                    err_title, err_field = "视频信息", "视频标题"
+                    err_title, err_field = tr("视频信息"), tr("视频标题")
                 elif song.is_podcast:
-                    err_title, err_field = "播客信息", "单集标题"
+                    err_title, err_field = tr("播客信息"), tr("单集标题")
                 else:
-                    err_title, err_field = "歌曲信息", "歌名"
-                messagebox.showerror(err_title, f"请填写{err_field}，并使用单行文字。\n{song.display_name}", parent=self)
+                    err_title, err_field = tr("歌曲信息"), tr("歌名")
+                messagebox.showerror(err_title, tr("请填写{err_field}，并使用单行文字。\n{display_name}", err_field=err_field, display_name=song.display_name), parent=self)
                 return
             changes[key] = replace(song, **fields, genre=" ".join(song.genre.split()))
         target = self.targets[self.target.current()][0]

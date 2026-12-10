@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import sys
+from i18n import tr
 
 MAC = sys.platform == "darwin"
 WINDOWS = os.name == "nt"
@@ -25,7 +26,25 @@ JUNK_DIRS = {".Spotlight-V100", ".fseventsd", ".Trashes", ".TemporaryItems"}
 
 
 def os_label():
-    return f"macOS {platform.mac_ver()[0]}" if MAC else f"Windows {platform.release()}（{platform.version()}）"
+    return f"macOS {platform.mac_ver()[0]}" if MAC else tr("Windows {value}（{value2}）", value=platform.release(), value2=platform.version())
+
+
+def ui_language():
+    """"zh" when the system shows Chinese, else "en"."""
+    if WINDOWS:
+        # Primary language of the Windows display language; 0x04 is Chinese (simplified and traditional).
+        return "zh" if ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == 0x04 else "en"
+    if MAC:
+        try:
+            result = subprocess.run(["defaults", "read", "-g", "AppleLanguages"], capture_output=True,
+                                    text=True, timeout=5)
+            first = re.search(r'"?([A-Za-z]{2,3})[-_A-Za-z]*"?', result.stdout or "")
+            if first:
+                return "zh" if first.group(1).lower() == "zh" else "en"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    lang = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or ""
+    return "zh" if lang.lower().startswith("zh") else "en"
 
 
 def powershell(command, timeout=120):
@@ -470,7 +489,7 @@ def _request_usb_eject(instance):
     locate.restype = wintypes.ULONG
     node = wintypes.DWORD()
     if locate(ctypes.byref(node), instance, 0):
-        raise OSError("Windows 已找不到这台 iPod，请刷新设备。")
+        raise OSError(tr("Windows 已找不到这台 iPod，请刷新设备。"))
     request = cfg.CM_Request_Device_EjectW
     request.argtypes = (wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.ULONG, wintypes.ULONG)
     request.restype = wintypes.ULONG
@@ -478,8 +497,8 @@ def _request_usb_eject(instance):
     name = ctypes.create_unicode_buffer(260)
     status = request(node, ctypes.byref(veto), name, len(name), 0)
     if status:
-        detail = f"（{name.value}）" if name.value else f"（Windows 代码 0x{status:02X}）"
-        raise OSError("Windows 未能安全弹出 iPod" + detail + "。请保持连接，关闭占用设备的窗口或程序后重试。")
+        detail = tr("（{value}）", value=name.value) if name.value else tr("（Windows 代码 0x{status:02X}）", status=status)
+        raise OSError(tr("Windows 未能安全弹出 iPod") + detail + tr("。请保持连接，关闭占用设备的窗口或程序后重试。"))
 
 
 def eject_device(instance, disk_ids):
@@ -488,12 +507,12 @@ def eject_device(instance, disk_ids):
         return
     whole = next((i.split(":", 1)[1] for i in disk_ids if i.startswith("DISK:")), None)
     if not whole:
-        raise OSError("无法确定这台 iPod 的磁盘，请刷新设备。")
+        raise OSError(tr("无法确定这台 iPod 的磁盘，请刷新设备。"))
     proc = subprocess.run(["diskutil", "eject", whole], capture_output=True, text=True, timeout=30)
     if proc.returncode:
         detail = (proc.stderr or proc.stdout).strip()
-        raise OSError("macOS 未能安全推出 iPod" + (f"（{detail}）" if detail else "")
-                      + "。请保持连接，关闭占用设备的窗口或程序后重试。")
+        raise OSError(tr("macOS 未能安全推出 iPod") + (tr("（{detail}）", detail=detail) if detail else "")
+                      + tr("。请保持连接，关闭占用设备的窗口或程序后重试。"))
 
 
 class _PassThrough(ctypes.Structure):
@@ -556,7 +575,7 @@ def lock_file(lock_path, db_path):
         handle = kernel.CreateFileW(str(lock_path), 0xC0000000, 0, None, 4, 0x80, None)
         if handle == wintypes.HANDLE(-1).value:
             detail = ctypes.WinError(ctypes.get_last_error())
-            raise OSError(f"无法锁定 iPod。请关闭其他传歌软件，并检查磁盘写入权限。\n{detail}")
+            raise OSError(tr("无法锁定 iPod。请关闭其他传歌软件，并检查磁盘写入权限。\n{detail}", detail=detail))
         db_handle = kernel.CreateFileW(str(db_path), 0x80000000, 5, None, 3, 0x80, None)
         invalid = wintypes.HANDLE(-1).value
 
@@ -567,7 +586,7 @@ def lock_file(lock_path, db_path):
                 db_handle = invalid
         try:
             if db_handle == invalid:
-                raise OSError("曲库正在被其他软件写入，或设备已断开。")
+                raise OSError(tr("曲库正在被其他软件写入，或设备已断开。"))
             yield release_database
         finally:
             release_database()
@@ -577,17 +596,17 @@ def lock_file(lock_path, db_path):
     try:
         handle = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
     except OSError as exc:
-        raise OSError(f"无法锁定 iPod。请关闭其他传歌软件，并检查磁盘写入权限。\n{exc}") from exc
+        raise OSError(tr("无法锁定 iPod。请关闭其他传歌软件，并检查磁盘写入权限。\n{exc}", exc=exc)) from exc
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         os.close(handle)
-        raise OSError(f"无法锁定 iPod。请关闭其他传歌软件，并检查磁盘写入权限。\n{exc}") from exc
+        raise OSError(tr("无法锁定 iPod。请关闭其他传歌软件，并检查磁盘写入权限。\n{exc}", exc=exc)) from exc
     try:
         db_handle = open(db_path, "rb")
     except OSError as exc:
         os.close(handle)
-        raise OSError("曲库正在被其他软件写入，或设备已断开。") from exc
+        raise OSError(tr("曲库正在被其他软件写入，或设备已断开。")) from exc
     released = False
 
     def release_database():

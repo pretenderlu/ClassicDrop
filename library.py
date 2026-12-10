@@ -42,6 +42,7 @@ from iPodDB.library import (
 )
 from lyrics import read_embedded_lyrics, supports_embedded_lyrics
 from video_convert import CLASSIC_VIDEO, pack_iso639_2, probe_video
+from i18n import tr
 
 DB = "iPod_Control/iTunes/iTunesDB"
 CDB = "iPod_Control/iTunes/iTunesCDB"
@@ -72,11 +73,11 @@ def inside(root, relative):
     """Only accept normal descendants; never follow a junction off the volume."""
     item = Path(relative)
     if item.anchor or ":" in str(item) or ".." in item.parts or not item.parts:
-        raise ValueError("设备中的文件路径无效。")
+        raise ValueError(tr("设备中的文件路径无效。"))
     path = root / item
     resolved = path.resolve()
     if resolved != path or not resolved.is_relative_to(root):
-        raise ValueError(f"设备中的路径经过链接，已停止访问：{relative}")
+        raise ValueError(tr("设备中的路径经过链接，已停止访问：{relative}", relative=relative))
     return path
 
 
@@ -289,17 +290,17 @@ def _ipod_usb_instance(disk_ids):
 
 def _read_database_bytes(path, *, allow_cdb=False):
     if not 108 <= path.stat().st_size <= MAX_DB:
-        raise ValueError("曲库为空、文件过大或不完整，无法读取。")
+        raise ValueError(tr("曲库为空、文件过大或不完整，无法读取。"))
     original = path.read_bytes()
     if original[:4] != b"mhbd":
-        raise ValueError("曲库文件头不正确。")
+        raise ValueError(tr("曲库文件头不正确。"))
     declared = int.from_bytes(original[8:12], "little")
     if allow_cdb and is_iTunesCDB(original):
         if not 108 <= declared <= len(original):
-            raise ValueError("iTunesCDB 文件头或长度不正确。")
+            raise ValueError(tr("iTunesCDB 文件头或长度不正确。"))
         return original, True
     if declared != len(original):
-        raise ValueError("iTunesDB 文件头或长度不正确。")
+        raise ValueError(tr("iTunesDB 文件头或长度不正确。"))
     return original, False
 
 
@@ -353,7 +354,7 @@ def _open_database_file(root, shuf):
             create_empty_library("iPod shuffle", WriteTarget(checksum=WriteChecksum.NONE, database_version=0x30),
                                  supports_podcasts=False).prepared.itunes, None)
         return DB, original, (lib or IPodLibrary(original)), False, True
-    raise ValueError("未找到原厂曲库。请选择包含 iPod_Control 的 iPod 根目录。")
+    raise ValueError(tr("未找到原厂曲库。请选择包含 iPod_Control 的 iPod 根目录。"))
 
 
 def _recover_hash72(root, original, guid, scheme):
@@ -647,8 +648,8 @@ class Device:
                     reason = "missing_hash72"
             if manual_guid and not guid:
                 if not direct_candidates:
-                    raise ValueError("请输入 16 位十六进制 FireWire GUID。")
-                raise ValueError("这个 GUID 与当前曲库校验不匹配。")
+                    raise ValueError(tr("请输入 16 位十六进制 FireWire GUID。"))
+                raise ValueError(tr("这个 GUID 与当前曲库校验不匹配。"))
             if not guid and not reason:
                 if direct_candidates:
                     reason = "guid_mismatch"
@@ -662,8 +663,8 @@ class Device:
                     reason = "no_apple_usb"
         elif manual_guid:
             if not direct_candidates:
-                raise ValueError("请输入 16 位十六进制 FireWire GUID。")
-            raise ValueError("当前曲库的签名状态不支持通过填写 GUID 解锁写入。")
+                raise ValueError(tr("请输入 16 位十六进制 FireWire GUID。"))
+            raise ValueError(tr("当前曲库的签名状态不支持通过填写 GUID 解锁写入。"))
 
         version = hashlib.sha256(original).hexdigest()
         return cls(
@@ -687,7 +688,7 @@ class Device:
 
     def eject(self):
         if not self.usb_instance or not system.is_volume_root(self.root):
-            raise ValueError("弹出需要通过 USB 连接的 iPod 卷。")
+            raise ValueError(tr("弹出需要通过 USB 连接的 iPod 卷。"))
         current_ids = system.volume_ids(self.root)
         current = _ipod_usb_instance(current_ids)
         if current and current.casefold() == self.usb_instance.casefold():
@@ -699,7 +700,7 @@ class Device:
             if prev_disk and cur_disk == prev_disk:
                 system.eject_device(self.usb_instance, current_ids)
                 return
-        raise OSError("设备对应的 iPod 已断开或改变，请刷新设备。")
+        raise OSError(tr("设备对应的 iPod 已断开或改变，请刷新设备。"))
 
 
 def remember_guid(device):
@@ -746,81 +747,78 @@ def remember_guid(device):
 def readonly_message(device):
     """One-line status bar message explaining why a device is read-only and what to do next."""
     reason = getattr(device, "readonly_reason", "")
-    root_word = "盘符根目录" if system.WINDOWS else "宗卷根目录"
+    root_word = tr("盘符根目录") if system.WINDOWS else tr("宗卷根目录")
     messages = {
-        "unsigned": "当前为只读：该机型需要签名校验，但当前曲库不含签名，请先用 iTunes 同步一次。",
-        "unsupported_signature": "当前为只读：该曲库使用不支持的签名格式，仅支持浏览和导出。",
-        "missing_hash72": "当前为只读：未找到 nano 第 5 代所需的 HASH72 校验信息（HashInfo / 原曲库签名），请先用 iTunes 同步一次。",
-        "guid_mismatch": "当前为只读：读到的设备标识与曲库校验不匹配。可用 iTunes 同步重签，或在「工具与备份」填写正确 GUID。",
-        "not_volume": f"当前为只读：当前打开的是本地文件夹，且缺少设备标识。真机请选择{root_word}，或在「工具与备份」填写 GUID。",
-        "no_hardware_id": "当前为只读：未能向系统读取 iPod 的 USB 硬件标识。请直连电脑 USB 后刷新，或在「工具与备份」填写 GUID。",
-        "invalid_usb_serial": "当前为只读：已连上 iPod，但设备上报的 USB 序列号不是 16 位 GUID（常见于 Rockbox 模式或部分批次）。请在「工具与备份」填写 GUID。",
-        "no_apple_usb": "当前为只读：未检测到直连的 Apple iPod USB 标识（读卡器或部分扩展坞无法读取）。请用数据线直连电脑，或在「工具与备份」填写 GUID。",
+        "unsigned": tr("当前为只读：该机型需要签名校验，但当前曲库不含签名，请先用 iTunes 同步一次。"),
+        "unsupported_signature": tr("当前为只读：该曲库使用不支持的签名格式，仅支持浏览和导出。"),
+        "missing_hash72": tr("当前为只读：未找到 nano 第 5 代所需的 HASH72 校验信息（HashInfo / 原曲库签名），请先用 iTunes 同步一次。"),
+        "guid_mismatch": tr("当前为只读：读到的设备标识与曲库校验不匹配。可用 iTunes 同步重签，或在「工具与备份」填写正确 GUID。"),
+        "not_volume": tr("当前为只读：当前打开的是本地文件夹，且缺少设备标识。真机请选择{root_word}，或在「工具与备份」填写 GUID。", root_word=root_word),
+        "no_hardware_id": tr("当前为只读：未能向系统读取 iPod 的 USB 硬件标识。请直连电脑 USB 后刷新，或在「工具与备份」填写 GUID。"),
+        "invalid_usb_serial": tr("当前为只读：已连上 iPod，但设备上报的 USB 序列号不是 16 位 GUID（常见于 Rockbox 模式或部分批次）。请在「工具与备份」填写 GUID。"),
+        "no_apple_usb": tr("当前为只读：未检测到直连的 Apple iPod USB 标识（读卡器或部分扩展坞无法读取）。请用数据线直连电脑，或在「工具与备份」填写 GUID。"),
     }
-    return messages.get(reason, "当前为只读。可以浏览、导出，或在「工具与备份」填写设备 GUID。")
+    return messages.get(reason, tr("当前为只读。可以浏览、导出，或在「工具与备份」填写设备 GUID。"))
 
 
 def readonly_explanation(device):
     """Detailed troubleshooting text shown when the user clicks the 只读 badge."""
     reason = getattr(device, "readonly_reason", "")
-    root_word = "盘符根目录（例如 H:\\）" if system.WINDOWS else "宗卷根目录（例如 /Volumes/IPOD）"
+    root_word = tr("盘符根目录（例如 H:\\）") if system.WINDOWS else tr("宗卷根目录（例如 /Volumes/IPOD）")
     mac_plist_tip = (
-        "· 按住键盘 Option (⌥) 键点屏幕左上角  菜单 →「系统信息」→「USB」找到「iPod」，"
+        tr("· 按住键盘 Option (⌥) 键点屏幕左上角  菜单 →「系统信息」→「USB」找到「iPod」，"
         "复制其中的 16 位十六进制「序列号」（不是机身背面的 11 位序列号），填入「工具与备份 → 填写设备 GUID」；\n"
         "· 也可在 Mac 访达（Finder）中连接同步一次再点「刷新」，或在终端运行 "
-        "plutil -p ~/Library/Preferences/com.apple.iPod.plist 查看 ID 后的 16 位字符。"
+        "plutil -p ~/Library/Preferences/com.apple.iPod.plist 查看 ID 后的 16 位字符。")
         if system.MAC else
-        "· 可先用官方 iTunes 连接同步一次，或在「工具与备份 → 填写设备 GUID」手动填入这台 iPod 的 16 位十六进制 FireWire GUID。"
+        tr("· 可先用官方 iTunes 连接同步一次，或在「工具与备份 → 填写设备 GUID」手动填入这台 iPod 的 16 位十六进制 FireWire GUID。")
     )
     guide = {
         "unsigned": (
-            "该机型（如 iPod classic 或 nano 第 3、4 代）需要 Hash58 签名，但当前曲库缺少签名标记。\n\n"
-            "请先用 iTunes 连接并同步一次重新生成签名曲库；当前仍可浏览曲库和导出音频。"
+            tr("该机型（如 iPod classic 或 nano 第 3、4 代）需要 Hash58 签名，但当前曲库缺少签名标记。\n\n"
+            "请先用 iTunes 连接并同步一次重新生成签名曲库；当前仍可浏览曲库和导出音频。")
         ),
         "unsupported_signature": (
-            f"该曲库使用不支持的签名方案（方案 {getattr(device, 'signature_scheme', '未知')}），"
-            "ClassicDrop 暂不支持写入此类曲库。\n\n当前仍可浏览曲库和导出音频。"
+            tr("该曲库使用不支持的签名方案（方案 {value}），ClassicDrop 暂不支持写入此类曲库。\n\n当前仍可浏览曲库和导出音频。", value=getattr(device, 'signature_scheme', tr('未知')))
         ),
         "missing_hash72": (
-            "iPod nano 第 5 代使用 HASH72 签名，需要从设备现有的有效 iTunesCDB、HashInfo 或 Locations.itdb.cbk 提取签名参数。\n\n"
-            "请先用 iTunes 连接这台 nano 同步一次以生成完整签名文件，再重新打开 ClassicDrop。"
+            tr("iPod nano 第 5 代使用 HASH72 签名，需要从设备现有的有效 iTunesCDB、HashInfo 或 Locations.itdb.cbk 提取签名参数。\n\n"
+            "请先用 iTunes 连接这台 nano 同步一次以生成完整签名文件，再重新打开 ClassicDrop。")
         ),
         "guid_mismatch": (
-            "程序读到了设备的 FireWire GUID，但用它校验当前曲库签名未通过。\n\n"
+            tr("程序读到了设备的 FireWire GUID，但用它校验当前曲库签名未通过。\n\n"
             "常见原因：\n"
             "· 从另一台 iPod 直接拷贝了整个 iPod_Control 文件夹，或更换过主板；\n"
             "· 曲库曾被其他工具改写且未使用本机 GUID 重新签名。\n\n"
             "解决方法：用 iTunes 连接这台 iPod 同步一次以重新签名，或在「工具与备份 → 填写设备 GUID」"
-            "手动输入与当前曲库匹配的 16 位十六进制 GUID。"
+            "手动输入与当前曲库匹配的 16 位十六进制 GUID。")
         ),
         "not_volume": (
-            f"当前打开的是电脑本地文件夹或子目录，且目录中的 SysInfo 未包含可用 GUID。\n\n"
-            f"如果你已用数据线连接 iPod，请点「选择设备」选择完整的{root_word}；"
-            "如果只打算编辑本地副本，可在「工具与备份 → 填写设备 GUID」手动输入 16 位十六进制 GUID。"
+            tr("当前打开的是电脑本地文件夹或子目录，且目录中的 SysInfo 未包含可用 GUID。\n\n如果你已用数据线连接 iPod，请点「选择设备」选择完整的{root_word}；如果只打算编辑本地副本，可在「工具与备份 → 填写设备 GUID」手动输入 16 位十六进制 GUID。", root_word=root_word)
         ),
         "no_hardware_id": (
-            "程序未能从操作系统获取到这个磁盘的 USB 硬件标识（Windows 上可能是安全软件拦截了 PowerShell/WMI 查询或查询超时）。\n\n"
+            tr("程序未能从操作系统获取到这个磁盘的 USB 硬件标识（Windows 上可能是安全软件拦截了 PowerShell/WMI 查询或查询超时）。\n\n"
             "解决方法：\n"
             "· 将数据线直连电脑主板 USB 口后点「刷新」；\n"
-            "· 或点「工具与备份 → 填写设备 GUID」，手动填入这台 iPod 的 16 位十六进制 FireWire GUID。"
+            "· 或点「工具与备份 → 填写设备 GUID」，手动填入这台 iPod 的 16 位十六进制 FireWire GUID。")
         ),
         "invalid_usb_serial": (
-            "程序已识别到直连的 Apple iPod，但设备通过 USB 上报的序列号不是标准的 16 位 FireWire GUID。\n\n"
+            tr("程序已识别到直连的 Apple iPod，但设备通过 USB 上报的序列号不是标准的 16 位 FireWire GUID。\n\n"
             "常见原因：\n"
             "· 双系统机器当前处于 Rockbox 模式（请拔线切回苹果原厂系统后再连接）；\n"
             "· 部分批次或改机主板的 USB 描述符上报了截断的短序列号。\n\n"
-            "解决方法：\n"
+            "解决方法：\n")
             + mac_plist_tip
         ),
         "no_apple_usb": (
-            "程序读取到了磁盘信息，但没有检测到直连的 Apple iPod USB 设备标识。\n\n"
+            tr("程序读取到了磁盘信息，但没有检测到直连的 Apple iPod USB 设备标识。\n\n"
             "常见原因：拆出硬盘/SD 卡通过读卡器连接电脑，或经过了会遮蔽 USB 设备树的扩展坞/虚拟机。\n\n"
             "解决方法：\n"
-            "· 将 iPod 用数据线直连电脑（或更换直通数据的 USB 转接头）后点「刷新」；\n"
+            "· 将 iPod 用数据线直连电脑（或更换直通数据的 USB 转接头）后点「刷新」；\n")
             + mac_plist_tip
         ),
     }
-    return guide.get(reason, "当前处于只读模式，可以浏览曲库和导出音频，或在「工具与备份」手动填写设备 GUID。")
+    return guide.get(reason, tr("当前处于只读模式，可以浏览曲库和导出音频，或在「工具与备份」手动填写设备 GUID。"))
 
 
 def readonly_log_detail(device):
@@ -829,17 +827,13 @@ def readonly_log_detail(device):
     # A serial is logged as its length and kind (serial=16hex): enough to tell a short or non-hex USB serial
     # from a GUID that does not match the library, without the value.
     usb = getattr(device, "usb_instance", None)
-    extra = f"，serial={serial_shape(_usb_serial(usb))}" if usb else ""
+    extra = tr("，serial={value}", value=serial_shape(_usb_serial(usb))) if usb else ""
     if system.MAC:
-        extra += f"，mac_usb={getattr(device, 'mac_usb_count', 0)}"
+        extra += tr("，mac_usb={value}", value=getattr(device, 'mac_usb_count', 0))
         shapes = getattr(device, "mac_usb_shapes", ())
         if shapes:
-            extra += f"（{'/'.join(shapes)}）"
-    return (f"原因={reason}，scheme={getattr(device, 'signature_scheme', '?')}，"
-            f"cdb={getattr(device, 'is_cdb', False)}，volume={system.is_volume_root(device.root)}，"
-            f"sysinfo={getattr(device, 'sysinfo_files', 0)}，disk_ids={len(getattr(device, 'disk_ids', ()))}，"
-            f"apple_usb={bool(getattr(device, 'usb_instance', None))}，candidates={getattr(device, 'guid_candidates', 0)}，"
-            f"scsi_bytes={getattr(device, 'scsi_bytes', 0)}，scsi_guids={getattr(device, 'scsi_guids', 0)}{extra}")
+            extra += tr("（{value}）", value='/'.join(shapes))
+    return (tr("原因={reason}，scheme={value}，cdb={value2}，volume={value3}，sysinfo={value4}，disk_ids={n}，apple_usb={value5}，candidates={value6}，scsi_bytes={value7}，scsi_guids={value8}{extra}", reason=reason, value=getattr(device, 'signature_scheme', '?'), value2=getattr(device, 'is_cdb', False), value3=system.is_volume_root(device.root), value4=getattr(device, 'sysinfo_files', 0), n=len(getattr(device, 'disk_ids', ())), value5=bool(getattr(device, 'usb_instance', None)), value6=getattr(device, 'guid_candidates', 0), value7=getattr(device, 'scsi_bytes', 0), value8=getattr(device, 'scsi_guids', 0), extra=extra))
 
 
 def _merge_play_counts(device, *, strict):
@@ -849,7 +843,7 @@ def _merge_play_counts(device, *, strict):
     size = file.stat().st_size
     if size > MAX_SIDECAR_BYTES or (not strict and size == 0):
         if strict:
-            raise ValueError("文件过大。")
+            raise ValueError(tr("文件过大。"))
         return device.library, None
     data = file.read_bytes()
     merged = device.library.with_sidecars((PlaybackSidecar("Play Counts", data),))
@@ -886,7 +880,7 @@ def with_listening(device):
     try:
         merged, data = _merge_play_counts(device, strict=True)
     except ValueError as error:
-        raise ValueError(f"无法合并 iPod 上的播放记录（Play Counts），已停止保存。\n{error}") from error
+        raise ValueError(tr("无法合并 iPod 上的播放记录（Play Counts），已停止保存。\n{error}", error=error)) from error
     if data is None:
         return device, None
     return replace(device, library=merged), data
@@ -912,30 +906,30 @@ def audio_track(source, track_id, destination, size, *, allow_alac=True, song=No
     suffix = source.suffix.lower()
     audio = source_audio(source)
     if needs_48k_alac(audio):
-        raise ValueError("请重新预览此音源，传入前须转为 24 位 / 48 kHz ALAC。")
+        raise ValueError(tr("请重新预览此音源，传入前须转为 24 位 / 48 kHz ALAC。"))
     if suffix == ".mp3":
         if audio.info.layer != 3:
-            raise ValueError("需要 MPEG Layer III 音频。")
+            raise ValueError(tr("需要 MPEG Layer III 音频。"))
         encoding, label = AudioEncoding.MP3, "MPEG audio file"
     elif suffix in (".m4a", ".m4b"):
         codec = audio.info.codec.lower()
         if codec == "alac":
             if not allow_alac:
-                raise ValueError("此机型不支持 Apple Lossless（ALAC），请在待传列表中选择 AAC-LC。")
+                raise ValueError(tr("此机型不支持 Apple Lossless（ALAC），请在待传列表中选择 AAC-LC。"))
             encoding, label = AudioEncoding.ALAC, "Apple Lossless audio file"
         elif codec == "mp4a.40.2":
             encoding, label = AudioEncoding.AAC, "AAC audio file"
         else:
-            raise ValueError(f"不支持的 M4A/M4B 编码：{codec or '未知'}，请使用 AAC-LC 或 ALAC。")
+            raise ValueError(tr("不支持的 M4A/M4B 编码：{value}，请使用 AAC-LC 或 ALAC。", value=codec or tr('未知')))
     elif suffix == ".wav" and lossless_profile(source, audio):
         encoding, label = AudioEncoding.WAV, "WAV audio file"
     else:
-        raise ValueError("此音源需要转换。请在待传列表中选择传输格式。")
+        raise ValueError(tr("此音源需要转换。请在待传列表中选择传输格式。"))
     info = audio.info
     if not (0 < info.length and 0 < info.sample_rate <= MAX_ALAC_RATE and info.channels in (1, 2)):
-        raise ValueError("请使用单声道或立体声、采样率不超过 48 kHz 的音频。")
+        raise ValueError(tr("请使用单声道或立体声、采样率不超过 48 kHz 的音频。"))
     if size >= 2**32 or info.length * 1000 >= 2**32:
-        raise ValueError("文件大小或时长超过 iPod 单曲上限。")
+        raise ValueError(tr("文件大小或时长超过 iPod 单曲上限。"))
     tags = source_tags(audio)
     number, total = _numbers(tag_text(tags, "tracknumber"))
     disc, discs = _numbers(tag_text(tags, "discnumber"))
@@ -981,7 +975,7 @@ def audio_track(source, track_id, destination, size, *, allow_alac=True, song=No
 def video_track(source, track_id, destination, size, *, song=None):
     info = probe_video(source)
     if size >= 2**32 or info.duration * 1000 >= 2**32:
-        raise ValueError("视频文件大小或时长超过 iPod 上限。")
+        raise ValueError(tr("视频文件大小或时长超过 iPod 上限。"))
     kind = getattr(song, "media_kind", "movie") if song is not None else "movie"
     media_map = {
         "movie": (MediaType.VIDEO,),
@@ -1052,11 +1046,11 @@ def select_additions(device, files, report, *, reviewed_items=(), allow_duplicat
         allow_dup = (idx - 1) in allow_duplicate_indices
         fallback_name = Path(file).name
         label = song.display_name if song else fallback_name
-        report(counted(f"检查媒体 {idx}/{len(files)} · {label}", idx, len(files)))
+        report(counted(tr("检查媒体 {idx}/{n} · {label}", idx=idx, n=len(files), label=label), idx, len(files)))
         try:
             source = Path(file).resolve(strict=True)
             if source.suffix.lower() not in FORMATS or not source.is_file():
-                raise ValueError("请选择受支持的音频（MP3/M4A/M4B/WAV）或已转码的 iPod 视频（M4V）文件。")
+                raise ValueError(tr("请选择受支持的音频（MP3/M4A/M4B/WAV）或已转码的 iPod 视频（M4V）文件。"))
             size = source.stat().st_size
             digest = fingerprint(source)
             # Read each matching-size device file at most once, even in large batches.
@@ -1072,28 +1066,28 @@ def select_additions(device, files, report, *, reviewed_items=(), allow_duplicat
             folder = folders[(len(device.library.snapshot.tracks) + len(additions)) % len(folders)]
             dest = f"{MUSIC}/{folder}/CD{uuid4().hex[:12].upper()}{source.suffix.lower()}"
             if inside(device.root, dest).exists():
-                raise ValueError("文件名冲突，请重试。")
+                raise ValueError(tr("文件名冲突，请重试。"))
             if source.suffix.lower() == ".m4v":
                 if not device.supports_video:
-                    raise ValueError("当前连接的 iPod 机型不支持播放视频。")
+                    raise ValueError(tr("当前连接的 iPod 机型不支持播放视频。"))
                 track, has_audio, vmeta = video_track(source, -1 - len(additions), dest, size, song=song)
                 additions.append(Addition(source, track, FileDependency(dest, size, digest), None,
                                           is_video=True, has_audio=has_audio, video_metadata=vmeta))
             else:
                 if song and getattr(song, "media_kind", "music") == "podcast" and not device.supports_podcasts:
-                    raise ValueError("当前连接的 iPod 机型不支持播客。")
+                    raise ValueError(tr("当前连接的 iPod 机型不支持播客。"))
                 track, enc = audio_track(source, -1 - len(additions), dest, size, allow_alac=device.supports_alac,
                                          song=song, supports_lyrics=device.supports_lyrics)
                 cur_suffix = source.suffix.lower()
                 if is_audiobook(track) and enc is AudioEncoding.AAC and cur_suffix != ".m4b":
                     dest = f"{MUSIC}/{folder}/CD{uuid4().hex[:12].upper()}.m4b"
                     if inside(device.root, dest).exists():
-                        raise ValueError("文件名冲突，请重试。")
+                        raise ValueError(tr("文件名冲突，请重试。"))
                     track = replace(track, metadata=replace(track.metadata, location=dest))
                 elif not is_audiobook(track) and cur_suffix == ".m4b":
                     dest = f"{MUSIC}/{folder}/CD{uuid4().hex[:12].upper()}.m4a"
                     if inside(device.root, dest).exists():
-                        raise ValueError("文件名冲突，请重试。")
+                        raise ValueError(tr("文件名冲突，请重试。"))
                     track = replace(track, metadata=replace(track.metadata, location=dest))
                 additions.append(Addition(source, track, FileDependency(dest, size, digest), enc))
             seen.setdefault(digest, track.track_id)
@@ -1117,16 +1111,16 @@ def editable_playlist(playlist):
 def validate_playlist_name(snapshot, value, playlist_id=None):
     name = (value or "").strip()
     if not name or len(name) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in name):
-        raise ValueError("请输入 1 至 128 个字符的歌单名称。")
+        raise ValueError(tr("请输入 1 至 128 个字符的歌单名称。"))
     if snapshot and any(p.playlist_id != playlist_id and p.name.casefold() == name.casefold() for p in snapshot.playlists):
-        raise ValueError("同名歌单已存在，请选择其他名称。")
+        raise ValueError(tr("同名歌单已存在，请选择其他名称。"))
     return name
 
 
 def _ordinary_playlist(snapshot, playlist_id):
     original = next((p for p in snapshot.playlists if p.playlist_id == playlist_id), None)
     if original is None or not editable_playlist(original):
-        raise ValueError("请选择当前曲库中的普通播放列表。")
+        raise ValueError(tr("请选择当前曲库中的普通播放列表。"))
     return original
 
 
@@ -1137,7 +1131,7 @@ def _with_playlist(snapshot, edited):
 def playlist_edit(snapshot, track_ids, *, playlist_id=None, name=None, remove=False, entry_ids=None):
     selected = tuple(dict.fromkeys(track_ids))
     if not set(selected) <= {t.track_id for t in snapshot.tracks}:
-        raise ValueError("有曲目已不在当前曲库中。请刷新后再操作。")
+        raise ValueError(tr("有曲目已不在当前曲库中。请刷新后再操作。"))
     if playlist_id is None:
         entry = Playlist(-1, validate_playlist_name(snapshot, name), entries=playlist_entries(selected))
         return replace(snapshot, playlists=(*snapshot.playlists, entry))
@@ -1170,7 +1164,7 @@ def move_playlist_entries(snapshot, playlist_id, entry_ids, step):
     entries = list(original.entries)
     chosen = set(entry_ids)
     if step not in (-1, 1) or not chosen <= {e.entry_id for e in entries}:
-        raise ValueError("请刷新后重新选择要移动的条目。")
+        raise ValueError(tr("请刷新后重新选择要移动的条目。"))
     indices = range(1, len(entries)) if step == -1 else range(len(entries) - 2, -1, -1)
     for i in indices:
         j = i + step
@@ -1212,7 +1206,7 @@ def is_managed_media(track):
 def reclassify_tracks(snapshot, track_ids, target_kind, *, now=None):
     """Switch existing non-video audio tracks between 'music', 'audiobook' and 'podcast'."""
     if target_kind not in ("music", "audiobook", "podcast"):
-        raise ValueError("不支持的目标内容分类。")
+        raise ValueError(tr("不支持的目标内容分类。"))
     ids = set(track_ids)
     if not ids:
         return snapshot
@@ -1224,7 +1218,7 @@ def reclassify_tracks(snapshot, track_ids, target_kind, *, now=None):
             edited.append(track)
             continue
         if is_video(track):
-            raise ValueError("视频曲目不能切换为纯音频分类。")
+            raise ValueError(tr("视频曲目不能切换为纯音频分类。"))
         is_pod = target_kind == "podcast"
         is_book = target_kind == "audiobook"
         new_types = (MediaType.PODCAST,) if is_pod else (MediaType.AUDIOBOOK,) if is_book else (MediaType.AUDIO,)
@@ -1245,7 +1239,7 @@ def reclassify_tracks(snapshot, track_ids, target_kind, *, now=None):
 def without_tracks(snapshot, removed, *, music_only=True):
     allowed = {t.track_id for t in snapshot.tracks if (is_music(t) if music_only else is_managed_media(t))}
     if not removed or not removed <= allowed:
-        msg = "只能删除当前曲库中的音乐曲目。请刷新后重新选择。" if music_only else "只能删除当前曲库中的音乐、播客、有声书或视频。请刷新后重新选择。"
+        msg = tr("只能删除当前曲库中的音乐曲目。请刷新后重新选择。") if music_only else tr("只能删除当前曲库中的音乐、播客、有声书或视频。请刷新后重新选择。")
         raise ValueError(msg)
     tracks = tuple(t for t in snapshot.tracks if t.track_id not in removed)
     playlists = []
@@ -1262,7 +1256,7 @@ def without_tracks(snapshot, removed, *, music_only=True):
 def rename_device(snapshot, name):
     name = name.strip()
     if not name or len(name) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in name):
-        raise ValueError("请输入 1 至 128 个字符的设备名称，名称须在一行内。")
+        raise ValueError(tr("请输入 1 至 128 个字符的设备名称，名称须在一行内。"))
     return replace(snapshot, device_name=name)
 
 
@@ -1278,32 +1272,32 @@ def _friendly_write_issues(issues):
         seen.add(raw)
         low = raw.lower()
         if "sort 36" in low or "library index" in low:
-            msg = "设备原有曲库排序索引结构异常，已中止写入以保护原有数据。"
+            msg = tr("设备原有曲库排序索引结构异常，已中止写入以保护原有数据。")
         elif "references the deleted playlist" in low:
-            msg = "设备上有智能播放列表引用了这个歌单，请先在 iTunes 中解除引用后再删除。"
+            msg = tr("设备上有智能播放列表引用了这个歌单，请先在 iTunes 中解除引用后再删除。")
         elif code == "playlist.podcast_capability" or "podcast-aware dataset" in low:
-            msg = "设备现有曲库缺少播客专用分区结构，无法写入播客。"
+            msg = tr("设备现有曲库缺少播客专用分区结构，无法写入播客。")
         elif "conflicting source identities" in low:
-            msg = "播客节目与同作者的音乐专辑名称冲突，请区分名称后再试。"
+            msg = tr("播客节目与同作者的音乐专辑名称冲突，请区分名称后再试。")
         elif "podcast" in low and ("ambiguous" in low or "conflicting" in low or "must remain together" in low):
-            msg = "设备原有播客分组结构存在异常，已中止写入以保护原有数据。"
+            msg = tr("设备原有播客分组结构存在异常，已中止写入以保护原有数据。")
         elif "artwork" in low and ("exhausted" in low or "unsupported" in low or "malformed" in low or "stale" in low):
-            msg = "设备原有封面库索引存在异常或不兼容格式，已中止写入以保护原有数据。"
+            msg = tr("设备原有封面库索引存在异常或不兼容格式，已中止写入以保护原有数据。")
         elif "video metadata" in low:
-            msg = "视频播放信息校验未通过，请重新选择视频文件后再试。"
+            msg = tr("视频播放信息校验未通过，请重新选择视频文件后再试。")
         elif code == "library.identity_exhausted" or "identities are exhausted" in low or "no unused" in low:
-            msg = "设备曲库编号空间已满，无法分配新编号。"
+            msg = tr("设备曲库编号空间已满，无法分配新编号。")
         elif "genius" in low:
-            msg = "设备包含原厂 Genius 播放列表限制，已中止写入以保护原有数据。"
+            msg = tr("设备包含原厂 Genius 播放列表限制，已中止写入以保护原有数据。")
         elif "not understood" in low or "unsupported" in low:
-            msg = "设备曲库包含暂不支持改写的扩展索引，已中止写入以保护原有数据。"
+            msg = tr("设备曲库包含暂不支持改写的扩展索引，已中止写入以保护原有数据。")
         else:
             msg = raw
         if msg not in lines:
             lines.append(msg)
         if len(lines) >= 4:
             break
-    return "曲库未通过写入检查。\n" + ("\n".join(lines) if lines else "请点右下角「反馈」查看详细日志。")
+    return tr("曲库未通过写入检查。\n") + ("\n".join(lines) if lines else tr("请点右下角「反馈」查看详细日志。"))
 
 
 # What the engine is doing at each checkpoint of building a library, for the status bar.
@@ -1324,12 +1318,12 @@ def _phase_reporter(report, track_count):
     """A progress callback for the engine that names each checkpoint through report, or None without one."""
     if report is None:
         return None
-    note = (f"（曲库共 {track_count:,} 首，这一步可能要几十秒）" if track_count >= LARGE_LIBRARY else "")
+    note = (tr("（曲库共 {track_count:,} 首，这一步可能要几十秒）", track_count=track_count) if track_count >= LARGE_LIBRARY else "")
 
     def progress(phase):
         text = WRITE_PHASE_TEXT.get(str(phase))
         if text:
-            report(f"生成曲库 · {text}…{note}")
+            report(tr("生成曲库 · {text}…{note}", text=tr(text), note=note))
     return progress
 
 
@@ -1349,7 +1343,7 @@ def prepared_database(device, additions, desired=None, *, removed=frozenset(), d
         non_pod_albums = {(t.album, t.album_artist or t.artist) for t in desired.tracks if not is_podcast(t)}
         for track in desired.tracks:
             if is_podcast(track) and (track.album, track.album_artist or track.artist) in non_pod_albums:
-                raise ValueError(f"播客节目「{track.album or '未命名'}」与同作者的音乐专辑同名，请区分播客节目名称后再传入。")
+                raise ValueError(tr("播客节目「{value}」与同作者的音乐专辑同名，请区分播客节目名称后再传入。", value=track.album or tr('未命名')))
     draft = device.library.begin_draft(
         desired,
         delete_omissions=bool(removed) or delete_playlist_id is not None,
@@ -1406,5 +1400,5 @@ def prepared_database(device, additions, desired=None, *, removed=frozenset(), d
             or any((a.title, a.artist, a.album) != (b.title, b.artist, b.album)
                    for a, b in zip(desired.tracks, after.tracks, strict=True))
             or not _verify_signature(target.checksum, prepared.itunes, target.firewire_guid, target.hash72_material)):
-        raise ValueError("新曲库的曲目、歌单或设备校验不一致。")
+        raise ValueError(tr("新曲库的曲目、歌单或设备校验不一致。"))
     return prepared

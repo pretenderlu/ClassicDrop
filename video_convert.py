@@ -18,6 +18,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 import diagnostics
 import system
+from i18n import tr
 
 VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".mkv", ".avi", ".webm", ".flv", ".wmv", ".ts", ".m2ts"}
 SUBTITLE_EXTENSIONS = {".srt"}
@@ -95,13 +96,13 @@ class VideoFraming:
         norm = self.normalized()
         parts = [VIDEO_FIT_MODES[norm.fit]]
         if norm.zoom > 1.0:
-            parts.append(f"放大 {round(norm.zoom * 100)}%")
+            parts.append(tr("放大 {value}%", value=round(norm.zoom * 100)))
         if norm.pan_x != 0.0 or norm.pan_y != 0.0:
-            parts.append("自定义焦点")
+            parts.append(tr("自定义焦点"))
         if norm.rotate:
-            parts.append(f"旋转 {norm.rotate}°")
+            parts.append(tr("旋转 {rotate}°", rotate=norm.rotate))
         if norm.trim is not None:
-            parts.append("已去黑边")
+            parts.append(tr("已去黑边"))
         return " · ".join(parts)
 
 
@@ -464,7 +465,7 @@ _LINUX_FONTS = (
 def available_subtitle_fonts():
     """Return ordered list of (key, label) for installed system fonts suitable for iPod subtitles."""
     table = _WINDOWS_FONTS if system.WINDOWS else (_MAC_FONTS if system.MAC else _LINUX_FONTS)
-    found = [("auto", "系统默认")]
+    found = [("auto", tr("系统默认"))]
     for key, label, path in table:
         if Path(path).is_file():
             found.append((key, label))
@@ -492,7 +493,7 @@ def resolve_subtitle_font_path(font_spec=DEFAULT_SUBTITLE_FONT):
 def subtitle_font_label(font_spec=DEFAULT_SUBTITLE_FONT):
     spec = (font_spec or DEFAULT_SUBTITLE_FONT).strip()
     if not spec or spec == "auto":
-        return "系统默认"
+        return tr("系统默认")
     for key, label in available_subtitle_fonts():
         if key == spec:
             return label
@@ -641,7 +642,7 @@ def probe_video(path):
             stdin=subprocess.DEVNULL, capture_output=True, timeout=30, **system.NO_WINDOW,
         )
     except subprocess.TimeoutExpired as exc:
-        raise ValueError(f"读取视频信息超时：{path.name}") from exc
+        raise ValueError(tr("读取视频信息超时：{name}", name=path.name)) from exc
     stderr = proc.stderr.decode("utf-8", "replace")
     duration = _parse_duration(stderr)
     overall_match = re.search(r"Duration:.*?bitrate:\s*(\d+)\s*kb/s", stderr)
@@ -713,7 +714,7 @@ def probe_video(path):
                 sub_lang = lang or "und"
 
     if not v_codec or width <= 0 or height <= 0 or duration <= 0:
-        raise ValueError(f"无法读取视频画面或时长：{path.name}")
+        raise ValueError(tr("无法读取视频画面或时长：{name}", name=path.name))
 
     title = meta.get("title", "")
     artist = meta.get("artist", "")
@@ -816,7 +817,7 @@ _SRT_HTML = re.compile(r"<[^>]+>")
 def _read_srt_text(srt_path):
     raw = Path(srt_path).read_bytes()
     if len(raw) > 8 * 1024 * 1024:
-        raise ValueError("字幕文件超过 8 MB。")
+        raise ValueError(tr("字幕文件超过 8 MB。"))
     text = None
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         try:
@@ -831,7 +832,7 @@ def _read_srt_text(srt_path):
             except UnicodeDecodeError:
                 continue
     if text is None:
-        raise ValueError(f"无法识别字幕编码：{Path(srt_path).name}")
+        raise ValueError(tr("无法识别字幕编码：{name}", name=Path(srt_path).name))
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
@@ -857,7 +858,7 @@ def _parse_srt(srt_path):
         if body:
             cues.append((start, end, body))
     if not cues:
-        raise ValueError(f"字幕文件中未解析到有效时间轴：{Path(srt_path).name}")
+        raise ValueError(tr("字幕文件中未解析到有效时间轴：{name}", name=Path(srt_path).name))
     cues.sort(key=lambda c: c[0])
     return cues
 
@@ -959,7 +960,7 @@ def extract_source_frame(path, timestamp=0.0, *, max_side=720):
     if (proc.returncode or not proc.stdout) and seek > 0:
         proc = grab(0.0)
     if proc.returncode or not proc.stdout:
-        raise ValueError("无法读取视频源画面。")
+        raise ValueError(tr("无法读取视频源画面。"))
     with Image.open(io.BytesIO(proc.stdout)) as opened:
         return opened.convert("RGB")
 
@@ -985,7 +986,7 @@ def extract_screen_frame(path, profile, timestamp=0.0, framing=None):
     if (proc.returncode or len(proc.stdout) < expected) and seek > 0:
         proc = grab(0.0)
     if proc.returncode or len(proc.stdout) < expected:
-        raise ValueError("无法读取视频预览画面。")
+        raise ValueError(tr("无法读取视频预览画面。"))
     return Image.frombytes("RGB", (target_w, target_h), proc.stdout[:expected])
 
 
@@ -1109,7 +1110,7 @@ def extract_video_frame(path, duration=0.0):
             stdin=subprocess.DEVNULL, capture_output=True, timeout=20, **system.NO_WINDOW,
         )
     except subprocess.TimeoutExpired as exc:
-        raise ValueError("截取视频封面超时。") from exc
+        raise ValueError(tr("截取视频封面超时。")) from exc
     if proc.returncode or not proc.stdout:
         # Retry at t=0 for ultra-short or single-keyframe clips.
         proc = subprocess.run(
@@ -1120,7 +1121,7 @@ def extract_video_frame(path, duration=0.0):
             stdin=subprocess.DEVNULL, capture_output=True, timeout=20, **system.NO_WINDOW,
         )
     if proc.returncode or not proc.stdout:
-        raise ValueError("无法从该视频中截取封面帧。")
+        raise ValueError(tr("无法从该视频中截取封面帧。"))
     return proc.stdout
 
 
@@ -1181,7 +1182,7 @@ def convert_video(source, destination, profile, *, mode="video-fit", song=None, 
     source = Path(source).resolve(strict=True)
     destination = Path(destination).resolve()
     if profile is None:
-        raise ValueError("当前连接的 iPod 机型不支持播放视频。")
+        raise ValueError(tr("当前连接的 iPod 机型不支持播放视频。"))
     norm_framing = normalize_video_framing(framing)
     info = probe_video(source)
     if mode == "video-copy" and not subtitle_path and norm_framing.is_default and is_native_ipod_video(source, info, profile):
@@ -1282,7 +1283,7 @@ def convert_video(source, destination, profile, *, mode="video-fit", song=None, 
                                 break
                             if now > deadline:
                                 proc.kill()
-                                raise ValueError("视频转码超时。")
+                                raise ValueError(tr("视频转码超时。"))
                             line = raw_line.decode("ascii", "ignore").strip()
                             if line.startswith("out_time_us="):
                                 try:
@@ -1339,31 +1340,31 @@ def convert_video(source, destination, profile, *, mode="video-fit", song=None, 
                     destination.unlink(missing_ok=True)
                 except OSError:
                     pass
-                raise VideoTranscodeCancelled("已取消视频转码。")
+                raise VideoTranscodeCancelled(tr("已取消视频转码。"))
             if returncode:
                 try:
                     destination.unlink(missing_ok=True)
                 except OSError:
                     pass
                 detail = err_log.read_text("utf-8", "replace").strip()[-900:]
-                raise ValueError(f"视频转码失败。\n{detail}")
+                raise ValueError(tr("视频转码失败。\n{detail}", detail=detail))
         else:
             try:
                 proc = subprocess.run(args, cwd=sub_tmp, stdin=subprocess.DEVNULL,
                                       capture_output=True, timeout=3600, **system.NO_WINDOW)
             except subprocess.TimeoutExpired as exc:
-                raise ValueError("视频转码超时。") from exc
+                raise ValueError(tr("视频转码超时。")) from exc
             if proc.returncode:
                 detail = proc.stderr.decode("utf-8", "replace").strip()[-900:]
-                raise ValueError(f"视频转码失败。\n{detail}")
+                raise ValueError(tr("视频转码失败。\n{detail}", detail=detail))
 
     _write_video_tags(destination, song=song, info=info)
     out = probe_video(destination)
     if (out.video_codec != "h264" or "baseline" not in out.video_profile.lower()
             or (out.width, out.height) != (target_w, target_h) or out.duration <= 0):
-        raise ValueError(f"转码后的视频未通过 iPod 规格校验（{out.video_codec} {out.width}×{out.height}）。")
+        raise ValueError(tr("转码后的视频未通过 iPod 规格校验（{video_codec} {width}×{height}）。", video_codec=out.video_codec, width=out.width, height=out.height))
     if info.duration > 1.0 and abs(out.duration - info.duration) > max(1.5, info.duration * 0.03):
-        raise ValueError(f"视频时长未通过校验。原片 {info.duration:.1f} 秒，转码后为 {out.duration:.1f} 秒。")
+        raise ValueError(tr("视频时长未通过校验。原片 {duration:.1f} 秒，转码后为 {duration2:.1f} 秒。", duration=info.duration, duration2=out.duration))
     return out
 
 

@@ -1,4 +1,5 @@
 import logging
+import os
 from dataclasses import replace
 from pathlib import Path
 import plistlib
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "vendor")]
+os.environ.setdefault("CLASSICDROP_LANGUAGE", "zh")  # the tests read the Chinese interface
 from mutagen.easyid3 import EasyID3
 from iPodDB.library import IPodLibrary, WriteTarget, WriteChecksum, create_empty_library
 from iPodDB.iTunesDB.writer.signature import sign_hash58, sign_hash72, verify_hash58, verify_hash72

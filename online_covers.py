@@ -16,6 +16,7 @@ import diagnostics
 from music_import import cover_size
 import updates
 from version import __version__
+from i18n import tr
 
 REQUEST_TIMEOUT = 8
 IMAGE_TIMEOUT = 12
@@ -100,11 +101,11 @@ class AlbumCandidate:
     def summary(self):
         parts = [self.artist] if self.artist else []
         if self.track_name and _norm(self.track_name) != _norm(self.album):
-            parts.append(f"含曲目「{self.track_name}」")
+            parts.append(tr("含曲目「{track_name}」", track_name=self.track_name))
         if self.year:
             parts.append(self.year)
         if self.track_count:
-            parts.append(f"{self.track_count} 首")
+            parts.append(tr("{track_count} 首", track_count=self.track_count))
         if self.source:
             badge = COUNTRY_BADGES.get(self.country)
             parts.append(f"{self.source} · {badge}" if badge else self.source)
@@ -127,7 +128,7 @@ class AlbumTarget:
             return self.album
         if self.artist and self.title:
             return f"{self.artist} — {self.title}"
-        return self.title or self.artist or "未命名专辑"
+        return self.title or self.artist or tr("未命名专辑")
 
     @property
     def query(self):
@@ -185,7 +186,7 @@ def _http_get(url, *, accept="application/json", timeout=REQUEST_TIMEOUT, max_by
         final_url = response.geturl() or url
         data = response.read(max_bytes + 1)
         if len(data) > max_bytes:
-            raise ValueError("响应内容超过大小限制。")
+            raise ValueError(tr("响应内容超过大小限制。"))
         return data, final_url
 
 
@@ -501,7 +502,7 @@ def search_albums(query="", *, artist="", album="", title="", limit=10, include_
 def download_image(url):
     """Download and validate an album cover/thumbnail from an allowed HTTPS image host, with session cache."""
     if not _allowed_image_url(url):
-        raise ValueError("不支持的封面图片来源地址。")
+        raise ValueError(tr("不支持的封面图片来源地址。"))
     with _CACHE_LOCK:
         cached = _IMAGE_CACHE.get(url)
         if cached is not None:
@@ -509,7 +510,7 @@ def download_image(url):
             return cached
     data, final_url = _http_get(url, accept="image/*", timeout=IMAGE_TIMEOUT, max_bytes=MAX_IMAGE_BYTES)
     if not _allowed_image_url(final_url):
-        raise ValueError("封面图片跳转到了不受支持的地址。")
+        raise ValueError(tr("封面图片跳转到了不受支持的地址。"))
     # Validate image dimensions and format before caching or returning.
     cover_size(data)
     with _CACHE_LOCK:

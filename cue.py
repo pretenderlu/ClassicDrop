@@ -5,6 +5,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 
 import system
+from i18n import tr
 
 FRAMES_PER_SECOND = 75
 MAX_CUE_BYTES = 2 * 1024 * 1024
@@ -87,7 +88,7 @@ def _unquote(text):
 def _parse_frames(minutes, seconds, frames):
     m, s, f = int(minutes), int(seconds), int(frames)
     if s >= 60 or f >= FRAMES_PER_SECOND:
-        raise ValueError(f"CUE 时间戳格式无效：{minutes}:{seconds}:{frames}")
+        raise ValueError(tr("CUE 时间戳格式无效：{minutes}:{seconds}:{frames}", minutes=minutes, seconds=seconds, frames=frames))
     return (m * 60 + s) * FRAMES_PER_SECOND + f
 
 
@@ -99,14 +100,14 @@ def _safe_filename(file_ref):
     win_parts = PureWindowsPath(ref).parts
     posix_parts = PurePosixPath(ref).parts
     if ".." in win_parts or ".." in posix_parts:
-        raise ValueError(f"CUE 引用的音频路径无效：{file_ref}")
+        raise ValueError(tr("CUE 引用的音频路径无效：{file_ref}", file_ref=file_ref))
     return PureWindowsPath(ref.replace("/", "\\")).name
 
 
 def _resolve_audio(cue_dir, file_ref, audio_suffixes, single_file_cue):
     target_name = _safe_filename(file_ref)
     if not target_name:
-        raise ValueError("CUE 中的 FILE 文件名为空。")
+        raise ValueError(tr("CUE 中的 FILE 文件名为空。"))
     candidates = [
         p for p in cue_dir.iterdir()
         if p.is_file() and not system.junk_file(p.name) and p.suffix.lower() in audio_suffixes
@@ -122,7 +123,7 @@ def _resolve_audio(cue_dir, file_ref, audio_suffixes, single_file_cue):
     # Fall back to the sole audio file in the folder for single-image CUE sheets renamed by users.
     if single_file_cue and len(candidates) == 1:
         return candidates[0].resolve(strict=True)
-    raise ValueError(f"找不到 CUE 指向的整轨音频：{target_name}")
+    raise ValueError(tr("找不到 CUE 指向的整轨音频：{target_name}", target_name=target_name))
 
 
 def parse_cue(path, audio_suffixes):
@@ -130,7 +131,7 @@ def parse_cue(path, audio_suffixes):
     cue_path = Path(path).resolve(strict=True)
     stat = cue_path.stat()
     if not 0 < stat.st_size <= MAX_CUE_BYTES:
-        raise ValueError("CUE 文件为空或过大。")
+        raise ValueError(tr("CUE 文件为空或过大。"))
     cue_stamp = (stat.st_size, stat.st_mtime_ns)
     text = _decode_cue(cue_path.read_bytes())
 
@@ -210,7 +211,7 @@ def parse_cue(path, audio_suffixes):
 
     audio_tracks = [t for t in raw_tracks if t["mode"] == "AUDIO"]
     if not audio_tracks:
-        raise ValueError("CUE 文件中没有音频曲目。")
+        raise ValueError(tr("CUE 文件中没有音频曲目。"))
 
     single_file_cue = len(seen_files) == 1
     resolved_cache = {}
@@ -223,27 +224,27 @@ def parse_cue(path, audio_suffixes):
     for i, track in enumerate(audio_tracks):
         file_ref = track["file"]
         if not file_ref:
-            raise ValueError(f"第 {track['number']} 轨缺少对应的 FILE 音频声明。")
+            raise ValueError(tr("第 {value} 轨缺少对应的 FILE 音频声明。", value=track['number']))
         if file_ref not in resolved_cache:
             resolved_cache[file_ref] = _resolve_audio(cue_path.parent, file_ref, audio_suffixes, single_file_cue)
         audio_path = resolved_cache[file_ref]
 
         start = track["index01"] if track["index01"] is not None else track["index00"]
         if start is None:
-            raise ValueError(f"第 {track['number']} 轨缺少 INDEX 时间点。")
+            raise ValueError(tr("第 {value} 轨缺少 INDEX 时间点。", value=track['number']))
 
         end = None
         if i + 1 < total and audio_tracks[i + 1]["file"] == file_ref:
             nxt = audio_tracks[i + 1]
             end = nxt["index01"] if nxt["index01"] is not None else nxt["index00"]
             if end is None:
-                raise ValueError(f"第 {nxt['number']} 轨缺少 INDEX 时间点。")
+                raise ValueError(tr("第 {value} 轨缺少 INDEX 时间点。", value=nxt['number']))
             if end <= start:
-                raise ValueError(f"第 {track['number']} 轨的时间范围无效。")
+                raise ValueError(tr("第 {value} 轨的时间范围无效。", value=track['number']))
 
         number = track["number"]
         if number <= 0 or number in used_numbers:
-            raise ValueError(f"CUE 中的音轨编号无效或重复：{number}")
+            raise ValueError(tr("CUE 中的音轨编号无效或重复：{number}", number=number))
         used_numbers.add(number)
 
         slices.append(CueSlice(

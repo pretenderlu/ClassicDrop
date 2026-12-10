@@ -25,6 +25,7 @@ from video_convert import (DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, DEFAULT
                            VIDEO_EXTENSIONS, PreconvertedVideo, VideoFraming, extract_video_frame,
                            find_sidecar_subtitle, is_native_ipod_video, is_video_file, probe_video,
                            video_transcode_signature)
+from i18n import tr
 
 FIELDS = ("title", "artist", "album")
 # Offered in the import preview's 音乐类型 box; anything else can be typed. Written as the file's genre tag,
@@ -32,6 +33,11 @@ FIELDS = ("title", "artist", "album")
 COMMON_GENRES = ("流行", "摇滚", "民谣", "爵士", "古典", "电子", "说唱", "节奏布鲁斯", "布鲁斯", "乡村", "金属",
                  "朋克", "独立", "雷鬼", "拉丁", "世界音乐", "新世纪", "轻音乐", "原声带", "儿童", "华语流行",
                  "粤语流行", "日本流行", "韩国流行", "戏曲", "其他")
+# Offered instead in the English interface: the genre is written to the file as typed.
+COMMON_GENRES_EN = ("Pop", "Rock", "Folk", "Jazz", "Classical", "Electronic", "Hip-Hop/Rap", "R&B/Soul", "Blues",
+                    "Country", "Metal", "Punk", "Alternative", "Indie", "Reggae", "Latin", "World", "New Age",
+                    "Easy Listening", "Soundtrack", "Children's Music", "Singer/Songwriter", "Dance", "Mandopop",
+                    "Cantopop", "J-Pop", "K-Pop", "Other")
 PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 DISC = re.compile(r"(?:cd|disc|disk|碟|碟片|光盘|光盤)[\s._-]*0*(?:\d+|[ivx]+)(?:\s*[-–—].*)?", re.I)
 YEAR = re.compile(r"^(?:\[(?:19|20)\d{2}\]|【(?:19|20)\d{2}】|(?:19|20)\d{2}(?=\s|[._–—-]))[\s._–—-]*")
@@ -68,7 +74,7 @@ def _open_image(data):
     image = Image.open(io.BytesIO(data))
     if image.width * image.height > 32 * 1024 * 1024:
         image.close()
-        raise ValueError("封面超过 3200 万像素。")
+        raise ValueError(tr("封面超过 3200 万像素。"))
     return image
 
 
@@ -108,22 +114,22 @@ class Cover:
     @property
     def label(self):
         if self.index == -2:
-            return self.source_label or "在线封面"
-        return "内嵌封面" if self.index >= 0 else self.path.name
+            return self.source_label or tr("在线封面")
+        return tr("内嵌封面") if self.index >= 0 else self.path.name
 
     def read(self):
         if self.index == -2 and self.data is not None:
             return self.data
         if _stamp(self.path) != self.stamp:
-            raise ValueError(f"封面来源已变化，请重新选择：{self.path.name}")
+            raise ValueError(tr("封面来源已变化，请重新选择：{name}", name=self.path.name))
         if self.index == -1:
             if self.stamp[0] > 64 * 1024 * 1024:
-                raise ValueError("封面文件超过 64 MB。")
+                raise ValueError(tr("封面文件超过 64 MB。"))
             return self.path.read_bytes()
         for index, data in enumerate(picture_data(self.path)):
             if index == self.index:
                 return data
-        raise ValueError(f"无法再读取这张内嵌封面：{self.path.name}")
+        raise ValueError(tr("无法再读取这张内嵌封面：{name}", name=self.path.name))
 
     @classmethod
     def from_file(cls, path):
@@ -133,10 +139,11 @@ class Cover:
         return cover
 
     @classmethod
-    def from_bytes(cls, data, label="在线封面"):
+    def from_bytes(cls, data, label=None):
+        label = label or tr("在线封面")
         raw = bytes(data)
         if len(raw) > 64 * 1024 * 1024:
-            raise ValueError("封面文件超过 64 MB。")
+            raise ValueError(tr("封面文件超过 64 MB。"))
         thumbnail(raw, 100)
         return cls(None, -2, (len(raw), hashlib.sha256(raw).digest()), data=raw, source_label=label)
 
@@ -273,7 +280,7 @@ class ImportSong:
 
     @property
     def display_name(self):
-        return f"{self.cue.cue_path.name} · 第 {self.cue.track_number} 轨" if self.cue is not None else self.path.name
+        return tr("{name} · 第 {track_number} 轨", name=self.cue.cue_path.name, track_number=self.cue.track_number) if self.cue is not None else self.path.name
 
     @property
     def text_changes(self):
@@ -310,9 +317,9 @@ class ImportSong:
 
     def check_source(self):
         if _stamp(self.path) != self.stamp:
-            raise ValueError(f"预览后歌曲已变化，请重新添加：{self.path.name}")
+            raise ValueError(tr("预览后歌曲已变化，请重新添加：{name}", name=self.path.name))
         if self.cue is not None and _stamp(self.cue.cue_path) != self.cue.cue_stamp:
-            raise ValueError(f"预览后 CUE 文件已变化，请重新添加：{self.cue.cue_path.name}")
+            raise ValueError(tr("预览后 CUE 文件已变化，请重新添加：{name}", name=self.cue.cue_path.name))
 
     def write_tags(self, dest, converted, *, lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True):
         """Only called for a prepared PC copy, never an original."""
@@ -420,7 +427,7 @@ def _read_song(path, folder_covers, *, default_kind="music", folder_lyrics=None)
     stamp = _stamp(path)
     audio = source_audio(path)
     if (getattr(audio.info, "codec", "") or "").lower().startswith("drm"):
-        raise ValueError(DRM_AUDIO_MESSAGE)
+        raise ValueError(tr(DRM_AUDIO_MESSAGE))
     tags = source_tags(audio)
     original = tuple(tag_text(tags, k) for k in FIELDS)
     folder, artist, album = _folder_tags(path)
@@ -439,7 +446,7 @@ def _read_song(path, folder_covers, *, default_kind="music", folder_lyrics=None)
     if sidecar_lyrics:
         lyr_text, lyr_src = sidecar_lyrics, sidecar_name
     elif emb_lyrics:
-        lyr_text, lyr_src = emb_lyrics, "内嵌歌词"
+        lyr_text, lyr_src = emb_lyrics, tr("内嵌歌词")
     else:
         lyr_text, lyr_src = "", ""
     genre = tag_text(tags, "genre")
@@ -463,7 +470,7 @@ def _read_video(path, folder_covers, *, default_kind="movie", video_profile=None
     cover = _find_cover(path, embedded, folder, folder_covers)
     if cover is None:
         try:
-            cover = Cover.from_bytes(extract_video_frame(path, info.duration), "视频截帧")
+            cover = Cover.from_bytes(extract_video_frame(path, info.duration), tr("视频截帧"))
         except Exception:
             cover = None
     subtitle = find_sidecar_subtitle(path)
@@ -494,7 +501,7 @@ def _read_cue(cue_path, known, folder_covers, *, default_kind="music", folder_ly
             audio = source_audio(audio_path)
             info = audio.info
             if info.sample_rate <= 0 or info.channels <= 0 or info.length <= 0:
-                raise ValueError(f"无法读取整轨音频参数：{audio_path.name}")
+                raise ValueError(tr("无法读取整轨音频参数：{name}", name=audio_path.name))
             tags = source_tags(audio)
             folder, folder_artist, folder_album = _folder_tags(audio_path)
             embedded = _embedded(audio_path, audio, stamp)
@@ -503,7 +510,7 @@ def _read_cue(cue_path, known, folder_covers, *, default_kind="music", folder_ly
             audio_cache[audio_path] = (stamp, info, tags, folder_artist, folder_album, embedded, cover, choices)
         stamp, info, tags, folder_artist, folder_album, embedded, cover, choices = audio_cache[audio_path]
         if item.start_seconds >= info.length or (item.end_frames is not None and item.end_frames / 75.0 > info.length + 0.5):
-            raise ValueError(f"第 {item.track_number} 轨的时间点超过整轨音频长度。")
+            raise ValueError(tr("第 {track_number} 轨的时间点超过整轨音频长度。", track_number=item.track_number))
         previous = known.get(item.key)
         if (previous and previous.path == audio_path and previous.stamp == stamp
                 and previous.cue is not None and previous.cue.cue_stamp == item.cue_stamp):
@@ -536,13 +543,13 @@ def scan_inputs(inputs, known, report, cancelled, *, default_kind="music", video
             if cue_path in seen:
                 return
             seen.add(cue_path)
-            report(f"正在解析 CUE · {cue_path.name}")
+            report(tr("正在解析 CUE · {name}", name=cue_path.name))
             expanded, consumed = _read_cue(cue_path, known, folder_covers, default_kind=default_kind,
                                            folder_lyrics=folder_lyrics)
             songs.extend(expanded)
             seen.update(consumed)
         except (OSError, ValueError, MutagenError, Image.DecompressionBombError) as exc:
-            errors.append(f"{cue_path}　{diagnostics.friendly_error(exc)}")
+            errors.append(tr("{cue_path}　{value}", cue_path=cue_path, value=diagnostics.friendly_error(exc)))
 
     def read(path):
         try:
@@ -551,11 +558,11 @@ def scan_inputs(inputs, known, report, cancelled, *, default_kind="music", video
                 return
             seen.add(path)
             if len(seen) == 1 or len(seen) % 10 == 0:
-                report(f"正在读取第 {len(seen)} 项 · {path.name}")
+                report(tr("正在读取第 {n} 项 · {name}", n=len(seen), name=path.name))
             previous = known.get(path)
             if is_video_file(path):
                 if not allow_video:
-                    errors.append(f"{path}　当前机型不支持视频，已跳过。")
+                    errors.append(tr("{path}　当前机型不支持视频，已跳过。", path=path))
                     return
                 songs.append(previous if previous and previous.stamp == _stamp(path)
                              else _read_video(path, folder_covers, default_kind=default_kind, video_profile=video_profile))
@@ -564,7 +571,7 @@ def scan_inputs(inputs, known, report, cancelled, *, default_kind="music", video
                              else _read_song(path, folder_covers, default_kind=default_kind,
                                              folder_lyrics=folder_lyrics))
         except (OSError, ValueError, MutagenError, Image.DecompressionBombError) as exc:
-            errors.append(f"{path}　{diagnostics.friendly_error(exc)}")
+            errors.append(tr("{path}　{value}", path=path, value=diagnostics.friendly_error(exc)))
 
     def walk_error(exc):
         errors.append(diagnostics.friendly_error(exc))
@@ -605,13 +612,13 @@ def scan_inputs(inputs, known, report, cancelled, *, default_kind="music", video
                     if (file.suffix.lower() in READERS or file.suffix.lower() in VIDEO_EXTENSIONS) and file.is_file():
                         read(file)
                     elif file.suffix.lower() == ".m4p" and file.is_file():
-                        errors.append(f"{file}　{DRM_AUDIO_MESSAGE}")
+                        errors.append(f"{file}　{tr(DRM_AUDIO_MESSAGE)}")
         elif path.suffix.lower() == ".cue":
             continue
         elif path.suffix.lower() in READERS or path.suffix.lower() in VIDEO_EXTENSIONS:
             read(path)
         elif path.suffix.lower() == ".m4p":
-            errors.append(f"{path}　{DRM_AUDIO_MESSAGE}")
+            errors.append(f"{path}　{tr(DRM_AUDIO_MESSAGE)}")
         else:
-            errors.append(f"{path}　不支持的文件格式")
+            errors.append(tr("{path}　不支持的文件格式", path=path))
     return songs, errors

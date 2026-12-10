@@ -5,26 +5,25 @@ works until the library is committed. Afterwards it shows what happened, with th
 until 完成 is pressed. It only displays; the App runs the work and decides what the buttons do.
 """
 
-import re
 import time
 import tkinter as tk
 from tkinter import ttk
 
 import theme
+from i18n import tr
 
-BATCH = re.compile(r"第 \d+/\d+ 批 · ")
 STATS_AFTER_S = 2.0  # no speed or time left before the step has run this long; early numbers jump about
 
 
 def _clock(seconds):
     seconds = max(0, round(seconds))
     if seconds < 60:
-        return f"{max(1, seconds)} 秒"
+        return tr("{value} 秒", value=max(1, seconds))
     minutes, seconds = divmod(seconds, 60)
     if minutes < 60:
-        return f"{minutes} 分 {seconds} 秒" if minutes < 10 and seconds else f"{minutes} 分"
+        return tr("{minutes} 分 {seconds} 秒", minutes=minutes, seconds=seconds) if minutes < 10 and seconds else tr("{minutes} 分", minutes=minutes)
     hours, minutes = divmod(minutes, 60)
-    return f"{hours} 小时 {minutes} 分"
+    return tr("{hours} 小时 {minutes} 分", hours=hours, minutes=minutes)
 
 
 def _series(line):
@@ -32,12 +31,11 @@ def _series(line):
 
     The batch of a send split into several ("第 2/8 批 · ") stands in front and counts as part of the step.
     """
-    text = str(line)
-    batch = BATCH.match(text)
-    if batch:
-        text = text[batch.end():]
+    batch = getattr(line, "batch", None)
+    text = getattr(line, "inner", None) if batch else None
+    text = str(line) if text is None else text
     head = next((i for i, c in enumerate(text) if c.isdigit()), len(text))
-    return (batch.group(0) if batch else "") + text[:head].strip(), getattr(line, "total", None)
+    return batch, text[:head].strip(), getattr(line, "total", None)
 
 
 class TransferPanel(tk.Frame):
@@ -63,9 +61,9 @@ class TransferPanel(tk.Frame):
         self.failures.bind("<Button-1>", lambda _: self.on_failures())
         self.buttons = tk.Frame(self, bg=theme.BAR)
         self.buttons.grid(row=0, column=1, rowspan=3, sticky="ne", padx=px(16, 0))
-        self.cancel_button = ttk.Button(self.buttons, text="取消", command=self._cancel)
-        self.eject_button = ttk.Button(self.buttons, text="弹出设备", command=self.on_eject)
-        self.done_button = ttk.Button(self.buttons, text="完成", style="Accent.TButton", command=self.on_done)
+        self.cancel_button = ttk.Button(self.buttons, text=tr("取消"), command=self._cancel)
+        self.eject_button = ttk.Button(self.buttons, text=tr("弹出设备"), command=self.on_eject)
+        self.done_button = ttk.Button(self.buttons, text=tr("完成"), style="Accent.TButton", command=self.on_done)
         self._series_key = None
         self._series_start = None
         self._series_bytes = None
@@ -80,7 +78,7 @@ class TransferPanel(tk.Frame):
         self._cancelling = False
         self._series_key = None
         self.title.configure(text=title, fg=theme.NAVY)
-        self.detail.configure(text="正在准备…")
+        self.detail.configure(text=tr("正在准备…"))
         self.stats.configure(text="")
         self.failures.grid_remove()
         self.bar_row.grid()
@@ -88,7 +86,7 @@ class TransferPanel(tk.Frame):
         self.bar.start(18)
         for button in (self.eject_button, self.done_button):
             button.pack_forget()
-        self.cancel_button.configure(text="取消", state="normal")
+        self.cancel_button.configure(text=tr("取消"), state="normal")
         self.cancel_button.pack(side="right")
         self.grid()
 
@@ -101,16 +99,16 @@ class TransferPanel(tk.Frame):
         if not self.running:
             return
         if getattr(line, "cancellable", False) and not self._cancelling:
-            self.cancel_button.configure(text="取消", state="normal")
+            self.cancel_button.configure(text=tr("取消"), state="normal")
         if getattr(line, "committing", False):
-            self.cancel_button.configure(text="正在提交", state="disabled")
-            self.detail.configure(text="正在提交曲库，这一步不能取消。")
+            self.cancel_button.configure(text=tr("正在提交"), state="disabled")
+            self.detail.configure(text=tr("正在提交曲库，这一步不能取消。"))
             self._indeterminate()
             self.stats.configure(text="")
             return
         self.detail.configure(text=self._fit(str(line)))
         if self._cancelling:
-            self.detail.configure(text="正在取消，处理完当前这一项后停止…")
+            self.detail.configure(text=tr("正在取消，处理完当前这一项后停止…"))
         fraction, step, total = (getattr(line, name, None) for name in ("fraction", "step", "total"))
         if fraction is None and step and total:
             fraction = max(0.0, (step - 0.5) / total)
@@ -150,7 +148,7 @@ class TransferPanel(tk.Frame):
             per_item = elapsed / (step - self._series_step)
             left = per_item * (line.total - step + 0.5)
         if left is not None:
-            parts.append("剩余约 " + _clock(left))
+            parts.append(tr("剩余约 ") + _clock(left))
         return "  ·  ".join(parts)
 
     def _fit(self, text):
@@ -161,8 +159,8 @@ class TransferPanel(tk.Frame):
         if not self.running or self._cancelling:
             return
         self._cancelling = True
-        self.cancel_button.configure(text="正在取消…", state="disabled")
-        self.detail.configure(text="正在取消，处理完当前这一项后停止…")
+        self.cancel_button.configure(text=tr("正在取消…"), state="disabled")
+        self.detail.configure(text=tr("正在取消，处理完当前这一项后停止…"))
         self.on_cancel()
 
     # Finished -----------------------------------------------------------------------------------------
@@ -175,7 +173,7 @@ class TransferPanel(tk.Frame):
         self.title.configure(text=("✓ " if ok else "") + title, fg=theme.OK_TEXT if ok else theme.WARN_TEXT)
         self.detail.configure(text=summary, wraplength=max(self.px(300), self.winfo_width() - self.px(220)))
         if failures:
-            self.failures.configure(text=f"查看 {failures} 项未能传入的文件及原因")
+            self.failures.configure(text=tr("查看 {failures} 项未能传入的文件及原因", failures=failures))
             self.failures.grid(row=2, column=0, sticky="w", pady=self.px(6, 0))
         else:
             self.failures.grid_remove()

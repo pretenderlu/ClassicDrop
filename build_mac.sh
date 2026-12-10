@@ -60,20 +60,35 @@ PLIST="$APP/Contents/Info.plist"
 MIN_MACOS="12.0"
 if [ "$ARCH" = "x64" ]; then MIN_MACOS="10.13"; fi
 "$PYTHON" - "$PLIST" "$VERSION" "$MIN_MACOS" <<'PY'
-import plistlib, sys
+import os, plistlib, sys
 path, version, min_macos = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(path, "rb") as f:
     info = plistlib.load(f)
-volumes = "ClassicDrop 需要读写 iPod 上的曲库和歌曲。"
-folders = "用于选择要传入 iPod 的音乐文件。"
+# Permission prompts in English, with Chinese in zh-Hans.lproj. Listing both localizations also lets the
+# system's own panels (open/save, permission prompts) follow the Mac's language.
+prompts = {
+    "en": {"volumes": "ClassicDrop needs to read and write the library and songs on your iPod.",
+           "folders": "Used to choose music files to send to your iPod."},
+    "zh-Hans": {"volumes": "ClassicDrop 需要读写 iPod 上的曲库和歌曲。",
+                "folders": "用于选择要传入 iPod 的音乐文件。"},
+}
+KEYS = {"NSRemovableVolumesUsageDescription": "volumes", "NSDocumentsFolderUsageDescription": "folders",
+        "NSDownloadsFolderUsageDescription": "folders", "NSDesktopFolderUsageDescription": "folders"}
 info.update(CFBundleIdentifier="io.github.pretenderlu.classicdrop", CFBundleShortVersionString=version,
             CFBundleVersion=version.split("-")[0],  # numbers only; the short version keeps "-beta.1"
             CFBundleDisplayName="ClassicDrop", NSHighResolutionCapable=True,
-            LSMinimumSystemVersion=min_macos, NSRemovableVolumesUsageDescription=volumes,
-            NSDocumentsFolderUsageDescription=folders, NSDownloadsFolderUsageDescription=folders,
-            NSDesktopFolderUsageDescription=folders)
+            LSMinimumSystemVersion=min_macos, CFBundleDevelopmentRegion="en",
+            CFBundleLocalizations=list(prompts),
+            **{key: prompts["en"][name] for key, name in KEYS.items()})
 with open(path, "wb") as f:
     plistlib.dump(info, f)
+resources = os.path.join(os.path.dirname(path), "Resources")
+for language, texts in prompts.items():
+    folder = os.path.join(resources, f"{language}.lproj")
+    os.makedirs(folder, exist_ok=True)
+    lines = [f'"{key}" = "{texts[name]}";' for key, name in KEYS.items()]
+    with open(os.path.join(folder, "InfoPlist.strings"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
 PY
 
 # Ad-hoc signature only; the DMG still needs the Gatekeeper workaround in README.

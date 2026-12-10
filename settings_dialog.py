@@ -18,6 +18,8 @@ import space
 import system
 import theme
 from video_convert import SUBTITLE_SIZES, VIDEO_FIT_MODES, available_subtitle_fonts, subtitle_font_label
+import i18n
+from i18n import tr, tr_all
 
 CUSTOM_FONT = "自定义字体…"
 
@@ -31,7 +33,7 @@ class SettingsDialog(tk.Toplevel):
         self.on_close = on_close
         self.px = px = theme.scaler(parent)
         self.previous_grab = parent.grab_current()
-        self.title("设置")
+        self.title(tr("设置"))
         self.configure(bg=theme.SURFACE)
         self.resizable(False, False)
         if parent.winfo_viewable():
@@ -46,48 +48,54 @@ class SettingsDialog(tk.Toplevel):
         body.columnconfigure(1, weight=1)
         self.row = 0
         if app.busy:
-            self._note(body, "正在进行操作，完成后才能修改设置。", fg=theme.WARN_TEXT)
+            self._note(body, tr("正在进行操作，完成后才能修改设置。"), fg=theme.WARN_TEXT)
 
-        self._section(body, "外观")
+        self._section(body, tr("外观"))
         theme_row = tk.Frame(body, bg=theme.SURFACE)
-        self._label(body, "主题")
+        self._label(body, tr("主题"))
         theme_row.grid(row=self.row, column=1, sticky="w", pady=px(3))
         self.row += 1
         self.theme_buttons = {}
         for name, label in theme.THEMES.items():
-            button = ttk.Button(theme_row, text=label, command=lambda n=name: self._pick_theme(n),
+            button = ttk.Button(theme_row, text=tr(label), command=lambda n=name: self._pick_theme(n),
                                 style="Picked.Tool.TButton" if name == theme.CURRENT else "Tool.TButton")
             button.pack(side="left", padx=px(0, 4))
             self.theme_buttons[name] = button
         if import_dialog is not None:
-            self._note(body, "关闭导入预览后可以切换主题。", column=1)
+            self._note(body, tr("关闭导入预览后可以切换主题。"), column=1)
         if import_dialog is not None or app.busy:
             for button in self.theme_buttons.values():
                 button.state(["disabled"])
+        if hasattr(app, "set_language"):
+            # Language names stay in their own language, so each can be found whichever is shown.
+            languages = {key: (tr(label) if key == "auto" else label) for key, label in i18n.LANGUAGES.items()}
+            self._choice(body, "language", tr("语言"), languages, translate=False)
+            if import_dialog is not None:
+                self.boxes["language"][0].configure(state="disabled")
 
-        self._section(body, "传输")
-        self._choice(body, "lossless_mode", "无损默认规格", LOSSLESS_MODES,
-                     "超过 24 位 / 48 kHz 的音源和 DSD 一律转换；选 CD 品质时，16 位 / 44.1 kHz 以上的无损音源也转成 CD 规格。")
-        self._choice(body, "duplicate_mode", "重复歌曲处理", DUPLICATE_MODES,
-                     "机内已有同一首歌时怎么办。选「每次询问」会在传入前列出来让你逐首决定。")
+        self._section(body, tr("传输"))
+        self._choice(body, "lossless_mode", tr("无损默认规格"), LOSSLESS_MODES,
+                     tr("超过 24 位 / 48 kHz 的音源和 DSD 一律转换；选 CD 品质时，16 位 / 44.1 kHz 以上的无损音源也转成 CD 规格。"))
+        self._choice(body, "duplicate_mode", tr("重复歌曲处理"), DUPLICATE_MODES,
+                     tr("机内已有同一首歌时怎么办。选「每次询问」会在传入前列出来让你逐首决定。"))
         self._temp_row(body)
 
-        self._section(body, "封面与歌词")
-        self._choice(body, "cover_mode", "非正方形封面", COVER_MODES, "对之后传入和补齐的封面生效。")
-        self._choice(body, "cover_region", "在线封面地区", COVER_REGIONS, "在 Apple Music 上搜封面时优先查的商店。")
-        self._choice(body, "lyrics_mode", "歌词处理", LYRICS_MODES,
-                     "配对同名 .lrc / .txt 或读取内嵌歌词后，以这种方式写入 iPod。")
+        self._section(body, tr("封面与歌词"))
+        self._choice(body, "cover_mode", tr("非正方形封面"), COVER_MODES, tr("对之后传入和补齐的封面生效。"))
+        self._choice(body, "cover_region", tr("在线封面地区"), COVER_REGIONS, tr("在 Apple Music 上搜封面时优先查的商店。"))
+        self._choice(body, "lyrics_mode", tr("歌词处理"), LYRICS_MODES,
+                     tr("配对同名 .lrc / .txt 或读取内嵌歌词后，以这种方式写入 iPod。"))
 
-        self._section(body, "视频")
-        self._choice(body, "video_fit", "画面适配", VIDEO_FIT_MODES, "新加入视频的默认画面；每部视频仍可在导入预览里单独调整。")
+        self._section(body, tr("视频"))
+        self._choice(body, "video_fit", tr("画面适配"), VIDEO_FIT_MODES, tr("新加入视频的默认画面；每部视频仍可在导入预览里单独调整。"))
         fonts = {key: label for key, label in self.font_choices}
-        self._choice(body, "subtitle_font", "字幕字体", {**fonts, CUSTOM_FONT: CUSTOM_FONT})
-        self._choice(body, "subtitle_size", "字幕字号", {key: label for key, (label, _) in SUBTITLE_SIZES.items()})
+        self._choice(body, "subtitle_font", tr("字幕字体"), {**fonts, CUSTOM_FONT: CUSTOM_FONT})
+        self._choice(body, "subtitle_size", tr("字幕字号"), {key: label for key, (label, _) in SUBTITLE_SIZES.items()})
 
         buttons = tk.Frame(self, bg=theme.BAR, padx=px(22), pady=px(10))
         buttons.pack(fill="x")
-        ttk.Button(buttons, text="关闭", command=self.close).pack(side="right")
-        tk.Label(buttons, text=f"保存在 {self._settings_place()}", bg=theme.BAR, fg=theme.FAINT,
+        ttk.Button(buttons, text=tr("关闭"), command=self.close).pack(side="right")
+        tk.Label(buttons, text=tr("保存在 {value}", value=self._settings_place()), bg=theme.BAR, fg=theme.FAINT,
                  font=(theme.FONT, 8)).pack(side="left")
         self.refresh()
 
@@ -119,7 +127,9 @@ class SettingsDialog(tk.Toplevel):
             row=self.row, column=column, columnspan=2 - column, sticky="w", pady=self.px(0, 4))
         self.row += 1
 
-    def _choice(self, body, name, label, options, note=None):
+    def _choice(self, body, name, label, options, note=None, *, translate=True):
+        if translate:
+            options = tr_all(options)
         self._label(body, label)
         box = ttk.Combobox(body, state="disabled" if self.app.busy else "readonly", width=28,
                            values=list(options.values()))
@@ -136,7 +146,7 @@ class SettingsDialog(tk.Toplevel):
         self.temp_label = self.temp_note = None
         if not hasattr(self.app, "temp_dir_status"):
             return
-        self._label(body, "临时文件夹")
+        self._label(body, tr("临时文件夹"))
         row = tk.Frame(body, bg=theme.SURFACE)
         row.grid(row=self.row, column=1, sticky="ew", pady=px(3))
         row.columnconfigure(0, weight=1)
@@ -144,9 +154,9 @@ class SettingsDialog(tk.Toplevel):
         self.temp_label = tk.Label(row, bg=theme.SURFACE, fg=theme.NAVY, font=(theme.FONT, 9), anchor="w")
         self.temp_label.grid(row=0, column=0, sticky="ew", padx=px(0, 8))
         state = ["disabled"] if self.app.busy else []
-        self.temp_change = ttk.Button(row, text="更改…", style="Tool.TButton", command=self._pick_temp)
+        self.temp_change = ttk.Button(row, text=tr("更改…"), style="Tool.TButton", command=self._pick_temp)
         self.temp_change.grid(row=0, column=1)
-        self.temp_reset = ttk.Button(row, text="恢复默认", style="Tool.TButton", command=lambda: self._set_temp(""))
+        self.temp_reset = ttk.Button(row, text=tr("恢复默认"), style="Tool.TButton", command=lambda: self._set_temp(""))
         self.temp_reset.grid(row=0, column=2, padx=px(4, 0))
         for button in (self.temp_change, self.temp_reset):
             button.state(state)
@@ -172,9 +182,9 @@ class SettingsDialog(tk.Toplevel):
             # Keep the end of the path: the folder's own name tells it apart, not the drive.
             shown = "…" + shown[max(2, len(shown) // 10):].lstrip("…")
         self.temp_label.configure(text=shown)
-        text = "转换后的歌曲和封面先暂存在这里，传完就删。一次传很多首时，按这里的剩余空间自动分批。"
+        text = tr("转换后的歌曲和封面先暂存在这里，传完就删。一次传很多首时，按这里的剩余空间自动分批。")
         if free is not None:
-            text += f"\n所在磁盘剩余 {space.human(free)}。"
+            text += tr("\n所在磁盘剩余 {value}。", value=space.human(free))
         self.temp_note.configure(text=text)
         warning = "\n".join(line for line in (note, self.temp_error) if line)
         self.temp_warn.configure(text=warning)
@@ -186,7 +196,7 @@ class SettingsDialog(tk.Toplevel):
 
     def _pick_temp(self):
         folder, _, _ = self.app.temp_dir_status()
-        path = filedialog.askdirectory(parent=self, title="选择临时文件夹", initialdir=str(folder), mustexist=True)
+        path = filedialog.askdirectory(parent=self, title=tr("选择临时文件夹"), initialdir=str(folder), mustexist=True)
         if path:
             self._set_temp(path)
 
@@ -198,7 +208,7 @@ class SettingsDialog(tk.Toplevel):
     def _settings_place(self):
         settings = getattr(self.app, "settings", None)
         if not settings:
-            return "本次运行（不写入文件）"
+            return tr("本次运行（不写入文件）")
         try:
             return str(Path(settings).parent).replace(str(Path.home()), "~")
         except (TypeError, ValueError):
@@ -214,7 +224,7 @@ class SettingsDialog(tk.Toplevel):
         for name, (box, options) in self.boxes.items():
             value = self.current(name)
             if name == "subtitle_font":
-                box.set(subtitle_font_label(value))
+                box.set(tr(subtitle_font_label(value)))
             else:
                 box.set(options.get(value, ""))
         for name, button in self.theme_buttons.items():
@@ -225,8 +235,8 @@ class SettingsDialog(tk.Toplevel):
         box, options = self.boxes[name]
         chosen = next((key for key, label in options.items() if label == box.get()), None)
         if name == "subtitle_font" and chosen == CUSTOM_FONT:
-            path = filedialog.askopenfilename(parent=self, title="选择字幕字体文件",
-                                              filetypes=[("字体文件", "*.ttf *.otf *.ttc")])
+            path = filedialog.askopenfilename(parent=self, title=tr("选择字幕字体文件"),
+                                              filetypes=[(tr("字体文件"), "*.ttf *.otf *.ttc")])
             chosen = str(Path(path).resolve()) if path else None
         if chosen is None:
             self.refresh()

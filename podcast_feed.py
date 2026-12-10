@@ -18,6 +18,7 @@ import system
 from progress import counted, percent
 import updates
 from version import __version__
+from i18n import tr
 
 SUBSCRIPTIONS_FILE = system.DATA / "podcasts.json"
 
@@ -162,7 +163,7 @@ def add_subscription(show_or_feed, path=SUBSCRIPTIONS_FILE, *, kind=None):
         kind = existing.kind if existing else getattr(show_or_feed, "kind", None)
         kind = kind if kind in KINDS else default_kind(url)
     entry = PodcastSubscription(
-        title=(show_or_feed.title or "").strip() or (existing.title if existing else "未命名播客"),
+        title=(show_or_feed.title or "").strip() or (existing.title if existing else tr("未命名播客")),
         author=(show_or_feed.author or "").strip() or (existing.author if existing else ""),
         feed_url=url,
         cover_url=(show_or_feed.cover_url or "").strip() or (existing.cover_url if existing else ""),
@@ -187,7 +188,7 @@ def _user_agent():
 def _validate_http_url(url):
     parsed = urlparse((url or "").strip())
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("请输入以 http:// 或 https:// 开头的有效地址。")
+        raise ValueError(tr("请输入以 http:// 或 https:// 开头的有效地址。"))
     return parsed.geturl()
 
 
@@ -197,7 +198,7 @@ def _http_read(url, *, accept="*/*", timeout=REQUEST_TIMEOUT, max_bytes=MAX_FEED
     with urlopen(req, timeout=timeout, context=updates._ssl_context()) as resp:
         data = resp.read(max_bytes + 1)
         if len(data) > max_bytes:
-            raise ValueError("下载内容超过大小限制。")
+            raise ValueError(tr("下载内容超过大小限制。"))
         return data
 
 
@@ -298,8 +299,8 @@ def _librivox_show(book):
     details = [str(book.get(k) or "").strip() for k in ("language", "totaltime")]
     sections = str(book.get("num_sections") or "").strip()
     if sections.isdigit():
-        details.append(f"{sections} 章")
-    return PodcastShow(title=title, author="、".join(a for a in authors if a), feed_url=feed_url, cover_url=cover,
+        details.append(tr("{sections} 章", sections=sections))
+    return PodcastShow(title=title, author=tr("、").join(a for a in authors if a), feed_url=feed_url, cover_url=cover,
                        genre=" · ".join(d for d in details if d), kind="audiobook")
 
 
@@ -354,11 +355,11 @@ def parse_feed_xml(xml_bytes, feed_url="", *, limit=None):
     try:
         root = ET.fromstring(xml_bytes)
     except ET.ParseError as exc:
-        raise ValueError("无法解析该 RSS 播客订阅源，请确认链接是否为有效的 XML。") from exc
+        raise ValueError(tr("无法解析该 RSS 播客订阅源，请确认链接是否为有效的 XML。")) from exc
     channel = root.find("channel")
     if channel is None:
-        raise ValueError("订阅源中缺少 channel 频道信息。")
-    show_title = _clean_html(_child_text(channel, "title")) or "未命名播客"
+        raise ValueError(tr("订阅源中缺少 channel 频道信息。"))
+    show_title = _clean_html(_child_text(channel, "title")) or tr("未命名播客")
     show_author = _clean_html(_child_text(channel, f"{{{ITUNES_NS}}}author", "managingEditor", "author"))
     if is_librivox(feed_url):
         # "Pride and Prejudice by Jane Austen (1775 - 1817)", author "LibriVox": the book and its writer instead.
@@ -385,7 +386,7 @@ def parse_feed_xml(xml_bytes, feed_url="", *, limit=None):
         is_video = mime.startswith("video/") or path_suffix in (".mp4", ".m4v", ".mov")
         if mime and not (mime.startswith("audio/") or mime.startswith("video/") or "octet-stream" in mime):
             continue
-        title = _clean_html(_child_text(item, "title")) or "未命名单集"
+        title = _clean_html(_child_text(item, "title")) or tr("未命名单集")
         pub = _parse_pubdate(_child_text(item, "pubDate"))
         dur = _parse_itunes_duration(_child_text(item, f"{{{ITUNES_NS}}}duration"))
         desc = _clean_html(_child_text(item, f"{{{ITUNES_NS}}}summary", "description"))[:400]
@@ -476,7 +477,7 @@ def download_episode(episode, dest_dir, *, index=1, total=1, report=None, cancel
         header_len = resp.headers.get("Content-Length")
         expected = int(header_len) if header_len and header_len.isdigit() else 0
         if expected > MAX_EPISODE_BYTES:
-            raise ValueError("该期播客文件超过 512 MB 上限。")
+            raise ValueError(tr("该期播客文件超过 512 MB 上限。"))
         written = 0
         last_mark = -1
         with dest.open("wb") as out:
@@ -492,18 +493,18 @@ def download_episode(episode, dest_dir, *, index=1, total=1, report=None, cancel
                 if written > MAX_EPISODE_BYTES:
                     out.close()
                     dest.unlink(missing_ok=True)
-                    raise ValueError("该期播客文件超过 512 MB 上限。")
+                    raise ValueError(tr("该期播客文件超过 512 MB 上限。"))
                 out.write(chunk)
                 if report:
                     if expected:
                         pct = min(100, int(written * 100 / expected))
                         if pct != last_mark and (pct == 100 or pct - last_mark >= 5):
                             last_mark = pct
-                            report(percent(f"下载播客 {index}/{total} · {episode.title} · {pct}%", pct))
+                            report(percent(tr("下载播客 {index}/{total} · {title} · {pct}%", index=index, total=total, title=episode.title, pct=pct), pct))
                     elif written // (1024 * 1024) != last_mark:
                         last_mark = written // (1024 * 1024)
-                        report(counted(f"下载播客 {index}/{total} · {episode.title}（{written / 2**20:.1f} MB）", index, total))
+                        report(counted(tr("下载播客 {index}/{total} · {title}（{value:.1f} MB）", index=index, total=total, title=episode.title, value=written / 2**20), index, total))
     if not written:
         dest.unlink(missing_ok=True)
-        raise ValueError(f"播客音频下载为空：{episode.title}")
+        raise ValueError(tr("播客音频下载为空：{title}", title=episode.title))
     return dest

@@ -9,6 +9,7 @@ import re
 import struct
 
 from iPodDB.library import MediaType
+from i18n import tr
 
 SD = "iPod_Control/iTunes/iTunesSD"
 MAX_SD = 32 * 1024 * 1024
@@ -277,7 +278,7 @@ def build_itunessd(snapshot, version):
         return build_itunessd_v1(snapshot.tracks)
     if version == 2:
         return build_itunessd_v2(snapshot)
-    raise ValueError(f"不支持的 iTunesSD 版本：{version}")
+    raise ValueError(tr("不支持的 iTunesSD 版本：{version}", version=version))
 
 
 def parse_itunessd(data):
@@ -299,7 +300,7 @@ def parse_itunessd(data):
     if version == 2:
         track_header_off = struct.unpack_from("<I", data, 36)[0]
         if track_header_off + 20 > len(data) or data[track_header_off:track_header_off + 4] != b"hths":
-            raise ValueError("iTunesSD 曲目表头无效。")
+            raise ValueError(tr("iTunesSD 曲目表头无效。"))
         count = struct.unpack_from("<I", data, track_header_off + 8)[0]
         paths = []
         for i in range(count):
@@ -314,4 +315,4 @@ def parse_itunessd(data):
             if text:
                 paths.append(text)
         return tuple(paths)
-    raise ValueError("无法识别的 iTunesSD 格式。")
+    raise ValueError(tr("无法识别的 iTunesSD 格式。"))

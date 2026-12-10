@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from i18n import tr
 
 
 def running_bundle(exe=None):
@@ -27,19 +28,18 @@ def running_bundle(exe=None):
 def cannot_replace(bundle):
     """Why the bundle cannot be swapped in place, else None."""
     if bundle is None:
-        return "程序不在 .app 中运行"
+        return tr("程序不在 .app 中运行")
     if "AppTranslocation" in bundle.parts:
-        return "程序被 Gatekeeper 移到了隔离位置"
+        return tr("程序被 Gatekeeper 移到了隔离位置")
     if not os.access(bundle.parent, os.W_OK):
-        return "程序所在文件夹不可写"
+        return tr("程序所在文件夹不可写")
     return None
 
 
 def _run(command):
     p = subprocess.run(command, capture_output=True, text=True, timeout=300)
     if p.returncode:
-        raise OSError(f"{' '.join(map(str, command))} 失败（退出码 {p.returncode}）："
-                      f"{(p.stderr or p.stdout).strip()[-300:]}")
+        raise OSError(tr("{value} 失败（退出码 {returncode}）：{value2}", value=' '.join(map(str, command)), returncode=p.returncode, value2=(p.stderr or p.stdout).strip()[-300:]))
     return p
 
 
@@ -58,12 +58,12 @@ def stage_update(dmg, bundle, version, report=lambda _: None):
     mount.mkdir()
     staged = bundle.parent / ".ClassicDrop-update.app"
     try:
-        report("正在装载更新包…")
+        report(tr("正在装载更新包…"))
         _run(["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen",
               "-mountpoint", str(mount), str(dmg)])
         try:
             shutil.rmtree(staged, ignore_errors=True)
-            report("正在准备新版本…")
+            report(tr("正在准备新版本…"))
             _run(["ditto", str(mount / "ClassicDrop.app"), str(staged)])
         finally:
             detach = subprocess.run(["hdiutil", "detach", str(mount)], capture_output=True)
@@ -72,7 +72,7 @@ def stage_update(dmg, bundle, version, report=lambda _: None):
         _run(["codesign", "--verify", "--deep", "--strict", str(staged)])
         got = bundle_version(staged)
         if got != version.lstrip("v"):
-            raise ValueError(f"更新包版本不匹配：包内为 {got or '未知'}，应为 {version.lstrip('v')}。")
+            raise ValueError(tr("更新包版本不匹配：包内为 {value}，应为 {value2}。", value=got or tr('未知'), value2=version.lstrip('v')))
     except Exception:
         shutil.rmtree(staged, ignore_errors=True)
         raise

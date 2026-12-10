@@ -8,26 +8,12 @@ from PIL import Image, ImageTk
 
 import lyrics as lyr
 import theme
+from i18n import tr, tr_types
 
 
 def help_text(backups_dir):
     return (
-        "适用于 Windows 与 macOS 可读取的非 iOS 纯音频 iPod 家族：iPod classic、iPod video 第 5.5 代与 iPod shuffle 第 4 代"
-        "（已经过真机实际测试）、iPod video（5 代）、iPod 1–4 代、iPod mini（1/2 代）、iPod nano（1–7 代）及 iPod shuffle（1–4 代）。"
-        "其余机型尚未经真机验证，首次使用请先传几首确认。\n\n"
-        "拖入歌曲、CUE 整轨或整个文件夹，在「导入预览」核对歌名、歌手、专辑和封面，也可多选一起修改。"
-        "支持 MP3、M4A、FLAC、WAV、APE、WV、TTA、AIFF、DSF、DFF 以及 CUE 自动分轨。"
-        "超过 24 位或 48 kHz 的音源和 DSF、DFF 统一转为 24 位 / 48 kHz ALAC。点「确认传入 iPod」，或先加入待传。"
-        "在「传入位置」旁点「新建播放列表」，可以把本次传入的歌曲放进新歌单。传输完成后可点左侧「弹出设备」。\n\n"
-        "传歌时会用内嵌图片生成原厂播放界面的封面。以前传入的歌可点「补齐设备封面」。"
-        "同时自动配对同目录同名 .lrc / .txt 歌词或读取内嵌歌词，默认精简清理时间戳后写入 iPod 原厂歌词（支持 Classic、Video、Nano 1–7 代），"
-        "也可点「整理机内歌词…」批量清理老曲库时间戳并修复不显示标志。\n\n"
-        "点「新建播放列表」创建歌单。打开歌单可调序、改名、移出歌曲或删除列表。\n\n"
-        "修改设备名称会更新 iPod 的原厂曲库名称。清空音乐库会清理歌曲和对应音频，保留其他文件。\n\n"
-        "打开索引备份可查看每次改动前的曲库（每台设备自动保留最近 30 份，也可点「清理旧曲库备份…」手动瘦身）。"
-        "恢复中断操作用于传歌、照片写入或替换歌曲时意外断开。"
-        "仅在设备显示只读且已知本机标识时，需要手动填写 GUID。\n\n"
-        f"电脑备份位置\n{backups_dir}\n\n曲库引擎采用 iOpenPod。许可证为 GPL-3.0-or-later。"
+        tr("适用于 Windows 与 macOS 可读取的非 iOS 纯音频 iPod 家族：iPod classic、iPod video 第 5.5 代与 iPod shuffle 第 4 代（已经过真机实际测试）、iPod video（5 代）、iPod 1–4 代、iPod mini（1/2 代）、iPod nano（1–7 代）及 iPod shuffle（1–4 代）。其余机型尚未经真机验证，首次使用请先传几首确认。\n\n拖入歌曲、CUE 整轨或整个文件夹，在「导入预览」核对歌名、歌手、专辑和封面，也可多选一起修改。支持 MP3、M4A、FLAC、WAV、APE、WV、TTA、AIFF、DSF、DFF 以及 CUE 自动分轨。超过 24 位或 48 kHz 的音源和 DSF、DFF 统一转为 24 位 / 48 kHz ALAC。点「确认传入 iPod」，或先加入待传。在「传入位置」旁点「新建播放列表」，可以把本次传入的歌曲放进新歌单。传输完成后可点左侧「弹出设备」。\n\n传歌时会用内嵌图片生成原厂播放界面的封面。以前传入的歌可点「补齐设备封面」。同时自动配对同目录同名 .lrc / .txt 歌词或读取内嵌歌词，默认精简清理时间戳后写入 iPod 原厂歌词（支持 Classic、Video、Nano 1–7 代），也可点「整理机内歌词…」批量清理老曲库时间戳并修复不显示标志。\n\n点「新建播放列表」创建歌单。打开歌单可调序、改名、移出歌曲或删除列表。\n\n修改设备名称会更新 iPod 的原厂曲库名称。清空音乐库会清理歌曲和对应音频，保留其他文件。\n\n打开索引备份可查看每次改动前的曲库（每台设备自动保留最近 30 份，也可点「清理旧曲库备份…」手动瘦身）。恢复中断操作用于传歌、照片写入或替换歌曲时意外断开。仅在设备显示只读且已知本机标识时，需要手动填写 GUID。\n\n电脑备份位置\n{backups_dir}\n\n曲库引擎采用 iOpenPod。许可证为 GPL-3.0-or-later。", backups_dir=backups_dir)
     )
 
 
@@ -88,7 +74,7 @@ def create_text_dialog(parent, px, *, title, height, width=58, intro=None, headi
 def open_edit_track_dialog(parent, px, track, on_save, labels=("歌名", "歌手", "专辑")):
     """Modal editor for one iPod library track's title, artist and album."""
     dialog = tk.Toplevel(parent)
-    dialog.title("编辑 iPod 曲库信息")
+    dialog.title(tr("编辑 iPod 曲库信息"))
     dialog.configure(bg=theme.SURFACE)
     parent.after(60, theme.title_bar, dialog)
     dialog.transient(parent)
@@ -110,7 +96,7 @@ def open_edit_track_dialog(parent, px, track, on_save, labels=("歌名", "歌手
         dialog.destroy()
         on_save(title, artist, album)
 
-    ttk.Button(dialog, text="保存到 iPod", command=save).grid(row=3, column=1, sticky="e", padx=px(15), pady=px(11))
+    ttk.Button(dialog, text=tr("保存到 iPod"), command=save).grid(row=3, column=1, sticky="e", padx=px(15), pady=px(11))
     dialog.bind("<Return>", save)
     dialog.bind("<Escape>", lambda _: dialog.destroy())
     values[0].focus_set()
@@ -120,7 +106,7 @@ def open_lyrics_dialog(parent, px, *, title, initial_text="", source_label="", r
     """Modal lyrics viewer/editor with .lrc/.txt file import and one-click timestamp simplification."""
     dialog = tk.Toplevel(parent)
     dialog.withdraw()
-    dialog.title(f"歌词 · {title}" if title else "查看 / 编辑歌词")
+    dialog.title(tr("歌词 · {title}", title=title) if title else tr("查看 / 编辑歌词"))
     dialog.configure(bg=theme.SURFACE)
     if parent.winfo_viewable():
         dialog.transient(parent)
@@ -133,7 +119,7 @@ def open_lyrics_dialog(parent, px, *, title, initial_text="", source_label="", r
 
     head = tk.Frame(frame, bg=theme.SURFACE)
     head.grid(row=0, sticky="ew")
-    tk.Label(head, text=title or "未命名曲目", bg=theme.SURFACE, fg=theme.NAVY,
+    tk.Label(head, text=title or tr("未命名曲目"), bg=theme.SURFACE, fg=theme.NAVY,
              font=(theme.FONT, 11, "bold"), anchor="w").pack(fill="x")
     status_lbl = tk.Label(head, text="", bg=theme.SURFACE, fg=theme.MUTED,
                           font=(theme.FONT, 9), anchor="w")
@@ -166,33 +152,33 @@ def open_lyrics_dialog(parent, px, *, title, initial_text="", source_label="", r
 
     def refresh_status(_=None):
         val = current_text()
-        src = f"来源：{current_source[0]} · " if current_source[0] else ""
+        src = tr("来源：{value} · ", value=current_source[0]) if current_source[0] else ""
         if not val.strip():
-            status_lbl.configure(text=f"{src}暂无歌词", fg=theme.MUTED)
+            status_lbl.configure(text=tr("{src}暂无歌词", src=src), fg=theme.MUTED)
             clean_btn.configure(state="disabled")
             clear_btn.configure(state="disabled")
             return
         line_count = len([ln for ln in val.splitlines() if ln.strip()])
         if lyr.has_timestamps(val):
             status_lbl.configure(
-                text=f"{src}检测到时间戳（共 {line_count} 行 · iPod 不识别时间轴，建议点「精简时间戳」）",
+                text=tr("{src}检测到时间戳（共 {line_count} 行 · iPod 不识别时间轴，建议点「精简时间戳」）", src=src, line_count=line_count),
                 fg=theme.ALERT,
             )
             clean_btn.configure(state="disabled" if readonly else "normal")
         else:
-            status_lbl.configure(text=f"{src}纯文本歌词（共 {line_count} 行，适配 iPod 显示）", fg=theme.MUTED)
+            status_lbl.configure(text=tr("{src}纯文本歌词（共 {line_count} 行，适配 iPod 显示）", src=src, line_count=line_count), fg=theme.MUTED)
             clean_btn.configure(state="disabled" if readonly else "normal")
         clear_btn.configure(state="disabled" if readonly else "normal")
 
     def import_file():
-        chosen = filedialog.askopenfilename(parent=dialog, title="选择歌词文件（.lrc / .txt）",
-                                            filetypes=lyr.LYRICS_FILETYPES)
+        chosen = filedialog.askopenfilename(parent=dialog, title=tr("选择歌词文件（.lrc / .txt）"),
+                                            filetypes=tr_types(lyr.LYRICS_FILETYPES))
         if not chosen:
             return
         try:
             raw = lyr.read_lyrics_file(chosen)
         except Exception as exc:
-            messagebox.showerror("读取歌词失败", str(exc), parent=dialog)
+            messagebox.showerror(tr("读取歌词失败"), str(exc), parent=dialog)
             return
         current_source[0] = Path(chosen).name
         text_box.delete("1.0", "end")
@@ -210,12 +196,12 @@ def open_lyrics_dialog(parent, px, *, title, initial_text="", source_label="", r
         current_source[0] = ""
         refresh_status()
 
-    import_btn = ttk.Button(bar, text="导入 .lrc / .txt…", command=import_file,
+    import_btn = ttk.Button(bar, text=tr("导入 .lrc / .txt…"), command=import_file,
                             state="disabled" if readonly else "normal")
     import_btn.pack(side="left", padx=px(0, 6))
-    clean_btn = ttk.Button(bar, text="精简清理时间戳", command=do_clean)
+    clean_btn = ttk.Button(bar, text=tr("精简清理时间戳"), command=do_clean)
     clean_btn.pack(side="left", padx=px(0, 6))
-    clear_btn = ttk.Button(bar, text="清空歌词", command=do_clear)
+    clear_btn = ttk.Button(bar, text=tr("清空歌词"), command=do_clear)
     clear_btn.pack(side="left")
 
     foot = tk.Frame(frame, bg=theme.SURFACE)
@@ -230,9 +216,9 @@ def open_lyrics_dialog(parent, px, *, title, initial_text="", source_label="", r
         if on_save is not None:
             on_save(val)
 
-    ttk.Button(foot, text="关闭" if readonly else "取消", command=close).pack(side="right")
+    ttk.Button(foot, text=tr("关闭") if readonly else tr("取消"), command=close).pack(side="right")
     if not readonly:
-        ttk.Button(foot, text="保存歌词", style="Accent.TButton", command=save).pack(side="right", padx=px(0, 6))
+        ttk.Button(foot, text=tr("保存歌词"), style="Accent.TButton", command=save).pack(side="right", padx=px(0, 6))
 
     text_box.bind("<KeyRelease>", refresh_status)
     dialog.bind("<Escape>", lambda _: close())
@@ -261,7 +247,7 @@ def open_support_dialog(parent, px, *, qr_path, on_close):
     """Centered modal dialog inviting voluntary WeChat appreciation with the 3-tier QR code."""
     dialog = tk.Toplevel(parent)
     dialog.withdraw()
-    dialog.title("请我喝一杯")
+    dialog.title(tr("请我喝一杯"))
     dialog.configure(bg=theme.SURFACE)
     dialog.resizable(False, False)
     if parent.winfo_viewable():
@@ -270,11 +256,11 @@ def open_support_dialog(parent, px, *, qr_path, on_close):
     frame = tk.Frame(dialog, bg=theme.SURFACE, padx=px(24), pady=px(20))
     frame.pack(fill="both", expand=True)
 
-    tk.Label(frame, text="请作者喝一杯", bg=theme.SURFACE, fg=theme.NAVY,
+    tk.Label(frame, text=tr("请作者喝一杯"), bg=theme.SURFACE, fg=theme.NAVY,
              font=(theme.FONT, 14, "bold")).pack(anchor="w")
     tk.Label(
         frame,
-        text="ClassicDrop 永久免费开源，无论支持与否功能完全一致。\n如果它帮你重新点亮了手里的 iPod，欢迎请我喝一杯～",
+        text=tr("ClassicDrop 永久免费开源，无论支持与否功能完全一致。\n如果它帮你重新点亮了手里的 iPod，欢迎请我喝一杯～"),
         bg=theme.SURFACE, fg=theme.MUTED, justify="left", anchor="w",
         wraplength=px(360), font=(theme.FONT, 9),
     ).pack(fill="x", pady=px(6, 14))
@@ -287,7 +273,7 @@ def open_support_dialog(parent, px, *, qr_path, on_close):
         border.grid(row=0, column=col, sticky="ew", padx=px(0 if col == 0 else 4, 0 if col == 2 else 4))
         card = tk.Frame(border, bg=theme.BAR, padx=px(10), pady=px(8))
         card.pack(fill="both", expand=True)
-        tk.Label(card, text=name, bg=theme.BAR, fg=theme.MUTED, font=(theme.FONT, 9)).pack()
+        tk.Label(card, text=tr(name), bg=theme.BAR, fg=theme.MUTED, font=(theme.FONT, 9)).pack()
         tk.Label(card, text=price, bg=theme.BAR, fg=theme.NAVY,
                  font=(theme.FONT, 12, "bold")).pack(pady=px(2, 0))
 
@@ -309,20 +295,20 @@ def open_support_dialog(parent, px, *, qr_path, on_close):
         except OSError:
             dialog._qr_photo = None
     if dialog._qr_photo is None:
-        tk.Label(qr_card, text="未找到收款码图片资源", bg="#ffffff", fg="#526378",
+        tk.Label(qr_card, text=tr("未找到收款码图片资源"), bg="#ffffff", fg="#526378",
                  width=22, height=10, font=(theme.FONT, 9)).pack()
 
     hint_row = tk.Frame(frame, bg=theme.SURFACE)
     hint_row.pack(pady=px(0, 14))
     tk.Label(hint_row, text="●", bg=theme.SURFACE, fg="#07C160", font=(theme.FONT, 8)).pack(side="left", padx=px(0, 4))
-    tk.Label(hint_row, text="微信「扫一扫」，扫码后可直接选择中杯 / 大杯 / 超大杯",
+    tk.Label(hint_row, text=tr("微信「扫一扫」，扫码后可直接选择中杯 / 大杯 / 超大杯"),
              bg=theme.SURFACE, fg=theme.MUTED, font=(theme.FONT, 9)).pack(side="left")
 
     foot = tk.Frame(frame, bg=theme.SURFACE)
     foot.pack(fill="x")
-    tk.Label(foot, text="感谢每一位热爱 iPod 的朋友", bg=theme.SURFACE, fg=theme.FAINT,
+    tk.Label(foot, text=tr("感谢每一位热爱 iPod 的朋友"), bg=theme.SURFACE, fg=theme.FAINT,
              font=(theme.FONT, 9)).pack(side="left")
-    ttk.Button(foot, text="关闭", command=on_close).pack(side="right")
+    ttk.Button(foot, text=tr("关闭"), command=on_close).pack(side="right")
 
     def _cleanup(event):
         if event.widget is dialog:

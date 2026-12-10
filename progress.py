@@ -6,6 +6,8 @@ Progress is still a str, so every caller that only shows or compares the text ke
 reads the numbers from its attributes instead.
 """
 
+from i18n import tr
+
 
 class Cancelled(Exception):
     """The user stopped the work at a point where nothing had been committed to the device."""
@@ -14,7 +16,7 @@ class Cancelled(Exception):
 def check(cancelled):
     """Raise Cancelled when the cancelled callable (or None) says so."""
     if cancelled is not None and cancelled():
-        raise Cancelled("已取消。")
+        raise Cancelled(tr("已取消。"))
 
 
 class Progress(str):
@@ -77,8 +79,11 @@ BATCH_PREFIX = "第 {part}/{parts} 批 · "
 
 def in_batch(line, part, parts, *, first=False):
     """line of batch part out of parts, with the batch in front; first lines make the work cancellable again."""
-    text = BATCH_PREFIX.format(part=part, parts=parts) + str(line)
-    return Progress(text, step=getattr(line, "step", None), total=getattr(line, "total", None),
+    text = tr(BATCH_PREFIX, part=part, parts=parts) + str(line)
+    made = Progress(text, step=getattr(line, "step", None), total=getattr(line, "total", None),
                     fraction=getattr(line, "fraction", None), done_bytes=getattr(line, "done_bytes", None),
                     total_bytes=getattr(line, "total_bytes", None),
                     committing=getattr(line, "committing", False), cancellable=first)
+    made.batch = (part, parts)  # the window tells the steps of one batch from the next by these
+    made.inner = str(line)
+    return made
