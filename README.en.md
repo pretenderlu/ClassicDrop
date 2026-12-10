@@ -1,4 +1,4 @@
-# ClassicDrop 2.3.0
+# ClassicDrop 2.4.0
 
 [中文说明](README.md)
 
@@ -8,7 +8,7 @@ The interface is in English or Simplified Chinese. By default it follows the sys
 
 ## Install and update
 
-Download `ClassicDropSetup-v2.3.0.exe` from [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) (or the mainland China mirror, [CNB releases](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)) and run it. The installer follows the Windows language (English or Chinese). The app is installed to `%LOCALAPPDATA%\Programs\ClassicDrop`, and neither installing nor uninstalling needs administrator rights. `ClassicDrop-Windows-x64.zip` on the same page is the portable version: unzip it and run ClassicDrop.exe.
+Download `ClassicDropSetup-v2.4.0.exe` from [GitHub Releases](https://github.com/pretenderlu/ClassicDrop/releases) (or the mainland China mirror, [CNB releases](https://cnb.cool/pretenderlu/ClassicDrop/-/releases)) and run it. The installer follows the Windows language (English or Chinese). The app is installed to `%LOCALAPPDATA%\Programs\ClassicDrop`, and neither installing nor uninstalling needs administrator rights. `ClassicDrop-Windows-x64.zip` on the same page is the portable version: unzip it and run ClassicDrop.exe.
 
 On start the app checks for the latest release (GitHub first, the CNB mirror when GitHub can't be reached). The bottom right corner of the window has "Buy Me a Coffee" (an optional tip QR code), a GitHub link, "Feedback" and the version number. "Feedback" opens a small window listing diagnostics (app version, Windows version, iPod model, the last error and recent log lines) for you to review, then copies them to the clipboard and opens a new GitHub issue. Logs are kept in `%LOCALAPPDATA%\ClassicDrop\Logs`, at most 3 files of 1 MB each, rotated automatically. Logs contain song file names; device serial numbers, FireWire GUIDs and device names are never written: they are replaced with a placeholder before anything is logged, and your user folder shows as `~`.
 
