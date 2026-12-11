@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from mutagen import MutagenError
 from mutagen.aiff import AIFF
-from mutagen.id3 import APIC, ID3, TALB, TCON, TIT2, TPE1
+from mutagen.id3 import APIC, ID3, TALB, TCON, TIT2, TPE1, TRCK
 from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover
 from mutagen.wave import WAVE
@@ -29,6 +29,19 @@ from video_convert import (DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, DEFAULT
 from i18n import tr
 
 FIELDS = ("title", "artist", "album")
+
+
+def parse_track_text(text):
+    """(number, total) from what a user types as a track number: "", "3" or "3/12"; None when it is neither."""
+    found = re.fullmatch(r"\s*(?:(\d{1,4})\s*(?:/\s*(\d{1,4}))?)?\s*", text)
+    if found is None or (found[2] and not found[1]):
+        return None
+    return int(found[1] or 0), int(found[2] or 0)
+
+
+def track_text(number, total):
+    """The way a track number is shown and written in tags: "3", "3/12", or "" for none."""
+    return (f"{number}/{total}" if total else str(number)) if number else (f"0/{total}" if total else "")
 # Offered in the import preview's 音乐类型 box; anything else can be typed. Written as the file's genre tag,
 # which the iPod lists under 音乐 → 风格.
 COMMON_GENRES = ("流行", "摇滚", "民谣", "爵士", "古典", "电子", "说唱", "节奏布鲁斯", "布鲁斯", "乡村", "金属",
@@ -248,6 +261,13 @@ class ImportSong:
     lyrics_edited: bool = False
     genre: str = ""
     original_genre: str = ""
+    track_number: int = 0
+    total_tracks: int = 0
+    original_track: tuple = (0, 0)
+
+    @property
+    def track_changed(self):
+        return not self.is_video and (self.track_number, self.total_tracks) != tuple(self.original_track)
 
     @property
     def is_video(self):
@@ -309,7 +329,8 @@ class ImportSong:
         return not self.is_video and self.genre.strip() != self.original_genre
 
     def needs_copy_for(self, lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True):
-        return (self.cue is not None or bool(self.text_changes) or self.genre_changed or self.cover != self.original_cover
+        return (self.cue is not None or bool(self.text_changes) or self.genre_changed or self.track_changed
+                or self.cover != self.original_cover
                 or self.lyrics_need_write(lyrics_mode, supports_lyrics))
 
     @property
@@ -327,6 +348,8 @@ class ImportSong:
         changes = dict(zip(FIELDS, (self.title, self.artist, self.album))) if converted else self.text_changes
         if not self.is_video and (self.genre_changed or (converted and self.genre.strip())):
             changes = {**changes, "genre": self.genre.strip()}
+        if self.track_changed:
+            changes = {**changes, "tracknumber": (self.track_number, self.total_tracks)}
         change_cover = self.cover != self.original_cover or (converted and self.cover is not None)
         cover_data, mime = self.cover.for_tag() if change_cover and self.cover else (None, "")
         write_lyrics = (supports_lyrics and not self.is_video and supports_embedded_lyrics(dest)
@@ -336,10 +359,12 @@ class ImportSong:
             audio = MP4(dest)
             if audio.tags is None:
                 audio.add_tags()
-            keys = {"title": "©nam", "artist": "©ART", "album": "©alb", "genre": "©gen"}
+            keys = {"title": "©nam", "artist": "©ART", "album": "©alb", "genre": "©gen", "tracknumber": "trkn"}
             dirty = False
             for key, value in changes.items():
                 atom = keys[key]
+                if key == "tracknumber":
+                    value = value if any(value) else ""
                 if (audio.get(atom) or [""])[0] == value:
                     continue
                 if value:
@@ -370,7 +395,9 @@ class ImportSong:
                 frame = audio.tags[TAG_KEYS[key]]
                 frame.encoding, frame.text = 3, text
             for key, value in changes.items():
-                frame = {"title": TIT2, "artist": TPE1, "album": TALB, "genre": TCON}[key]
+                frame = {"title": TIT2, "artist": TPE1, "album": TALB, "genre": TCON, "tracknumber": TRCK}[key]
+                if key == "tracknumber":
+                    value = track_text(*value)
                 audio.tags.delall(frame.__name__)
                 if value:
                     audio.tags.add(frame(encoding=3, text=[value]))
@@ -384,7 +411,8 @@ class ImportSong:
             else:
                 audio.save()
             if dest.suffix.lower() == ".wav" and changes:
-                riff_tags(dest, changes)
+                riff_tags(dest, {key: track_text(*value) if key == "tracknumber" else value
+                                 for key, value in changes.items()})
 
 
 def _find_cover(path, embedded, album_folder, folder_covers):
@@ -427,6 +455,16 @@ def _song_choices(path, audio, *, for_cue=False):
 DRM_AUDIO_MESSAGE = "不支持受 Apple DRM 保护的 .m4p 文件，请使用无 DRM 的音频文件"
 
 
+def _track_numbers(tags):
+    """(number, total) as the iPod library would get them from the file's tags."""
+    found = parse_track_text(tag_text(tags, "tracknumber")) or (0, 0)
+    if found[0] and not found[1]:
+        total = tag_text(tags, "tracktotal") or tag_text(tags, "totaltracks")
+        if total.isdecimal() and len(total) <= 4:
+            found = (found[0], int(total))
+    return found
+
+
 def _read_song(path, folder_covers, *, default_kind="music", folder_lyrics=None):
     stamp = _stamp(path)
     audio = source_audio(path)
@@ -457,11 +495,13 @@ def _read_song(path, folder_covers, *, default_kind="music", folder_lyrics=None)
     else:
         lyr_text, lyr_src = "", ""
     genre = tag_text(tags, "genre")
+    number = _track_numbers(tags)
     return ImportSong(path, stamp, shown[0] or path.stem, shown[1] or tag_text(tags, "albumartist") or artist,
                       shown[2] or album, cover, choices[0], choices, original, embedded,
                       media_kind=kind, release_date=release_date,
                       lyrics=lyr_text, original_lyrics=emb_lyrics, lyrics_source=lyr_src,
-                      genre=genre, original_genre=tag_text(stored, "genre"))
+                      genre=genre, original_genre=tag_text(stored, "genre"),
+                      track_number=number[0], total_tracks=number[1], original_track=number)
 
 
 def _read_video(path, folder_covers, *, default_kind="movie", video_profile=None):
@@ -534,7 +574,9 @@ def _read_cue(cue_path, known, folder_covers, *, default_kind="music", folder_ly
             songs.append(ImportSong(audio_path, stamp, title, artist, album, cover, choices[0], choices,
                                     original, embedded, cue=item, media_kind=cue_kind, release_date=cue_release,
                                     lyrics=sidecar_lyrics, original_lyrics="", lyrics_source=sidecar_name,
-                                    genre=genre, original_genre=genre))
+                                    genre=genre, original_genre=genre, track_number=item.track_number,
+                                    total_tracks=item.total_tracks,
+                                    original_track=(item.track_number, item.total_tracks)))
         consumed.add(audio_path)
     return songs, consumed
 

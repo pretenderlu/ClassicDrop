@@ -438,6 +438,97 @@ class WindowsUITests(unittest.TestCase):
             self.assertEqual(genres, ["City Pop", "流行"])
             self.assertNotIn("\xa9gen", MP4(first).tags or {})  # the PC original is untouched
 
+    def test_track_number_is_read_edited_in_the_preview_and_in_the_ipod_library(self):
+        from mutagen.id3 import ID3, TRCK
+        from mutagen.mp4 import MP4
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            device = mock_device(site / "IPC3")
+            window = self.make_window()
+            ui = app.App(window)
+            window.geometry("1000x700+28000+28000")
+            window.update()
+            mp3, m4a = site / "a.mp3", site / "b.m4a"
+            mp3.write_bytes((FIXTURES / "tone.mp3").read_bytes())
+            tags = ID3(mp3)
+            tags.add(TRCK(encoding=3, text=["2/9"]))
+            tags.save(mp3)
+            m4a.write_bytes((FIXTURES / "aac.m4a").read_bytes())
+            originals = {path: path.read_bytes() for path in (mp3, m4a)}
+            seen = {}
+
+            def interact(d):
+                d.tree.selection_set(str(mp3))
+                window.update()
+                self.assertTrue(d.track_entry.winfo_manager())
+                seen["read"] = d.track_value.get()  # from the file's TRCK
+                d.track_value.set("5 / 12")
+                d.tree.selection_set(str(m4a))
+                window.update()
+                seen["none"] = d.track_value.get()
+                d.track_value.set("3")
+                d.tree.selection_set((str(mp3), str(m4a)))
+                window.update()
+                seen["two"] = (d.track_value.get(), str(d.track_entry.cget("state")))  # one number per song
+                d.tree.selection_set(str(mp3))
+                window.update()
+                seen["kept"] = d.track_value.get()
+                d.queue_button.invoke()
+
+            def settle():
+                for _ in range(2):
+                    deadline = time.monotonic() + 20
+                    while ui.busy and time.monotonic() < deadline:
+                        window.update()
+
+            with patch.object(app, "BACKUPS", site / "backup"), patch.object(app.messagebox, "showerror") as error:
+                ui.load(device.root)
+                settle()
+                self.review(window, lambda: ui.add_files([mp3, m4a]), interact)
+                self.assertEqual(seen, {"read": "2/9", "none": "", "two": ("", "disabled"), "kept": "5/12"})
+                ui.send_button.invoke()
+                settle()
+                error.assert_not_called()
+                by_kind = {Path(t.metadata.location).suffix.lower(): t for t in ui.device.library.snapshot.tracks}
+                self.assertEqual({k: (t.track_number, t.metadata.total_tracks) for k, t in by_kind.items()},
+                                 {".mp3": (5, 12), ".m4a": (3, 0)})
+                root = ui.device.root
+                self.assertEqual(ID3(root / by_kind[".mp3"].metadata.location)["TRCK"].text, ["5/12"])
+                self.assertEqual(MP4(root / by_kind[".m4a"].metadata.location)["trkn"], [(3, 0)])
+                self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+                # 编辑歌曲信息 on the iPod shows and changes it too.
+                def edit(text):
+                    row = next(i for i, item in ui.rows.items() if item[0].track_id == by_kind[".mp3"].track_id)
+                    ui.tree.selection_set(row)
+                    ui.edit_tags()
+                    dialog = next(w for w in window.winfo_children() if w.winfo_class() == "Toplevel")
+                    entries, buttons = [], []
+                    def walk(widget):
+                        for child in widget.winfo_children():
+                            (entries if isinstance(child, ttk.Entry) else buttons if isinstance(child, ttk.Button)
+                             else []).append(child)
+                            walk(child)
+                    walk(dialog)
+                    number = entries[3]
+                    seen["shown"] = number.get()
+                    number.delete(0, "end")
+                    number.insert(0, text)
+                    buttons[0].invoke()
+                    return dialog
+
+                ui.view, ui.browse = "library", "all"
+                ui.render()
+                dialog = edit("x")
+                self.assertTrue(dialog.winfo_exists())  # not saved: asks for a number
+                self.assertEqual(seen["shown"], "5/12")
+                dialog.destroy()
+                edit("7/10")
+                settle()
+                error.assert_not_called()
+                track = next(t for t in ui.device.library.snapshot.tracks if t.track_id == by_kind[".mp3"].track_id)
+                self.assertEqual((track.track_number, track.metadata.total_tracks), (7, 10))
+
     def test_format_prompt_queue_playlist_controls_and_library_files(self):
         with TemporaryDirectory() as tmp:
             site = Path(tmp).resolve()

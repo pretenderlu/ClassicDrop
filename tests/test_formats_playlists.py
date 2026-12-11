@@ -176,6 +176,22 @@ class FormatsAndPlaylists(unittest.TestCase):
         self.assertEqual(ID3(self.root / tracks["Größe"].metadata.location)["TPE1"].text, ["Mötley Crüe"])
         self.assertEqual({path: path.read_bytes() for path in originals}, originals)  # the user's files are untouched
 
+    def test_track_number_set_in_the_preview_reaches_converted_files_and_the_library(self):
+        wav = self.site / "整轨.wav"
+        write_wave(wav)
+        flac = wav.with_suffix(".flac")
+        ffmpeg("-i", wav, "-metadata", "title=第一首", "-metadata", "track=1", flac)
+        (song,), errors = scan_inputs([flac], {}, lambda _: None, lambda: False)
+        self.assertEqual((errors, song.track_number, song.total_tracks, song.track_changed), ([], 1, 0, False))
+        for mode, number in (("alac", (4, 8)), ("aac", (0, 0))):
+            edited = replace(song, track_number=number[0], total_tracks=number[1], mode=mode)
+            self.assertTrue(edited.track_changed)
+            self.send([flac], formats={flac: mode}, reviewed={flac: edited}, allow_duplicate_files=frozenset({flac}))
+            track = self.device.library.snapshot.tracks[-1]
+            self.assertEqual((track.track_number, track.metadata.total_tracks), number)
+            tags = EasyMP4(self.root / track.metadata.location)
+            self.assertEqual(tags.get("tracknumber"), ["4/8"] if number[0] else None)
+
     def test_missing_artist_dated_album_and_explicit_artist_priority(self):
         album = self.site / "李荣浩" / "2013-模特" / "2013-模特"
         album.mkdir(parents=True)

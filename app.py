@@ -2560,9 +2560,12 @@ class App(RatingMixin):
                 self._save(replace(snap, tracks=edited), tr("已更新 {n} 首歌曲的曲库歌手。", n=len(ids)))
             return
         track = tracks[0]
-        def save(title, artist, album):
+        def save(title, artist, album, number=None):
             snapshot = self.device.library.snapshot
             changed = replace(track, title=title, artist=artist, album=album)
+            if number is not None:
+                changed = replace(changed, track_number=number[0],
+                                  metadata=replace(changed.metadata, total_tracks=number[1]))
             desired = replace(snapshot, tracks=tuple(changed if t.track_id == track.track_id else t for t in snapshot.tracks))
             kind_done = (tr("视频信息") if is_video(track)
                          else tr("有声书信息") if is_audiobook(track)
@@ -2572,7 +2575,10 @@ class App(RatingMixin):
                        else (tr("章节标题"), tr("作者"), tr("书名")) if is_audiobook(track)
                        else (tr("单集标题"), tr("主播"), tr("播客节目")) if is_podcast(track)
                        else (tr("歌名"), tr("歌手"), tr("专辑")))
-        dialogs.open_edit_track_dialog(self.window, self.px, track, save, labels=edit_labels)
+        # Music and audiobooks are listed by track number within an album or book; videos and podcasts are not.
+        number_label = (None if is_video(track) or is_podcast(track)
+                        else tr("章节序号") if is_audiobook(track) else tr("音轨号"))
+        dialogs.open_edit_track_dialog(self.window, self.px, track, save, labels=edit_labels, number_label=number_label)
 
     def reclassify_selected(self, target_kind):
         self._flush_ratings(lambda: self._reclassify_selected(target_kind))

@@ -71,8 +71,13 @@ def create_text_dialog(parent, px, *, title, height, width=58, intro=None, headi
     return dialog, text_box, state_label, buttons
 
 
-def open_edit_track_dialog(parent, px, track, on_save, labels=("歌名", "歌手", "专辑")):
-    """Modal editor for one iPod library track's title, artist and album."""
+def open_edit_track_dialog(parent, px, track, on_save, labels=("歌名", "歌手", "专辑"), number_label=None):
+    """Modal editor for one iPod library track's title, artist and album.
+
+    With number_label the track number ("3", or "3/12" with the album's track count) can be edited too, and
+    on_save gets (number, total) as a fourth argument.
+    """
+    from music_import import parse_track_text, track_text
     dialog = tk.Toplevel(parent)
     dialog.title(tr("编辑 iPod 曲库信息"))
     dialog.configure(bg=theme.SURFACE)
@@ -87,19 +92,36 @@ def open_edit_track_dialog(parent, px, track, on_save, labels=("歌名", "歌手
         field.insert(0, value)
         field.grid(row=i, column=1, padx=px(0, 15), pady=px(8))
         values.append(field)
+    number = hint = None
+    if number_label:
+        ttk.Label(dialog, text=number_label).grid(row=3, column=0, padx=px(15), pady=px(8))
+        row = ttk.Frame(dialog)
+        row.grid(row=3, column=1, sticky="w", padx=px(0, 15), pady=px(8))
+        number = ttk.Entry(row, width=9)
+        number.insert(0, track_text(track.track_number, track.metadata.total_tracks))
+        number.pack(side="left")
+        hint = ttk.Label(row, text=tr("如 3，或 3/12（第 3 轨，共 12 轨）"), foreground=theme.MUTED)
+        hint.pack(side="left", padx=px(8, 0))
 
     def save(*_):
         title, artist, album = (v.get().strip() for v in values)
         if not title:
             values[0].focus_set()
             return
+        found = parse_track_text(number.get()) if number is not None else None
+        if number is not None and found is None:
+            hint.configure(text=tr("请填数字，如 3 或 3/12"), foreground=theme.ALERT)
+            number.focus_set()
+            number.selection_range(0, "end")
+            return
         dialog.destroy()
-        on_save(title, artist, album)
+        on_save(title, artist, album, found) if number is not None else on_save(title, artist, album)
 
-    ttk.Button(dialog, text=tr("保存到 iPod"), command=save).grid(row=3, column=1, sticky="e", padx=px(15), pady=px(11))
+    ttk.Button(dialog, text=tr("保存到 iPod"), command=save).grid(row=4, column=1, sticky="e", padx=px(15), pady=px(11))
     dialog.bind("<Return>", save)
     dialog.bind("<Escape>", lambda _: dialog.destroy())
     values[0].focus_set()
+    return dialog
 
 
 def open_lyrics_dialog(parent, px, *, title, initial_text="", source_label="", readonly=False, on_save=None):

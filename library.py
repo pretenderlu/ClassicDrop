@@ -932,6 +932,8 @@ def audio_track(source, track_id, destination, size, *, allow_alac=True, song=No
         raise ValueError(tr("文件大小或时长超过 iPod 单曲上限。"))
     tags = source_tags(audio)
     number, total = _numbers(tag_text(tags, "tracknumber"))
+    if getattr(song, "track_changed", False):  # set in the import preview
+        number, total = song.track_number, song.total_tracks
     disc, discs = _numbers(tag_text(tags, "discnumber"))
     year = re.match(r"\d{4}", tag_text(tags, "date"))
     now = int(time.time())

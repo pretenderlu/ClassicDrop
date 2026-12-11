@@ -505,6 +505,10 @@ def _metadata(source, audio, destination, *, song=None, cue=None,
         for key, value in cue_fields.items():
             if value:
                 tags[key] = [value]
+    if getattr(song, "track_changed", False):  # set in the import preview
+        number, total = song.track_number, song.total_tracks
+        tags.pop("tracktotal", None), tags.pop("totaltracks", None)
+        tags["tracknumber"] = [f"{number}/{total}"] if number or total else []
     result = MP4(destination)
     if result.tags is None:
         result.add_tags()
@@ -531,6 +535,8 @@ def _metadata(source, audio, destination, *, song=None, cue=None,
                 result[atom] = [value]
             else:
                 result.tags.pop(atom, None)
+        if getattr(song, "track_changed", False) and not (song.track_number or song.total_tracks):
+            result.tags.pop("trkn", None)  # cleared in the import preview
         if song.cover is None:
             result.tags.pop("covr", None)
         else:
