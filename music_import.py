@@ -20,7 +20,8 @@ from lyrics import (DEFAULT_LYRICS_MODE, find_sidecar_lyrics, mp3_needs_v23_lyri
                     read_embedded_lyrics, resolve_lyrics, supports_embedded_lyrics, write_embedded_lyrics)
 import system
 from audio_convert import (ASK_FORMAT, GENERIC_FOLDERS, READERS, _ape_pictures, exceeds_cd_alac, is_native_playable,
-                           lossless_profile, needs_48k_alac, riff_tags, source_audio, source_tags, tag_text)
+                           lossless_profile, needs_48k_alac, repaired_id3, riff_tags, source_audio, source_tags,
+                           tag_text, TAG_KEYS)
 from video_convert import (DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, DEFAULT_VIDEO_FRAMING,
                            VIDEO_EXTENSIONS, PreconvertedVideo, VideoFraming, extract_video_frame,
                            find_sidecar_subtitle, is_native_ipod_video, is_video_file, probe_video,
@@ -365,6 +366,9 @@ class ImportSong:
             audio = (WAVE if dest.suffix.lower() == ".wav" else MP3)(dest)
             if audio.tags is None:
                 audio.add_tags()
+            for key, text in repaired_id3(audio.tags).items():  # the rest of an old GBK tag, e.g. album artist
+                frame = audio.tags[TAG_KEYS[key]]
+                frame.encoding, frame.text = 3, text
             for key, value in changes.items():
                 frame = {"title": TIT2, "artist": TPE1, "album": TALB, "genre": TCON}[key]
                 audio.tags.delall(frame.__name__)
@@ -429,7 +433,10 @@ def _read_song(path, folder_covers, *, default_kind="music", folder_lyrics=None)
     if (getattr(audio.info, "codec", "") or "").lower().startswith("drm"):
         raise ValueError(tr(DRM_AUDIO_MESSAGE))
     tags = source_tags(audio)
-    original = tuple(tag_text(tags, k) for k in FIELDS)
+    # original_* hold the text as stored, so fields decoded from a GBK tag count as changed and the copy gets UTF-8.
+    stored = source_tags(audio, repair=False)
+    shown = tuple(tag_text(tags, k) for k in FIELDS)
+    original = tuple(tag_text(stored, k) for k in FIELDS)
     folder, artist, album = _folder_tags(path)
     embedded = _embedded(path, audio, stamp)
     cover = _find_cover(path, embedded, folder, folder_covers)
@@ -450,11 +457,11 @@ def _read_song(path, folder_covers, *, default_kind="music", folder_lyrics=None)
     else:
         lyr_text, lyr_src = "", ""
     genre = tag_text(tags, "genre")
-    return ImportSong(path, stamp, original[0] or path.stem, original[1] or tag_text(tags, "albumartist") or artist,
-                      original[2] or album, cover, choices[0], choices, original, embedded,
+    return ImportSong(path, stamp, shown[0] or path.stem, shown[1] or tag_text(tags, "albumartist") or artist,
+                      shown[2] or album, cover, choices[0], choices, original, embedded,
                       media_kind=kind, release_date=release_date,
                       lyrics=lyr_text, original_lyrics=emb_lyrics, lyrics_source=lyr_src,
-                      genre=genre, original_genre=genre)
+                      genre=genre, original_genre=tag_text(stored, "genre"))
 
 
 def _read_video(path, folder_covers, *, default_kind="movie", video_profile=None):

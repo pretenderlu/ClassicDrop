@@ -335,7 +335,83 @@ def riff_tags(path, changes=None):
     return result
 
 
-def source_tags(audio):
+def _gbk_evidence(raw):
+    """(pairs whose second byte is non-ASCII, pairs with an ASCII second byte, any pair touching 0x80-0xBF)."""
+    high = ascii_trail = 0
+    symbol = False
+    i = 0
+    while i < len(raw):
+        lead = raw[i]
+        if lead < 0x80:
+            i += 1
+            continue
+        trail = raw[i + 1]
+        if trail >= 0x80:
+            high += 1
+        else:
+            ascii_trail += 1
+        symbol = symbol or lead < 0xC0 or 0x80 <= trail < 0xC0
+        i += 2
+    return high, ascii_trail, symbol
+
+
+def misread_codec(values):
+    """The codec Latin-1 tag text really is in ("utf-8" or "gbk"), or None when it reads as real Latin-1.
+
+    Old Chinese taggers and ID3v1 store GBK bytes in frames marked Latin-1, so 七里香 shows as "ÆßÀïÏã".
+    Western names stay as they are: in "Mötley Crüe" each accented letter is one byte followed by ASCII,
+    while GBK characters are byte pairs that are mostly both above 0x7F, and Latin-1 has few symbols (0x80-0xBF)
+    next to letters. All the file's fields are judged together so one short field is not decided alone.
+    """
+    try:
+        raws = [str(v).encode("latin1") for v in values]
+    except UnicodeEncodeError:
+        return None
+    raws = [raw for raw in raws if any(b >= 0x80 for b in raw)]
+    if not raws:
+        return None
+    try:
+        for raw in raws:
+            raw.decode("utf-8")
+        return "utf-8"
+    except UnicodeDecodeError:
+        pass
+    try:
+        for raw in raws:
+            raw.decode("gbk")
+    except UnicodeDecodeError:
+        return None
+    high = ascii_trail = 0
+    symbol = False
+    for raw in raws:
+        h, a, s = _gbk_evidence(raw)
+        high, ascii_trail, symbol = high + h, ascii_trail + a, symbol or s
+    return "gbk" if high > ascii_trail and (high >= 2 or symbol) else None
+
+
+def repaired_id3(id3):
+    """{key: [text]} for the ID3 text frames marked Latin-1 whose bytes are really UTF-8 or GBK."""
+    frames = {}
+    for key, frame_id in TAG_KEYS.items():
+        frame = id3.get(frame_id) if hasattr(id3, "get") else None
+        if frame is not None and getattr(frame, "encoding", None) == 0:
+            frames[key] = frame
+    codec = misread_codec([v for frame in frames.values() for v in frame.text])
+    if codec is None:
+        return {}
+    result = {}
+    for key, frame in frames.items():
+        try:
+            fixed = [str(v).encode("latin1").decode(codec) for v in frame.text]
+        except UnicodeError:
+            continue
+        if fixed != [str(v) for v in frame.text]:
+            result[key] = fixed
+    return result
+
+
+def source_tags(audio, *, repair=True):
+    """Tags as {key: [text]}; with repair, GBK or UTF-8 text in Latin-1 ID3 frames is decoded properly."""
     tags = audio.tags or {}
     if isinstance(audio, (MonkeysAudio, WavPack)):
         lowered = {k.lower(): v for k, v in tags.items()}
@@ -350,12 +426,18 @@ def source_tags(audio):
                     result[key] = values
                     break
         return result
+    id3 = getattr(tags, "_EasyID3__id3", None)  # EasyMP3 keeps the frames, with their encodings, here
+    if id3 is not None:
+        fixed = repaired_id3(id3) if repair else {}
+        return {**{key: list(values) for key, values in tags.items()}, **fixed} if fixed else tags
     if not isinstance(audio, (WAVE, DSF, DSDIFF, TrueAudio, AIFF)):
         return tags
     result = (riff_tags(audio.filename) if isinstance(audio, WAVE)
               else dff_comments(audio.filename) if isinstance(audio, DSDIFF) else {})
     result.update({key: [str(v) for v in tags[frame].text] for key, frame in TAG_KEYS.items()
                    if frame in tags and any(str(v).strip() for v in tags[frame].text)})
+    if repair and tags:
+        result.update(repaired_id3(tags))
     return result
 
 

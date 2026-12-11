@@ -126,6 +126,56 @@ class FormatsAndPlaylists(unittest.TestCase):
             self.assertEqual(tags["artist"], ["李荣浩"])
         self.assertEqual(fingerprint(flac), original)
 
+    def test_mp3_gbk_in_latin1_id3_frames_and_id3v1_is_decoded_but_western_names_are_kept(self):
+        from mutagen.id3 import ID3, TALB, TCON, TIT2, TPE1, TPE2, delete as delete_id3
+
+        def misread(text):  # what an old Chinese tagger leaves: GBK bytes in a frame marked Latin-1
+            return text.encode("gbk").decode("latin1")
+
+        v2 = self.site / "v2.mp3"
+        v2.write_bytes((FIXTURES / "tone.mp3").read_bytes())
+        delete_id3(v2)
+        tags = ID3()
+        for frame, text in ((TIT2, "七里香"), (TPE1, "周杰伦"), (TALB, "七里香"), (TPE2, "周杰伦"), (TCON, "流行")):
+            tags.add(frame(encoding=0, text=[misread(text)]))
+        tags.save(v2, v1=0)
+        v1 = self.site / "v1.mp3"
+        v1.write_bytes((FIXTURES / "tone.mp3").read_bytes())
+        delete_id3(v1)
+        field = lambda text, size=30: text.encode("gbk").ljust(size, b"\0")
+        with v1.open("ab") as stream:  # ID3v1 only: the tag has no encoding at all
+            stream.write(b"TAG" + field("平野綾") + field("ハレ晴レユカイ") + field("涼宮ハルヒ") + b"2006" + field("") + b"\xff")
+        western = self.site / "western.mp3"
+        western.write_bytes((FIXTURES / "tone.mp3").read_bytes())
+        delete_id3(western)
+        tags = ID3()
+        for frame, text in ((TIT2, "Größe"), (TPE1, "Mötley Crüe"), (TALB, "Björk")):
+            tags.add(frame(encoding=0, text=[text]))
+        tags.save(western, v1=0)
+        originals = {path: path.read_bytes() for path in (v2, v1, western)}
+
+        songs, errors = scan_inputs([v2, v1, western], {}, lambda _: None, lambda: False)
+        self.assertEqual(errors, [])
+        by_path = {song.path: song for song in songs}
+        self.assertEqual([(s.title, s.artist, s.album) for s in (by_path[v2], by_path[v1], by_path[western])],
+                         [("七里香", "周杰伦", "七里香"), ("平野綾", "ハレ晴レユカイ", "涼宮ハルヒ"),
+                          ("Größe", "Mötley Crüe", "Björk")])
+        self.assertEqual(by_path[v2].genre, "流行")
+        self.assertTrue(by_path[v2].needs_copy)  # so the copy on the iPod gets the tags as UTF-8
+        self.assertFalse(by_path[western].needs_copy)
+
+        self.send([v2, v1, western], reviewed={song.key: song for song in songs})
+        tracks = {t.title: t for t in self.device.library.snapshot.tracks}
+        self.assertEqual(set(tracks), {"七里香", "平野綾", "Größe"})
+        self.assertEqual((tracks["七里香"].artist, tracks["七里香"].album_artist, tracks["七里香"].genre),
+                         ("周杰伦", "周杰伦", "流行"))
+        self.assertEqual((tracks["平野綾"].artist, tracks["平野綾"].album), ("ハレ晴レユカイ", "涼宮ハルヒ"))
+        on_ipod = ID3(self.root / tracks["七里香"].metadata.location)
+        for frame_id, text in (("TIT2", "七里香"), ("TPE1", "周杰伦"), ("TALB", "七里香"), ("TPE2", "周杰伦")):
+            self.assertEqual((on_ipod[frame_id].encoding, on_ipod[frame_id].text), (3, [text]))
+        self.assertEqual(ID3(self.root / tracks["Größe"].metadata.location)["TPE1"].text, ["Mötley Crüe"])
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)  # the user's files are untouched
+
     def test_missing_artist_dated_album_and_explicit_artist_priority(self):
         album = self.site / "李荣浩" / "2013-模特" / "2013-模特"
         album.mkdir(parents=True)
