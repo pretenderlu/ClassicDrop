@@ -849,6 +849,9 @@ def _write_backups_and_plan(device, backups, database, new_hash, *, additions, c
             backup_bytes(backup_dir / (GENIUS + "-" + old_genius), genius[0], old_genius)
         receipt = (removal_receipt(device, desired, new_hash, report, genius) if removed
                    else merge_receipt(device, new_hash, counts))
+        for name, (old, new, _) in receipt["sidecars"].items():
+            if new is None and name.casefold() == "itunesstats":  # retired: keep the shuffle's counts on the PC
+                backup_bytes(backup_dir / f"{name}-{old}", inside(device.root, "iPod_Control/iTunes/" + name).read_bytes(), old)
         payload = json.dumps(receipt, ensure_ascii=False, separators=(",", ":")).encode("utf8")
         digest = hashlib.sha256(payload).hexdigest()
         backup_bytes(backup_dir / f"delete-{digest}.json", payload, digest)

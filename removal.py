@@ -77,20 +77,63 @@ def _remap(name, data, before, after, old_ids, new_ids):
         fmt = plistlib.FMT_BINARY if data.startswith(b"bplist") else plistlib.FMT_XML
         return plistlib.dumps(root, fmt=fmt, sort_keys=False)
     if name.casefold() == "itunesstats":
-        counts = parse_itunes_stats(data)
-        if len(counts.entries) > len(old_ids):
-            raise ValueError(tr("播放记录数超过原曲目数。"))
-        word = 3 if counts.format == "iTunesStats24" else 4
-        offset = word * 2
-        keep = set(new_ids)
-        rows = []
-        for identity in old_ids[:len(counts.entries)]:
-            size = int.from_bytes(data[offset:offset + word], "little")
-            if identity in keep:
-                rows.append(data[offset:offset + size])
-            offset += size
-        return len(rows).to_bytes(word, "little") + data[word:2 * word] + b"".join(rows) + data[offset:]
+        return _remap_itunes_stats(data, old_ids, new_ids)
     raise ValueError(tr("无法识别播放记录格式。"))
+
+
+_STATS_MINIMUM = {3: 18, 4: 32}  # shortest row of the 24-bit and 32-bit layouts
+
+
+def _complete_stats_rows(data, word):
+    """How many rows of one layout are complete, up to the count in the header (salvages a cut-off file)."""
+    count = int.from_bytes(data[:word], "little")
+    offset, rows = word * 2, 0
+    while rows < count and offset + word <= len(data):
+        width = int.from_bytes(data[offset:offset + word], "little")
+        if width < _STATS_MINIMUM[word] or offset + width > len(data):
+            break
+        offset += width
+        rows += 1
+    return rows
+
+
+def _remap_itunes_stats(data, old_ids, new_ids):
+    """The shuffle's play counts, skips and bookmarks, one row per song in library order, without the removed songs.
+
+    Never stops a removal: a file whose rows can't be matched to songs is retired (None; the PC backup keeps it),
+    since rows left in place would be read as the counts of the songs that moved up.
+    """
+    if int.from_bytes(data[:3], "little") == 0:
+        return data  # no rows in either layout, nothing to keep in step
+    try:
+        counts = parse_itunes_stats(data)
+        word = 3 if counts.format == "iTunesStats24" else 4
+        rows = len(counts.entries)
+        tail = counts.trailing_data
+    except ValueError as error:
+        found = {word: _complete_stats_rows(data, word) for word in (3, 4)}
+        usable = [word for word, rows in found.items() if rows]
+        if len(usable) != 1:
+            diagnostics.log.warning("iTunesStats 无法识别（%s），备份到电脑后从 iPod 移除，shuffle 会重新记录", error)
+            return None
+        word = usable[0]
+        rows = found[word]
+        tail = b""  # the cut-off row
+        diagnostics.log.warning("iTunesStats 不完整（文件头写 %d 条，完整的 %d 条），保留完整的记录",
+                                int.from_bytes(data[:word], "little"), rows)
+    if rows > len(old_ids):
+        diagnostics.log.warning("iTunesStats 有 %d 条记录，多于曲库的 %d 首歌，无法对应，备份到电脑后从 iPod 移除",
+                                rows, len(old_ids))
+        return None
+    offset = word * 2
+    keep = set(new_ids)
+    kept = []
+    for identity in old_ids[:rows]:
+        size = int.from_bytes(data[offset:offset + word], "little")
+        if identity in keep:
+            kept.append(data[offset:offset + size])
+        offset += size
+    return len(kept).to_bytes(word, "little") + data[word:2 * word] + b"".join(kept) + tail
 
 
 def _music_file(device, location):
@@ -130,6 +173,11 @@ def removal_receipt(device, desired, after_hash, report, genius=None):
         media[path] = [path.relative_to(device.root).as_posix(), stamp]
     updates = {}
     for name, path in _sidecars(device).items():
+        stats = name.casefold() == "itunesstats"
+        if stats and path.is_file() and path.stat().st_size > MAX_SIDECAR_BYTES:
+            diagnostics.log.warning("iTunesStats 有 %d 字节，超出读取上限，备份到电脑后从 iPod 移除", path.stat().st_size)
+            updates[name] = [fingerprint(path), None, system.is_readonly(path.stat())]
+            continue
         if not path.is_file() or path.stat().st_size > MAX_SIDECAR_BYTES:
             raise ValueError(tr("无法核对设备上的播放记录：{name}", name=name))
         data = path.read_bytes()
