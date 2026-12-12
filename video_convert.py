@@ -1069,7 +1069,11 @@ def _build_subtitle_concat(srt_path, work_dir, width, height, *, subtitle_font=D
     Uses Pillow + FFmpeg's universal overlay filter so Chinese/English hardsubs work identically on
     Windows and macOS without requiring libass or fontconfig.
     """
-    cues = _parse_srt(srt_path)
+    try:
+        cues = _parse_srt(srt_path)
+    except OSError as exc:
+        raise ValueError(tr("字幕文件不存在或无法读取，请重新选择：{name}",
+                            name=Path(srt_path).name)) from exc
     work_dir = Path(work_dir)
     blank = work_dir / "blank.png"
     Image.new("RGBA", (width, height), (0, 0, 0, 0)).save(blank, format="PNG")
@@ -1175,6 +1179,17 @@ def _parse_speed(text):
     return float(m[1]) if m else 0.0
 
 
+def require_subtitle_file(subtitle_path):
+    """Do not silently drop an SRT the user saw or selected in the preview."""
+    subtitle = Path(subtitle_path)
+    try:
+        if subtitle.is_file():
+            return subtitle
+    except OSError as exc:
+        raise ValueError(tr("字幕文件不存在或无法读取，请重新选择：{name}", name=subtitle.name)) from exc
+    raise ValueError(tr("字幕文件不存在或无法读取，请重新选择：{name}", name=subtitle.name))
+
+
 def convert_video(source, destination, profile, *, mode="video-fit", song=None, subtitle_path=None,
                   subtitle_font=DEFAULT_SUBTITLE_FONT, subtitle_size=DEFAULT_SUBTITLE_SIZE,
                   framing=None, report=None, progress=None, cancelled=None):
@@ -1183,9 +1198,11 @@ def convert_video(source, destination, profile, *, mode="video-fit", song=None, 
     destination = Path(destination).resolve()
     if profile is None:
         raise ValueError(tr("当前连接的 iPod 机型不支持播放视频。"))
+    if subtitle_path is not None:
+        subtitle_path = require_subtitle_file(subtitle_path)
     norm_framing = normalize_video_framing(framing)
     info = probe_video(source)
-    if mode == "video-copy" and not subtitle_path and norm_framing.is_default and is_native_ipod_video(source, info, profile):
+    if mode == "video-copy" and subtitle_path is None and norm_framing.is_default and is_native_ipod_video(source, info, profile):
         shutil.copyfile(source, destination)
         _write_video_tags(destination, song=song, info=info)
         return probe_video(destination)
@@ -1197,7 +1214,7 @@ def convert_video(source, destination, profile, *, mode="video-fit", song=None, 
     buf_v = max_v * 2
 
     with tempfile.TemporaryDirectory(prefix="ClassicDrop-sub-") as sub_tmp:
-        use_sub = bool(subtitle_path and Path(subtitle_path).is_file())
+        use_sub = subtitle_path is not None
         args = [get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source)]
         if use_sub:
             _build_subtitle_concat(subtitle_path, sub_tmp, target_w, target_h,
@@ -1398,5 +1415,5 @@ def preconvert_video(source, profile, *, song=None, subtitle_path=None,
         width=out.width,
         height=out.height,
         duration=out.duration,
-        has_subtitles=bool(subtitle_path and Path(subtitle_path).is_file()),
+        has_subtitles=subtitle_path is not None,
     )

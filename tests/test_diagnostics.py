@@ -109,6 +109,21 @@ class DiagnosticsTests(unittest.TestCase):
         app.App._hide_device(None, device)
         self.assertEqual(diagnostics.scrub("iPod"), "iPod")
 
+    def test_short_device_names_stay_out_of_the_log_and_report_without_breaking_words(self):
+        from types import SimpleNamespace
+        import app
+        diagnostics.setup(self.site / "logs")
+        device = SimpleNamespace(guid=None, profile=None, usb_instance="usb-device", disk_ids=(),
+                                 writable=True, library=SimpleNamespace(snapshot=SimpleNamespace(device_name="小白")))
+        app.App._hide_device(None, device)
+        diagnostics.log.info("正在安全弹出「%s」…", device.library.snapshot.device_name)
+        device.library.snapshot.device_name = "a"
+        app.App._hide_device(None, device)
+        diagnostics.log.info("ClassicDrop: “a” /Volumes/小白/iPod_Control")
+        for text in (self.file().read_text(encoding="utf8"), diagnostics.report()):
+            self.assertNotIn("小白", text)
+            self.assertIn("ClassicDrop: “[已隐藏]” /Volumes/[已隐藏]/iPod_Control", text)
+
     def test_readonly_device_logs_reason_without_leaking_secrets(self):
         from types import SimpleNamespace
         import app

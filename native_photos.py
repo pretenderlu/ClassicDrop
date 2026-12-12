@@ -1,12 +1,15 @@
 """Read, add, organize, export and delete native iPod Photos (Photos/Photo Database + Thumbs + Full Resolution)."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+import errno
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
 import time
 from uuid import uuid4
 
@@ -37,6 +40,7 @@ from iPodDB.library import (
     encode_photo_thumbnail,
     select_photo_thumbnail,
 )
+from iPodDB.library.file_content import content_chunks
 from library import MAX_DB, fingerprint, inside, write_file
 from native_covers import CLASSIC
 from transfer import backup_bytes, device_lock
@@ -215,10 +219,10 @@ def _validate_album_name(photo_lib, name, *, album_id=None):
 
 
 def _existing_shard(root, format_id):
-    """Return the highest-numbered existing Photos/Thumbs/F<fid>_<n>.ithmb relative path and bytes, or None."""
+    """Return the highest-numbered shard path without loading its contents."""
     thumbs = inside(root, PHOTO_THUMBS)
     if not thumbs.is_dir():
-        return None, 0, b""
+        return None, 0
     pattern = re.compile(rf"F{format_id}_([1-9][0-9]*)\.ithmb$", re.I)
     best_num = 0
     best_path = None
@@ -232,9 +236,9 @@ def _existing_shard(root, format_id):
                 best_num = num
                 best_path = entry
     if best_path is None:
-        return None, 0, b""
+        return None, 0
     rel = f"{PHOTO_THUMBS}/{best_path.name}"
-    return rel, best_num, best_path.read_bytes()
+    return rel, best_num
 
 
 def _photo_stage_file(device, name):
@@ -254,14 +258,58 @@ def _sha256_prefix(path, length):
     return digest.hexdigest() if remaining == 0 else None
 
 
-def _finish_photo_swap(device, backups, db_dest, before, after):
-    """The Photo Database went missing in the middle of being swapped. Returns the hash now in place, or None.
+@dataclass(frozen=True)
+class _CapturedPhotoFile:
+    """Private PC-side temporary file, read in bounded chunks by iPodDB."""
 
-    FAT drops the old directory entry before the new one arrives. The database is the last file of a batch,
-    so the staged copy completes the batch; without it the PC backup undoes it.
-    """
+    path: Path
+    size: int
+    sha256: str
+
+    def __len__(self):
+        return self.size
+
+    def read_at(self, offset, length):
+        with self.path.open("rb") as stream:
+            stream.seek(offset)
+            return stream.read(length)
+
+
+def _capture_file(path):
+    return _CapturedPhotoFile(path, path.stat().st_size, fingerprint(path))
+
+
+def _write_photo_content(path, data):
+    if isinstance(data, bytes):
+        write_file(path, data)
+        return
+    with path.open("xb") as stream:
+        for chunk in content_chunks(data):
+            stream.write(chunk)
+        stream.flush()
+        system.flush_to_disk(stream.fileno())
+
+
+def _same_file(path, size, digest):
+    return path.is_file() and path.stat().st_size == size and fingerprint(path) == digest
+
+
+def _verify_published_photo_files(device, plan):
+    # No old DB or staged copy may be removed if the new DB references incomplete files.
+    for rel, size, digest in plan.get("originals", ()):
+        if not _OWNED_ORIGINAL.fullmatch(rel) or not _same_file(inside(device.root, rel), size, digest):
+            raise ValueError(tr("暂存的照片原图已被改动，已保留：{rel}", rel=rel))
+    for rel, _, _, size, digest in plan.get("shards", ()):
+        if not _OWNED_SHARD.fullmatch(rel) or not _same_file(inside(device.root, rel), size, digest):
+            raise ValueError(tr("照片缩略图分片状态与中断记录不符，已保留：{rel}", rel=rel))
+
+
+def _finish_photo_swap(device, backups, db_dest, plan):
+    """Settle a missing Photo Database, keeping unrelated staged content intact."""
+    before, after = plan.get("before"), plan.get("after")
     part = _photo_stage_file(device, "photo.part")
     if part.is_file() and fingerprint(part) == after:
+        _verify_published_photo_files(device, plan)
         os.replace(part, db_dest)
         return fingerprint(db_dest)
     if backups is None or not re.fullmatch(r"[0-9a-f]{64}", str(before)):
@@ -269,12 +317,29 @@ def _finish_photo_swap(device, backups, db_dest, before, after):
     source = Path(backups) / device.backup_key / "Photos" / f"Photo Database-{before}"
     if not source.is_file() or fingerprint(source) != before:
         return None
-    part.unlink(missing_ok=True)
-    write_file(part, source.read_bytes())
-    if fingerprint(part) != before:
+    restore = _photo_stage_file(device, "db.rollback.part")
+    restore.unlink(missing_ok=True)
+    _write_photo_content(restore, _capture_file(source))
+    if fingerprint(restore) != before:
         raise OSError(tr("从电脑备份还原 Photo Database 时校验失败。"))
-    os.replace(part, db_dest)
-    return before
+    os.replace(restore, db_dest)
+    return fingerprint(db_dest)
+
+
+def _restore_missing_photo_shard(device, rel, cand, old_size, old_sha):
+    """Copy a verified old prefix without touching the only staged recovery source."""
+    part = _photo_stage_file(device, "photo.part")
+    if cand.exists() or not part.is_file() or _sha256_prefix(part, old_size) != old_sha:
+        raise ValueError(tr("照片缩略图分片状态与中断记录不符，已保留：{rel}", rel=rel))
+    restore = _photo_stage_file(device, "shard.rollback.part")
+    restore.unlink(missing_ok=True)
+    _write_photo_content(restore, _CapturedPhotoFile(part, old_size, old_sha))
+    if not _same_file(restore, old_size, old_sha):
+        raise OSError(tr("回滚照片缩略图分片后校验失败：{rel}", rel=rel))
+    cand.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(restore, cand)
+    if not _same_file(cand, old_size, old_sha):
+        raise OSError(tr("回滚照片缩略图分片后校验失败：{rel}", rel=rel))
 
 
 def recover_photos(device, backups=None):
@@ -282,7 +347,7 @@ def recover_photos(device, backups=None):
     folder = inside(device.root, PHOTO_STAGE)
     if not folder.exists():
         return
-    allowed = {"plan.json", "plan.tmp", "photo.part"}
+    allowed = {"plan.json", "plan.tmp", "photo.part", "shard.rollback.part", "db.rollback.part"}
     if {p.name for p in folder.iterdir() if not system.junk_file(p.name)} - allowed:
         raise ValueError(tr("照片暂存目录内含有无法识别的文件，请检查：{folder}", folder=folder))
     journal = _photo_stage_file(device, "plan.json")
@@ -298,26 +363,22 @@ def recover_photos(device, backups=None):
         current = fingerprint(db_dest) if db_dest.is_file() else None
         before = plan.get("before")
         after = plan.get("after")
-        if current is None and before is not None:
-            current = _finish_photo_swap(device, backups, db_dest, before, after)
+        if current is None:
+            current = _finish_photo_swap(device, backups, db_dest, plan)
         committed = (current == after)
         rolled_back = (current == before)
         if not (committed or rolled_back):
             raise ValueError(tr("照片库与中断记录不一致。已保留暂存文件：{folder}", folder=folder))
         if rolled_back:
-            for rel, size, sha in plan.get("originals", ()):
-                if not _OWNED_ORIGINAL.fullmatch(rel):
-                    raise ValueError(tr("照片中断记录中有非本次可清理的原图路径。"))
-                cand = inside(device.root, rel)
-                if cand.is_file():
-                    if cand.stat().st_size != size or fingerprint(cand) != sha:
-                        raise ValueError(tr("暂存的照片原图已被改动，已保留：{rel}", rel=rel))
-                    cand.unlink()
             for rel, old_size, old_sha, new_size, new_sha in plan.get("shards", ()):
                 if not _OWNED_SHARD.fullmatch(rel):
                     raise ValueError(tr("照片中断记录中有无效缩略图分片路径。"))
                 cand = inside(device.root, rel)
                 if not cand.is_file():
+                    if old_size:
+                        _restore_missing_photo_shard(device, rel, cand, old_size, old_sha)
+                    elif cand.exists():
+                        raise ValueError(tr("照片缩略图分片状态与中断记录不符，已保留：{rel}", rel=rel))
                     continue
                 actual_size = cand.stat().st_size
                 if old_size == 0:
@@ -335,16 +396,26 @@ def recover_photos(device, backups=None):
                         raise OSError(tr("回滚照片缩略图分片后校验失败：{rel}", rel=rel))
                 else:
                     raise ValueError(tr("照片缩略图分片状态与中断记录不符，已保留：{rel}", rel=rel))
+            for rel, size, sha in plan.get("originals", ()):
+                if not _OWNED_ORIGINAL.fullmatch(rel):
+                    raise ValueError(tr("照片中断记录中有非本次可清理的原图路径。"))
+                cand = inside(device.root, rel)
+                if cand.is_file():
+                    if cand.stat().st_size != size or fingerprint(cand) != sha:
+                        raise ValueError(tr("暂存的照片原图已被改动，已保留：{rel}", rel=rel))
+                    cand.unlink()
         else:
+            _verify_published_photo_files(device, plan)
             for rel in plan.get("orphans", ()):
                 if _OWNED_ORIGINAL.fullmatch(rel):
                     try:
                         inside(device.root, rel).unlink(missing_ok=True)
                     except OSError:
                         pass
-    elif _photo_stage_file(device, "photo.part").exists():
+    elif any(_photo_stage_file(device, name).exists() for name in allowed - {"plan.tmp"}):
         raise ValueError(tr("缺少照片传输记录，已保留暂存文件：{folder}", folder=folder))
-    for name in ("photo.part", "plan.tmp", "plan.json"):
+    # Remove the journal only after all data files have been settled.
+    for name in ("photo.part", "shard.rollback.part", "db.rollback.part", "plan.tmp", "plan.json"):
         _photo_stage_file(device, name).unlink(missing_ok=True)
     folder.rmdir()
 
@@ -357,6 +428,15 @@ def _publish_photo_files(device, backups, old_db_bytes, new_db_bytes, file_write
     shard_prefixes = shard_prefixes or {}
     old_sha = content_sha256(old_db_bytes) if old_db_bytes is not None else None
     new_sha = content_sha256(new_db_bytes)
+    db_dest = inside(device.root, PHOTO_DB)
+
+    def verify_photo_database():
+        # The music lock does not protect changes made by another photo manager.
+        current = fingerprint(db_dest) if db_dest.is_file() else None
+        if current != old_sha or (current is None and db_dest.exists()):
+            raise ValueError(tr("照片库已经改变，请刷新设备后重试。"))
+
+    verify_photo_database()
     if old_db_bytes is not None:
         backup_dir = Path(backups) / device.backup_key / "Photos"
         backup_bytes(backup_dir / f"Photo Database-{old_sha}", old_db_bytes, old_sha)
@@ -364,7 +444,7 @@ def _publish_photo_files(device, backups, old_db_bytes, new_db_bytes, file_write
     originals_plan = []
     shards_plan = []
     for rel, data in file_writes.items():
-        data_sha = content_sha256(data)
+        data_sha = data.sha256 if isinstance(data, _CapturedPhotoFile) else content_sha256(data)
         if _OWNED_ORIGINAL.fullmatch(rel):
             originals_plan.append([rel, len(data), data_sha])
         elif _OWNED_SHARD.fullmatch(rel):
@@ -384,27 +464,31 @@ def _publish_photo_files(device, backups, old_db_bytes, new_db_bytes, file_write
     stage_dir = inside(device.root, PHOTO_STAGE)
     stage_dir.mkdir(parents=True, exist_ok=True)
     part = _photo_stage_file(device, "photo.part")
-    try:
-        write_file(_photo_stage_file(device, "plan.tmp"), json.dumps(plan, separators=(",", ":")).encode("utf8"))
-        os.replace(_photo_stage_file(device, "plan.tmp"), _photo_stage_file(device, "plan.json"))
-        for rel, data in file_writes.items():
-            dest = inside(device.root, rel)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            part.unlink(missing_ok=True)
-            write_file(part, data)
-            if fingerprint(part) != content_sha256(data):
-                raise OSError(tr("照片文件写入前未通过校验：{name}", name=dest.name))
-            os.replace(part, dest)
-        db_dest = inside(device.root, PHOTO_DB)
-        db_dest.parent.mkdir(parents=True, exist_ok=True)
-        part.unlink(missing_ok=True)
-        write_file(part, new_db_bytes)
-        if fingerprint(part) != new_sha:
-            raise OSError(tr("Photo Database 写入前未通过校验。"))
-        os.replace(part, db_dest)
-    except Exception:
-        part.unlink(missing_ok=True)
-        raise
+    write_file(_photo_stage_file(device, "plan.tmp"), json.dumps(plan, separators=(",", ":")).encode("utf8"))
+    os.replace(_photo_stage_file(device, "plan.tmp"), _photo_stage_file(device, "plan.json"))
+    checksums = {rel: digest for rel, _, digest in originals_plan}
+    checksums.update((rel, digest) for rel, _, _, _, digest in shards_plan)
+    # A failed swap may leave the staged file as the only copy of an old shard prefix.
+    # Do not clean it up on an exception. Recovery decides what can safely be removed.
+    for rel, data in file_writes.items():
+        dest = inside(device.root, rel)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        _write_photo_content(part, data)
+        if fingerprint(part) != checksums[rel]:
+            raise OSError(tr("照片文件写入前未通过校验：{name}", name=dest.name))
+        prefix = shard_prefixes.get(rel)
+        if prefix is not None:
+            if not _same_file(dest, prefix.size, prefix.sha256):
+                raise ValueError(tr("照片缩略图分片状态与中断记录不符，已保留：{rel}", rel=rel))
+        elif dest.exists():
+            raise FileExistsError(tr("照片文件已存在，已停止写入：{rel}", rel=rel))
+        os.replace(part, dest)
+    db_dest.parent.mkdir(parents=True, exist_ok=True)
+    write_file(part, new_db_bytes)
+    if fingerprint(part) != new_sha:
+        raise OSError(tr("Photo Database 写入前未通过校验。"))
+    verify_photo_database()
+    os.replace(part, db_dest)
     recover_photos(device, backups)
     try:
         from transfer import DEFAULT_BACKUP_KEEP, prune_backups
@@ -418,12 +502,10 @@ def _publish_photo_files(device, backups, old_db_bytes, new_db_bytes, file_write
 
 def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, new_album_name=None,
                failed_out=None, cancelled=None):
-    """Import local image files into the iPod's native Photo Database + Thumbs + Full Resolution.
+    """Prepare one image at a time on the PC, then publish one verified transaction.
 
-    When `failed_out` is a list, unreadable/invalid photos are recorded as `(path, name, reason)` and skipped
-    instead of aborting the entire batch. `cancelled()` is checked before each photo and raises
-    progress.Cancelled: the photos are decoded and the thumbnails built in memory, so the iPod is untouched
-    until the write step, which is reported as committing and is not cancelled.
+    Cancellation stops the new batch before we write it. Under the device lock
+    we may still settle an earlier interrupted batch before the new commit.
     """
     artwork = photo_layout(device)
     if artwork is None:
@@ -436,27 +518,77 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
         return 0
     if album_id is not None and new_album_name is not None:
         raise ValueError(tr("请只选择一个目标相册或新建一个相册。"))
+    local_temp = Path(tempfile.gettempdir()).resolve()
+    if local_temp.is_relative_to(device.root):
+        raise ValueError(tr("照片缓存必须存放在电脑上。"))
+    with tempfile.TemporaryDirectory(prefix="classicdrop-photos-", dir=local_temp) as temp_dir:
+        scratch = Path(temp_dir)
+        with (scratch / "tiles").open("w+b") as tiles:
+            prepared = _prepare_photo_inputs(raw_paths, formats, scratch, tiles, report, failed_out, cancelled)
+            if not prepared:
+                return 0
+            check(cancelled)
+            return _commit_prepared_photos(
+                device, artwork, formats, prepared, scratch, tiles, backups,
+                report, album_id, new_album_name, cancelled,
+            )
 
-    # Decode and validate all source images before locking or touching the device.
-    decoded = []
-    for idx, raw_path in enumerate(raw_paths, 1):
+
+def _prepare_photo_inputs(paths, formats, scratch, tiles, report, failed_out, cancelled):
+    """Generate per-photo JPEGs and thumbnail tiles on the PC outside the device lock."""
+    prepared = []
+    for idx, raw_path in enumerate(paths, 1):
         check(cancelled)
-        p_raw = Path(raw_path)
-        report(counted(tr("处理照片 {idx}/{n} · {name}", idx=idx, n=len(raw_paths), name=p_raw.name), idx, len(raw_paths)))
+        path = Path(raw_path)
+        report(counted(tr("处理照片 {idx}/{n} · {name}", idx=idx, n=len(paths), name=path.name), idx, len(paths)))
         try:
-            path = p_raw.resolve(strict=True)
+            path = path.resolve(strict=True)
             rgb, jpeg = _prepare_rgb_and_jpeg(path)
-            mtime = int(path.stat().st_mtime)
-            decoded.append((path, rgb, jpeg, mtime))
+            try:
+                mtime = int(path.stat().st_mtime)
+                width, height = rgb.size
+                encoded = []
+                for fmt in formats:
+                    pixels, hp, vp = _fit_thumbnail_pixels(rgb, fmt)
+                    data = encode_photo_thumbnail(pixels, fmt, horizontal_padding=hp, vertical_padding=vp)
+                    if len(data) > _MAX_PHOTO_SHARD:
+                        raise ValueError(tr("照片缩略图分片超出大小限制。"))
+                    encoded.append((fmt, data, hp, vp))
+            finally:
+                rgb.close()
         except Exception as exc:
             if failed_out is None:
                 raise
             reason = diagnostics.friendly_error(exc)
-            diagnostics.log.warning("跳过异常照片「%s」：%s", p_raw.name, exc)
-            failed_out.append((p_raw, p_raw.name, reason))
-    if not decoded:
-        return 0
+            diagnostics.log.warning("跳过异常照片「%s」：%s", path.name, exc)
+            failed_out.append((path, path.name, reason))
+            continue
+        # Disk failures are batch failures, not corrupt user photos.
+        jpeg_path = scratch / f"source-{idx}.jpg"
+        jpeg_path.write_bytes(jpeg)
+        thumbs = []
+        for fmt, data, hp, vp in encoded:
+            offset = tiles.tell()
+            tiles.write(data)
+            thumbs.append((fmt, offset, len(data), hp, vp))
+        prepared.append((path.name, _capture_file(jpeg_path), mtime, width, height, thumbs))
+    return prepared
 
+
+@dataclass
+class _PhotoShard:
+    relative: str
+    number: int
+    size: int = 0
+    prefix: FileDependency | None = None
+
+
+def _new_photo_shard(format_id, number):
+    return _PhotoShard(f"{PHOTO_THUMBS}/F{format_id}_{number}.ithmb", number)
+
+
+def _commit_prepared_photos(device, artwork, formats, prepared, scratch, tiles, backups,
+                            report, album_id, new_album_name, cancelled):
     with device_lock(device):
         recover_photos(device, backups)
         db_path = inside(device.root, PHOTO_DB)
@@ -467,126 +599,90 @@ def add_photos(device, paths, backups, report=lambda _: None, *, album_id=None, 
         elif album_id is not None and not any(a.album_id == album_id and a.kind is PhotoAlbumKind.ALBUM for a in existing.albums):
             raise ValueError(tr("所选相册不存在，请刷新后重试。"))
 
-        # Load current shard tails per thumbnail format so new thumbnails append cleanly.
-        shards = {}  # format_id -> [rel_path, shard_num, bytearray, prefix_dep_or_None]
+        # Keep each used output shard on disk. Unchanged tails are never re-published.
+        current_shards = {}
+        output_shards = {}  # rel -> (PC-side output, verified source prefix)
         for fmt in formats:
-            rel, num, raw = _existing_shard(device.root, fmt.format_id)
-            if rel is not None and raw and len(raw) < _MAX_PHOTO_SHARD:
-                prefix_dep = FileDependency(rel, len(raw), content_sha256(raw))
-                shards[fmt.format_id] = [rel, num, bytearray(raw), prefix_dep]
-            else:
-                next_num = num + 1
-                new_rel = f"{PHOTO_THUMBS}/F{fmt.format_id}_{next_num}.ithmb"
-                shards[fmt.format_id] = [new_rel, next_num, bytearray(), None]
+            rel, num = _existing_shard(device.root, fmt.format_id)
+            if rel is not None:
+                original = inside(device.root, rel)
+                size = original.stat().st_size
+                if 0 < size < _MAX_PHOTO_SHARD:
+                    prefix = FileDependency(rel, size, fingerprint(original))
+                    current_shards[fmt.format_id] = _PhotoShard(rel, num, size, prefix)
+                    continue
+            current_shards[fmt.format_id] = _new_photo_shard(fmt.format_id, num + 1)
 
         used_photo_ids = {p.photo_id for p in existing.photos}
         now = int(time.time())
         new_photos = []
-        raw_originals = {}  # rel_path -> bytes
+        file_writes = {}
         declared_formats = {f.format_id: f for f in existing.formats}
-        pending_records = []  # (photo, orig_rel, used_shard_rels)
+        pending_records = []
 
-        for idx, (path, rgb, jpeg, mtime) in enumerate(decoded, 1):
+        for idx, (name, jpeg, mtime, width, height, thumb_tiles) in enumerate(prepared, 1):
             check(cancelled)
-            report(counted(tr("生成照片缩略图 {idx}/{n} · {name}", idx=idx, n=len(decoded), name=path.name), idx, len(decoded)))
-            shard_snapshot = {fid: (st[0], st[1], len(st[2]), st[3]) for fid, st in shards.items()}
+            report(counted(tr("生成照片缩略图 {idx}/{n} · {name}", idx=idx, n=len(prepared), name=name), idx, len(prepared)))
             orig_rel = f"{PHOTO_ORIGINALS}/CD{uuid4().hex[:12].upper()}.jpg"
-            try:
-                reps = [
-                    PhotoRepresentation(
-                        kind=PhotoRepresentationKind.FULL_RESOLUTION,
-                        format_id=1,
-                        relative_path=orig_rel,
-                        offset=0,
-                        size_bytes=len(jpeg),
-                        width=rgb.width,
-                        height=rgb.height,
-                    )
-                ]
-                used_shard_fids = []
-                new_format_entries = {}
-                for fmt in formats:
-                    pixels, hp, vp = _fit_thumbnail_pixels(rgb, fmt)
-                    encoded = encode_photo_thumbnail(pixels, fmt, horizontal_padding=hp, vertical_padding=vp)
-                    state = shards[fmt.format_id]
-                    if len(state[2]) + len(encoded) > _MAX_PHOTO_SHARD and len(state[2]) > 0:
-                        # Roll to a new shard if current shard would exceed limit.
-                        next_num = state[1] + 1
-                        new_rel = f"{PHOTO_THUMBS}/F{fmt.format_id}_{next_num}.ithmb"
-                        shards[fmt.format_id] = state = [new_rel, next_num, bytearray(), None]
-                    offset = len(state[2])
-                    state[2].extend(encoded)
-                    used_shard_fids.append((fmt.format_id, state[0]))
-                    reps.append(
-                        PhotoRepresentation(
-                            kind=PhotoRepresentationKind.THUMBNAIL,
-                            format_id=fmt.format_id,
-                            relative_path=state[0],
-                            offset=offset,
-                            size_bytes=len(encoded),
-                            width=fmt.width - hp,
-                            height=fmt.height - vp,
-                            horizontal_padding=hp,
-                            vertical_padding=vp,
-                        )
-                    )
-                    if fmt.format_id not in declared_formats:
-                        new_format_entries[fmt.format_id] = PhotoFileFormat(fmt.format_id, len(encoded))
-                photo_id = _next_u32_id(used_photo_ids, 100)
-                used_photo_ids.add(photo_id)
-                declared_formats.update(new_format_entries)
-                raw_originals[orig_rel] = jpeg
-                photo = Photo(
-                    photo_id=photo_id,
-                    original_date=mtime or now,
-                    taken_date=mtime or now,
-                    source_size_bytes=len(jpeg),
-                    representations=tuple(reps),
-                )
-                new_photos.append(photo)
-                pending_records.append((photo, orig_rel, used_shard_fids))
-            except Exception as exc:
-                for fid, (s_rel, s_num, s_len, s_pref) in shard_snapshot.items():
-                    if shards[fid][0] == s_rel:
-                        del shards[fid][2][s_len:]
-                    else:
-                        # Rolled to a brand-new shard during this failed photo; revert to previous shard snapshot.
-                        _, _, prev_raw = _existing_shard(device.root, fid)
-                        shards[fid] = [s_rel, s_num, bytearray(prev_raw[:s_len]) if s_len else bytearray(), s_pref]
-                if failed_out is None:
-                    raise
-                reason = diagnostics.friendly_error(exc)
-                diagnostics.log.warning("跳过缩略图生成失败的照片「%s」：%s", path.name, exc)
-                failed_out.append((path, path.name, reason))
-        if not new_photos:
-            return 0
+            reps = [PhotoRepresentation(
+                kind=PhotoRepresentationKind.FULL_RESOLUTION, format_id=1,
+                relative_path=orig_rel, offset=0, size_bytes=len(jpeg),
+                width=width, height=height,
+            )]
+            for fmt, tile_start, size, hp, vp in thumb_tiles:
+                state = current_shards[fmt.format_id]
+                if state.size + size > _MAX_PHOTO_SHARD:
+                    state = current_shards[fmt.format_id] = _new_photo_shard(fmt.format_id, state.number + 1)
+                if state.relative not in output_shards:
+                    shard_path = scratch / f"shard-{len(output_shards)}"
+                    if state.prefix is not None:
+                        shutil.copyfile(inside(device.root, state.relative), shard_path)
+                        if not _same_file(shard_path, state.prefix.size, state.prefix.sha256):
+                            raise ValueError(tr("照片缩略图分片状态与中断记录不符，已保留：{rel}", rel=state.relative))
+                    output_shards[state.relative] = shard_path, state.prefix
+                shard_path = output_shards[state.relative][0]
+                tiles.seek(tile_start)
+                tile = tiles.read(size)
+                if len(tile) != size:
+                    raise OSError(tr("照片文件写入前未通过校验：{name}", name=name))
+                with shard_path.open("ab") as stream:
+                    stream.write(tile)
+                reps.append(PhotoRepresentation(
+                    kind=PhotoRepresentationKind.THUMBNAIL, format_id=fmt.format_id,
+                    relative_path=state.relative, offset=state.size, size_bytes=size,
+                    width=fmt.width - hp, height=fmt.height - vp,
+                    horizontal_padding=hp, vertical_padding=vp,
+                ))
+                state.size += size
+                declared_formats.setdefault(fmt.format_id, PhotoFileFormat(fmt.format_id, size))
 
-        # Build shared SourceFile objects for final thumbnail shard contents.
-        shard_sources = {}  # rel_path -> (SourceFile, prefix_dep_or_None)
-        file_writes = dict(raw_originals)
-        for fid, (rel, _, buf, prefix_dep) in shards.items():
-            data = bytes(buf)
-            if not data:
-                continue
-            dep = FileDependency(rel, len(data), content_sha256(data))
-            shard_sources[rel] = (SourceFile(dep, data), prefix_dep)
-            file_writes[rel] = data
+            photo_id = _next_u32_id(used_photo_ids, 100)
+            used_photo_ids.add(photo_id)
+            file_writes[orig_rel] = jpeg
+            photo = Photo(
+                photo_id=photo_id, original_date=mtime or now, taken_date=mtime or now,
+                source_size_bytes=len(jpeg), representations=tuple(reps),
+            )
+            new_photos.append(photo)
+            pending_records.append((photo, orig_rel, jpeg))
+
+        # Share one captured resource per output shard across all photos that reference it.
+        shard_sources = {}
+        for rel, (shard_path, prefix_dep) in output_shards.items():
+            captured = _capture_file(shard_path)
+            dep = FileDependency(rel, len(captured), captured.sha256)
+            shard_sources[rel] = SourceFile(dep, captured), prefix_dep
+            file_writes[rel] = captured
 
         prepared_assets = []
-        for photo, orig_rel, used_fids in pending_records:
-            orig_bytes = raw_originals[orig_rel]
-            orig_dep = FileDependency(orig_rel, len(orig_bytes), content_sha256(orig_bytes))
-            files = [SourceFile(orig_dep, orig_bytes)]
+        for photo, orig_rel, jpeg in pending_records:
+            files = [SourceFile(FileDependency(orig_rel, len(jpeg), jpeg.sha256), jpeg)]
             prefixes = []
-            seen_rels = {orig_rel}
-            for _, srel in used_fids:
-                if srel in seen_rels:
-                    continue
-                seen_rels.add(srel)
-                sf, pref = shard_sources[srel]
+            for rep in photo.representations[1:]:
+                sf, prefix = shard_sources[rep.relative_path]
                 files.append(sf)
-                if pref is not None:
-                    prefixes.append(pref)
+                if prefix is not None:
+                    prefixes.append(prefix)
             prepared_assets.append(PreparedPhoto(photo, tuple(files), file_prefixes=tuple(prefixes)))
 
         # Update Master album + optional target/new PhotoAlbum.
@@ -723,8 +819,71 @@ def delete_photos(device, photo_ids, backups):
     _commit_photo_edit(device, backups, edit, delete_omissions=True)
 
 
+_LINK_UNAVAILABLE = {errno.EACCES, errno.EPERM, errno.EXDEV, errno.ENOSYS, errno.EOPNOTSUPP}
+
+
+def _install_photo_export(staged, destination):
+    """Publish without overwriting a different file, even if another writer races us."""
+    if system.WINDOWS:
+        # Windows rename fails if the destination already exists.
+        staged.rename(destination)
+        return
+    try:
+        os.link(staged, destination)
+        return
+    except OSError as exc:
+        if exc.errno not in _LINK_UNAVAILABLE:
+            raise
+    # Some filesystems (e.g. FAT) do not support hardlinks.
+    with staged.open("rb") as source:
+        with destination.open("xb") as stream:
+            try:
+                shutil.copyfileobj(source, stream, 1024 * 1024)
+                stream.flush()
+                system.flush_to_disk(stream.fileno())
+            except BaseException:
+                stream.close()
+                destination.unlink(missing_ok=True)
+                raise
+
+
+def _export_photo_file(directory, stem, suffix, *, source=None, image=None):
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=".classicdrop-", delete=False) as stream:
+        staged = Path(stream.name)
+    try:
+        with staged.open("wb") as stream:
+            if source is not None:
+                with source.open("rb") as original:
+                    shutil.copyfileobj(original, stream, 1024 * 1024)
+            else:
+                image.save(stream, format="PNG")
+            stream.flush()
+            system.flush_to_disk(stream.fileno())
+        size = staged.stat().st_size
+        digest = fingerprint(staged)
+        if source is not None and not _same_file(source, size, digest):
+            raise OSError(tr("导出文件校验失败。"))
+
+        index = 1
+        while True:
+            name = stem if index == 1 else f"{stem} ({index})"
+            dest = directory / (name + suffix)
+            if dest.is_symlink() or dest.exists():
+                if not dest.is_symlink() and _same_file(dest, size, digest):
+                    return False
+                index += 1
+                continue
+            try:
+                _install_photo_export(staged, dest)
+            except FileExistsError:
+                continue  # Check a newly created file for a byte-identical export.
+            return True
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def export_photos(device, photos, directory, report=lambda _: None):
-    """Export selected iPod photos (original Full Resolution JPEG if present, else largest thumbnail PNG)."""
+    """Export each on-device Full Resolution copy, or its largest thumbnail."""
     directory = Path(directory).resolve(strict=True)
     if directory.is_relative_to(device.root) or not directory.is_dir():
         raise ValueError(tr("请选择电脑上的导出文件夹。"))
@@ -733,19 +892,15 @@ def export_photos(device, photos, directory, report=lambda _: None):
     exported = 0
     for idx, photo in enumerate(photos, 1):
         report(counted(tr("导出照片 {idx}/{n} · #{photo_id}", idx=idx, n=len(photos), photo_id=photo.photo_id), idx, len(photos)))
+        stem = f"iPod_Photo_{photo.photo_id}"
         orig = next((r for r in photo.representations if r.kind is PhotoRepresentationKind.FULL_RESOLUTION), None)
         if orig is not None:
             src = inside(device.root, orig.relative_path)
             if src.is_file():
-                dest = directory / f"iPod_Photo_{photo.photo_id}{src.suffix.lower() or '.jpg'}"
-                if not dest.exists():
-                    dest.write_bytes(src.read_bytes())
-                    exported += 1
+                exported += _export_photo_file(directory, stem, src.suffix.lower() or ".jpg", source=src)
                 continue
         img = load_photo_thumbnail(device.root, photo, formats, target_px=2048)
         if img is not None:
-            dest = directory / f"iPod_Photo_{photo.photo_id}.png"
-            if not dest.exists():
-                img.save(dest, format="PNG")
-                exported += 1
+            with img:
+                exported += _export_photo_file(directory, stem, ".png", image=img)
     return exported

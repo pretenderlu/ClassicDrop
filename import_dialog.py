@@ -11,7 +11,8 @@ from tkinter import filedialog, messagebox, ttk
 
 from mutagen import MutagenError
 from PIL import Image, ImageTk
-from audio_convert import ALAC_MODES, DEFAULT_LOSSLESS_MODE, DSD_FILES, LABELS, LOSSLESS_MODES, READERS
+from audio_convert import (DEFAULT_LOSSLESS_MODE, DSD_FILES, LABELS, LOSSLESS_MODES, READERS,
+                           supported_audio_mode)
 from cover_dialog import BatchCoverDialog, CoverSearchDialog
 import dialogs
 import diagnostics
@@ -569,7 +570,8 @@ class ImportDialog(tk.Toplevel):
                                   video_framing=framing, mode=mode, choices=choices)
             return updated
         if not self.allow_alac:
-            choices = tuple(c for c in updated.choices if c not in ALAC_MODES) or ("aac",)
+            choices = tuple(c for c in updated.choices
+                            if supported_audio_mode(c, False, copy_requires_alac=updated.copy_requires_alac) == c) or ("aac",)
             mode = updated.mode if updated.mode in choices else choices[0]
             if (mode, choices) != (updated.mode, updated.choices):
                 updated = replace(updated, mode=mode, choices=choices)
@@ -783,7 +785,7 @@ class ImportDialog(tk.Toplevel):
             }.get(sk, tr("已选 {n} 首，修改将应用到所选歌曲。", n=len(songs)))
             lines.append(sel_msg)
         if not self.allow_alac and songs:
-            lines.append(tr("当前机型不支持 ALAC，已自动改用 AAC-LC。"))
+            lines.append(tr("当前机型不支持 ALAC。"))
         if any(s.cue is not None for s in songs):
             lines.append(tr("将按 CUE 自动分轨并转为独立曲目。"))
         if any(s.path.suffix.lower() in DSD_FILES for s in songs):

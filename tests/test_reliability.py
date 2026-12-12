@@ -610,6 +610,87 @@ class BackupRetentionAndUnverifiedGateTests(unittest.TestCase):
         self.assertGreaterEqual(col_w, needed_w)
         self.assertEqual(str(ui.nav.item("0", "values")[0]), "12777")
 
+    def test_cleanup_failure_after_final_batch_keeps_the_recovery_message(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            window = _make_window(self)
+            ui = app.App(window)
+            ui.device = mock_device(site / "ipod")
+            songs, errors = scan_inputs([FIXTURES / "tone.mp3"], {}, lambda _: None, lambda: False)
+            self.assertFalse(errors)
+            reviewed = {song.key: song for song in songs}
+            ui.pending.update(reviewed)
+            cause = "替换收尾中断，请恢复中断操作。\n原曲保留"
+            failure = tr.PartialTransfer(OSError(cause), added=1, skipped=0, replaced=0, backup=site / "backup",
+                                         done_keys=tuple(reviewed), parts=1, done_parts=1)
+            with patch.object(app, "transfer_with_duplicates", side_effect=failure):
+                ui._execute_send(ui.device, reviewed, None)
+                _settle(self, window, ui)
+            self.assertFalse(ui.pending)
+            self.assertIn(cause, ui.status.get())
+            self.assertNotIn("2/1", ui.status.get())
+            self.assertNotIn("可以安全弹出设备", ui.status.get())
+
+    def test_eject_only_shows_the_device_name_in_the_user_interface(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            dev = mock_device(site / "ipod")
+            tr.transfer(dev, [], site / "backups", desired=rename_device(dev.library.snapshot, "小白"))
+            window = _make_window(self)
+            ui = app.App(window)
+            ui.device = replace(Device.open(dev.root), usb_instance="mock-usb")
+            ui.render()
+            with patch.object(Device, "eject") as eject, patch.object(app.diagnostics.log, "info") as logged:
+                ui.eject_button.invoke()
+                _settle(self, window, ui)
+            eject.assert_called_once()
+            self.assertIn("小白", ui.status.get())
+            self.assertNotIn("小白", str(logged.call_args_list))
+
+    def test_only_recovery_is_enabled_for_an_incomplete_shuffle_with_a_plan(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "ipod"
+            dev = replace(mock_device(root), synthesized_db=True, shuffle_version=1,
+                          readonly_reason="shuffle_incomplete", guid=None)
+            ui = app.App(_make_window(self))
+            ui.device = dev
+            plan = root / tr.STAGE / "plan.json"
+            plan.parent.mkdir(parents=True)
+            with patch.object(app.tk.Menu, "tk_popup", autospec=True) as popup:
+                def state(label):
+                    ui.tools_button.invoke()
+                    return popup.call_args.args[0].entrycget(label, "state")
+                self.assertEqual(state("恢复中断操作"), "disabled")
+                plan.write_text("{}", encoding="utf8")
+                self.assertEqual(state("恢复中断操作"), "normal")
+                self.assertEqual(state("填写设备 GUID"), "disabled")
+                self.assertEqual(state("修改设备名称"), "disabled")
+                ui.busy = True
+                self.assertEqual(state("恢复中断操作"), "disabled")
+                ui.busy = False
+                ui.device = replace(dev, readonly_reason="unsigned")
+                self.assertEqual(state("恢复中断操作"), "disabled")
+
+    def test_replacing_an_ipod_in_one_poll_opens_only_a_unique_new_device(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            first, second, third = (site / name for name in ("one", "two", "three"))
+            mock_device(first, model="MC293")
+            mock_device(second, model="MC293")
+            window = _make_window(self)
+            ui = app.App(window)
+            ui._volumes_changed({first}, [first])
+            _settle(self, window, ui)
+            self.assertEqual(ui.device.root, first)
+            ui.pending_ratings = {42: 60}
+            ui._volumes_changed({second}, [second])
+            _settle(self, window, ui)
+            self.assertEqual(ui.device.root, second)
+            self.assertFalse(ui.pending_ratings)
+            ui._volumes_changed({first, third}, [first, third])
+            self.assertFalse(ui.busy)
+            self.assertIsNone(ui.device)
+
     def test_ipod_is_noticed_when_plugged_in_and_when_pulled(self):
         with TemporaryDirectory() as tmp:
             site = Path(tmp).resolve()

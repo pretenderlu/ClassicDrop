@@ -1,3 +1,4 @@
+import errno
 import gc
 import sys
 import time
@@ -171,6 +172,136 @@ class PhotoLibraryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "无法识别"):
                 recover_interrupted(dev, backups)
             self.assertTrue(stray.is_file())
+
+
+    def test_rollover_keeps_every_used_shard_and_the_existing_prefix(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "classic"
+            backups = site / "backups"
+            dev = mock_device(root, model="MC293")
+            source = site / "colour.png"
+            Image.new("RGB", (120, 80), (40, 80, 120)).save(source)
+            self.assertEqual(np.add_photos(dev, [source], backups), 1)
+            _, baseline = np.load_photo_library(dev)
+            largest = max(
+                (r for r in baseline.photos[0].representations if r.kind is np.PhotoRepresentationKind.THUMBNAIL),
+                key=lambda r: r.size_bytes,
+            )
+            old = (root / largest.relative_path).read_bytes()
+            # The old shard has space for only one more image.
+            with patch.object(np, "_MAX_PHOTO_SHARD", largest.size_bytes * 2):
+                self.assertEqual(np.add_photos(dev, [source, source], backups), 2)
+            _, photos = np.load_photo_library(dev)
+            reps = [
+                next(r for r in p.representations if r.format_id == largest.format_id)
+                for p in photos.photos
+            ]
+            self.assertEqual([r.offset for r in reps], [0, largest.size_bytes, 0])
+            self.assertEqual(reps[1].relative_path, largest.relative_path)
+            self.assertNotEqual(reps[1].relative_path, reps[2].relative_path)
+            self.assertEqual((root / reps[0].relative_path).read_bytes()[:len(old)], old)
+            self.assertEqual((root / reps[2].relative_path).stat().st_size, largest.size_bytes)
+            for rep in reps:
+                self.assertGreaterEqual((root / rep.relative_path).stat().st_size, rep.offset + rep.size_bytes)
+
+    def test_missing_old_shard_resumes_from_the_verified_part(self):
+        for preserve in (True, False):
+            with self.subTest(valid_prefix=preserve), TemporaryDirectory() as tmp:
+                site = Path(tmp).resolve()
+                root = site / "classic"
+                backups = site / "backups"
+                dev = mock_device(root, model="MC293")
+                source = site / "colour.png"
+                Image.new("RGB", (120, 80), (40, 80, 120)).save(source)
+                self.assertEqual(np.add_photos(dev, [source], backups), 1)
+                old_db = (root / np.PHOTO_DB).read_bytes()
+                shard = sorted((root / np.PHOTO_THUMBS).glob("*.ithmb"))[0]
+                old = shard.read_bytes()
+                stage = root / np.PHOTO_STAGE
+                real_replace = np.os.replace
+
+                def fail_swap(src, dst):
+                    if dst == shard:
+                        shard.unlink()
+                        raise OSError("simulated lost directory entry during replace")
+                    return real_replace(src, dst)
+
+                with patch.object(np.os, "replace", side_effect=fail_swap):
+                    with self.assertRaisesRegex(OSError, "lost directory entry"):
+                        np.add_photos(dev, [source], backups)
+                part = stage / "photo.part"
+                self.assertEqual(part.read_bytes()[:len(old)], old)
+                self.assertFalse(shard.exists())
+                self.assertEqual((root / np.PHOTO_DB).read_bytes(), old_db)
+                if preserve:
+                    np.recover_photos(dev, backups)
+                    self.assertEqual(shard.read_bytes(), old)
+                    self.assertFalse(stage.exists())
+                    np.recover_photos(dev, backups)
+                else:
+                    part.write_bytes(b"not a valid prefix")
+                    with self.assertRaisesRegex(ValueError, "已保留"):
+                        np.recover_photos(dev, backups)
+                    self.assertEqual(part.read_bytes(), b"not a valid prefix")
+                    self.assertTrue((stage / "plan.json").exists())
+
+    def test_photo_import_keeps_media_payloads_in_disposable_pc_files(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            dev = mock_device(site / "classic", model="MC293")
+            source = site / "colour.png"
+            Image.new("RGB", (120, 80), (40, 80, 120)).save(source)
+            original_publish = np._publish_photo_files
+            recorded = []
+
+            def publish(device, backups, old_db, new_db, file_writes, **kw):
+                self.assertTrue(file_writes)
+                for content in file_writes.values():
+                    self.assertIsInstance(content, np._CapturedPhotoFile)
+                    self.assertTrue(content.path.is_file())
+                    self.assertFalse(content.path.is_relative_to(device.root))
+                    recorded.append(content.path)
+                return original_publish(device, backups, old_db, new_db, file_writes, **kw)
+
+            with patch.object(np, "_publish_photo_files", side_effect=publish):
+                self.assertEqual(np.add_photos(dev, [source, source], site / "backups"), 2)
+            self.assertTrue(recorded)
+            self.assertTrue(all(not content.exists() for content in recorded))
+
+    def test_export_numbers_different_files_and_deduplicates_matching_bytes(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            dev = mock_device(site / "classic", model="MC293")
+            source = site / "colour.png"
+            Image.new("RGB", (120, 80), (40, 80, 120)).save(source)
+            np.add_photos(dev, [source], site / "backups")
+            _, photos = np.load_photo_library(dev)
+            photo = photos.photos[0]
+            exp = site / "exported"
+            exp.mkdir()
+            stem = f"iPod_Photo_{photo.photo_id}"
+            original = next(r for r in photo.representations if r.kind is np.PhotoRepresentationKind.FULL_RESOLUTION)
+            jpeg = (dev.root / original.relative_path).read_bytes()
+            first = exp / f"{stem}.jpg"
+            first.write_bytes(b"already here")
+            self.assertEqual(np.export_photos(dev, (photo,), exp), 1)
+            self.assertEqual(first.read_bytes(), b"already here")
+            self.assertEqual((exp / f"{stem} (2).jpg").read_bytes(), jpeg)
+            self.assertEqual(np.export_photos(dev, (photo,), exp), 0)
+
+            (dev.root / original.relative_path).unlink()
+            (exp / f"{stem}.png").write_bytes(b"also here")
+            # FAT-like export destinations can still publish with an exclusive copy.
+            with patch.object(np.system, "WINDOWS", False), patch.object(
+                np.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "no hardlinks")
+            ):
+                self.assertEqual(np.export_photos(dev, (photo,), exp), 1)
+                self.assertEqual(np.export_photos(dev, (photo,), exp), 0)
+            self.assertEqual((exp / f"{stem}.png").read_bytes(), b"also here")
+            with Image.open(exp / f"{stem} (2).png") as thumb:
+                self.assertEqual(thumb.format, "PNG")
+            self.assertEqual(len(list(exp.iterdir())), 4)
 
 
 class PhotoUITests(unittest.TestCase):

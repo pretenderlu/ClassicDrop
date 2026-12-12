@@ -176,8 +176,11 @@ def check_for_updates(current_version=__version__, repository=REPOSITORY, timeou
     """The newest published release if it is newer than current_version, otherwise None."""
     try:
         with _open(f"https://api.github.com/repos/{repository}/releases/latest", "application/vnd.github+json", timeout) as reply:
-            return _update_info(json.load(reply), current_version, repository)
-    except (HTTPError, URLError, TimeoutError, OSError) as primary:
+            payload = json.load(reply)
+        if not isinstance(payload, dict) or not _github_release_fields(payload):
+            raise UpdateError(tr("GitHub 返回的更新记录无法识别。"))
+        return _update_info(payload, current_version, repository)
+    except (OSError, ValueError, UpdateError) as primary:
         diagnostics.log.info("GitHub 检查更新不可用，尝试 CNB 镜像：%s", primary)
         try:
             with _open(f"{MIRROR_HOST}/{repository}/-/releases/latest", CNB_WEB_ACCEPT, timeout) as reply:
@@ -207,21 +210,29 @@ def release_history(current_version=__version__, repository=REPOSITORY, timeout=
     try:
         with _open(f"https://api.github.com/repos/{repository}/releases?per_page=30", "application/vnd.github+json", timeout) as reply:
             payload = json.load(reply)
-    except (HTTPError, URLError, TimeoutError, OSError) as primary:
+        if not isinstance(payload, list):
+            raise UpdateError(tr("GitHub 返回的更新记录无法识别。"))
+        rows = [r for r in payload if isinstance(r, dict) and _github_release_fields(r)]
+        if payload and not rows:
+            raise UpdateError(tr("GitHub 返回的更新记录无法识别。"))
+        published = sorted((r for r in rows if not r.get("draft") and not r.get("prerelease")),
+                           key=lambda r: version_key(r["tag_name"]), reverse=True)
+        releases = tuple(Release(r["tag_name"], r["html_url"], str(r.get("published_at") or "")[:10],
+                                 plain_notes(str(r.get("body") or ""))) for r in published)
+        return releases, (_update_info(published[0], current_version, repository) if published else None)
+    except (OSError, ValueError, UpdateError) as primary:
         diagnostics.log.info("GitHub 读取更新记录不可用，尝试 CNB 镜像：%s", primary)
         try:
             return _cnb_release_history(current_version, repository, timeout)
         except Exception as secondary:
             diagnostics.log.info("CNB 镜像读取更新记录不可用：%s", secondary)
             raise primary
-    if not isinstance(payload, list):
-        raise UpdateError(tr("GitHub 返回的更新记录无法识别。"))
-    published = sorted((r for r in payload if isinstance(r, dict) and not r.get("draft") and not r.get("prerelease")
-                        and r.get("tag_name") and str(r.get("html_url", "")).startswith("https://github.com/")),
-                       key=lambda r: version_key(str(r["tag_name"])), reverse=True)
-    releases = tuple(Release(str(r["tag_name"]), str(r["html_url"]), str(r.get("published_at") or "")[:10],
-                             plain_notes(str(r.get("body") or ""))) for r in published)
-    return releases, (_update_info(published[0], current_version, repository) if published else None)
+
+
+def _github_release_fields(payload):
+    tag, url = payload.get("tag_name"), payload.get("html_url")
+    return (isinstance(tag, str) and re.match(r"[vV]?\d", tag)
+            and isinstance(url, str) and url.startswith("https://github.com/"))
 
 
 def _update_info(payload, current_version, repository=REPOSITORY):
@@ -230,7 +241,10 @@ def _update_info(payload, current_version, repository=REPOSITORY):
     tag, url = str(payload.get("tag_name", "")), str(payload.get("html_url", ""))
     if not tag or not url.startswith("https://github.com/") or version_key(tag) <= version_key(current_version):
         return None
-    installer = next((asset for asset in payload.get("assets") or [] if _match_installer(asset)), {})
+    assets = payload.get("assets")
+    if assets is not None and (not isinstance(assets, list) or any(not isinstance(a, dict) for a in assets)):
+        raise UpdateError(tr("GitHub 返回的更新记录无法识别。"))
+    installer = next((asset for asset in assets or [] if _match_installer(asset)), {})
     digest = str(installer.get("digest", "") or "")
     # Without GitHub's own checksum there is nothing to verify the download against, so only the page is offered.
     if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest) or not str(
@@ -238,8 +252,11 @@ def _update_info(payload, current_version, repository=REPOSITORY):
         installer = {}
     name = installer.get("name", "")
     mirror_url = _mirror_asset_url(repository, tag, name) if installer else ""
+    size = installer.get("size", 0)
+    if type(size) is not int or size < 0:
+        raise UpdateError(tr("GitHub 返回的更新记录无法识别。"))
     return UpdateInfo(tag, url, installer.get("browser_download_url", ""), name,
-                      int(installer.get("size", 0) or 0), digest.removeprefix("sha256:").lower() if installer else "",
+                      size, digest.removeprefix("sha256:").lower() if installer else "",
                       installer.get("url", ""), str(payload.get("body", "") or ""), mirror_url)
 
 
@@ -347,10 +364,10 @@ def download_update(info, destination, progress=None):
 
 def _download_from(info, urls, destination, temporary, progress):
     last = None
-    missing_mirrors = set()
+    unavailable = set()
     attempted = 0
     for url in urls:
-        if url in missing_mirrors:
+        if url in unavailable:
             continue
         if attempted:
             time.sleep(2)
@@ -365,9 +382,9 @@ def _download_from(info, urls, destination, temporary, progress):
             raise
         except Exception as exc:
             # A brand-new release may still be syncing to the mirror; skip a 404 mirror instead of aborting.
-            if url == info.mirror_url and isinstance(exc, HTTPError) and exc.code == 404:
-                diagnostics.log.info("备用镜像尚未同步该版本（404），继续尝试其他地址。")
-                missing_mirrors.add(url)
+            if isinstance(exc, HTTPError) and (exc.code == 403 or (url == info.mirror_url and exc.code == 404)):
+                diagnostics.log.info("更新下载地址不可用（HTTP %d），继续尝试其他地址。", exc.code)
+                unavailable.add(url)
                 if last is None:
                     last = exc
                 continue

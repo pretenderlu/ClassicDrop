@@ -5,6 +5,7 @@ import plistlib
 import struct
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -17,7 +18,7 @@ from test_formats_playlists import write_wave
 from test_native_covers import ART_DB, covered_m4a
 from iPodDB.iTunesDB.cdb import is_iTunesCDB
 from iPodDB.iTunesDB.writer.signature import verify_hash58, verify_hash72, verify_hashab
-from iPodDB.library import Hash72Material, WriteChecksum, WriteTarget, create_empty_library
+from iPodDB.library import Hash72Material, Playlist, WriteChecksum, WriteTarget, create_empty_library, playlist_entries
 from library import CDB, DB, MUSIC, SD, SQLITE_DIR, SQLITE_NAMES, STAGE, Device
 from native_covers import NANO_7, cover_formats, device_covers, load_cover
 import shuffle_db
@@ -287,6 +288,88 @@ class Tier3ShuffleTests(unittest.TestCase):
         transfer(sd_only, [FIXTURES / "aac.m4a"], self.backups)
         self.assertTrue((root / DB).is_file())
         self.assertEqual(len(shuffle_db.parse_itunessd((root / SD).read_bytes())), 3)
+
+    def _sd_only_with_two_tracks(self, name):
+        root = self.site / name
+        dev = make_shuffle_device(root, version=2)
+        transfer(dev, [FIXTURES / "tone.mp3", FIXTURES / "lossless.m4a"], self.backups)
+        full = Device.open(root).library.snapshot
+        (root / DB).unlink()
+        return root, full
+
+    def test_sd_only_reuses_playlist_ids_and_preserves_membership_order(self):
+        root, full = self._sd_only_with_two_tracks("shuffle-order")
+        first, second = (t.track_id for t in full.tracks)
+        ids = ((1 << 64) - 33, 41)
+        playlists = (
+            Playlist(ids[0], "Not stored as text on the device", entries=playlist_entries((second, first, second))),
+            Playlist(ids[1], "Empty"),
+        )
+        (root / SD).write_bytes(shuffle_db.build_itunessd(replace(full, playlists=playlists), 2))
+        initial = Device.open(root)
+        self.assertTrue(initial.writable)
+        recovered = initial.library.snapshot
+        self.assertEqual(tuple(p.playlist_id for p in recovered.playlists), ids)
+        self.assertEqual(tuple(p.name for p in recovered.playlists), ("恢复的歌单 1", "恢复的歌单 2"))
+        self.assertEqual(recovered.playlists[0].track_ids,
+                         tuple(recovered.tracks[i].track_id for i in (1, 0, 1)))
+        self.assertFalse(recovered.playlists[1].entries)
+
+        transfer(initial, [FIXTURES / "aac.m4a"], self.backups)
+        after = (root / SD).read_bytes()
+        self.assertEqual(len(shuffle_db.parse_itunessd(after)), 3)
+        self.assertEqual(shuffle_db.parse_itunessd_playlists(after, 3),
+                         (shuffle_db.ShufflePlaylist(ids[0], (1, 0, 1)), shuffle_db.ShufflePlaylist(ids[1], ())))
+
+    def test_sd_only_missing_indexed_media_remains_read_only(self):
+        root, full = self._sd_only_with_two_tracks("shuffle-incomplete-media")
+        (root / full.tracks[0].metadata.location).unlink()
+        before = (root / SD).read_bytes()
+        dev = Device.open(root)
+        self.assertEqual(dev.readonly_reason, "shuffle_incomplete")
+        self.assertEqual(len(dev.library.snapshot.tracks), 1)
+        with self.assertRaisesRegex(ValueError, "只读"):
+            transfer(dev, [FIXTURES / "aac.m4a"], self.backups)
+        self.assertFalse((root / DB).exists())
+        self.assertEqual((root / SD).read_bytes(), before)
+
+    def test_sd_only_unreadable_playlist_membership_remains_read_only(self):
+        root, full = self._sd_only_with_two_tracks("shuffle-incomplete-playlist")
+        playlist = Playlist(11, "Playlist", entries=playlist_entries((full.tracks[0].track_id,)))
+        sd = bytearray(shuffle_db.build_itunessd(replace(full, playlists=(playlist,)), 2))
+        table, = struct.unpack_from("<I", sd, 40)
+        row, = struct.unpack_from("<I", sd, table + 24)
+        struct.pack_into("<I", sd, row + 44, len(full.tracks))
+        (root / SD).write_bytes(sd)
+
+        dev = Device.open(root)
+        self.assertEqual(dev.readonly_reason, "shuffle_incomplete")
+        self.assertEqual(len(dev.library.snapshot.tracks), 2)
+        with self.assertRaisesRegex(ValueError, "只读"):
+            transfer(dev, [FIXTURES / "aac.m4a"], self.backups)
+        self.assertFalse((root / DB).exists())
+        self.assertEqual((root / SD).read_bytes(), sd)
+
+    def test_sd_only_write_refuses_changed_sd_or_new_database(self):
+        root, _ = self._sd_only_with_two_tracks("shuffle-stale")
+        sd_path = root / SD
+        changed = bytearray(sd_path.read_bytes())
+        stale_sd = Device.open(root)
+        changed[28] ^= 1  # a valid, different shuffle volume setting
+        sd_path.write_bytes(changed)
+
+        with self.assertRaisesRegex(ValueError, "曲库已改变"):
+            transfer(stale_sd, [], self.backups, ratings={stale_sd.library.snapshot.tracks[0].track_id: 60})
+        self.assertFalse((root / DB).exists())
+        self.assertEqual(sd_path.read_bytes(), changed)
+
+        stale_db, fresh = Device.open(root), Device.open(root)
+        transfer(fresh, [FIXTURES / "aac.m4a"], self.backups)
+        before_db, before_sd = (root / DB).read_bytes(), sd_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "曲库已改变"):
+            transfer(stale_db, [], self.backups, ratings={stale_db.library.snapshot.tracks[0].track_id: 60})
+        self.assertEqual(((root / DB).read_bytes(), sd_path.read_bytes()), (before_db, before_sd))
+        self.assertEqual(len(Device.open(root).library.snapshot.tracks), 3)
 
     def test_models_tested_on_real_hardware_are_proven(self):
         for model, proven in (("MC293", True), ("MA444", True), ("MA002", False), ("MB754", False)):

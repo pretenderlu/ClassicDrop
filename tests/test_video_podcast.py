@@ -15,7 +15,7 @@ from imageio_ffmpeg import get_ffmpeg_exe
 from PIL import Image
 
 from test_classicdrop import FIXTURES, ROOT, mock_device
-from test_all_ipods import make_cdb_device
+from test_all_ipods import make_cdb_device, make_shuffle_device
 
 sys.path.insert(0, str(ROOT))
 from iPodDB.library import MediaType, WriteChecksum
@@ -26,7 +26,7 @@ from music_import import scan_inputs
 from native_covers import device_covers
 from podcast_dialog import PodcastFeedDialog
 import podcast_feed as pf
-from transfer import transfer
+from transfer import transfer, transfer_with_duplicates
 import video_convert as vc
 
 
@@ -69,6 +69,31 @@ class _FakeHttp:
 
 
 class VideoConvertAndTransferTests(unittest.TestCase):
+    def test_selected_subtitle_disappearing_cannot_send_a_video_without_it(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "classic"
+            dev = mock_device(root, model="MC293")
+            source = _make_video(site / "clip.mp4", size="320x240", duration=1)
+            subtitle = site / "clip.srt"
+            subtitle.write_text("1\n00:00:00,100 --> 00:00:00,800\n字幕\n", encoding="utf-8")
+            songs, errors = scan_inputs([source], {}, lambda _: None, lambda: False, video_profile=dev.video_profile)
+            self.assertEqual(errors, [])
+            song = songs[0]
+            self.assertEqual(song.subtitle, subtitle)
+            before = (root / dev.db_relative).read_bytes()
+            subtitle.unlink()
+            rejected = []
+            result = transfer_with_duplicates(dev, {song.key: song}, site / "backups", failed_out=rejected)
+            self.assertEqual(result[:3], (0, 0, 0))
+            self.assertEqual((root / dev.db_relative).read_bytes(), before)
+            self.assertEqual(len(rejected), 1)
+            self.assertIn("请重新选择", rejected[0][2])
+            out = site / "prepared.m4v"
+            with self.assertRaisesRegex(ValueError, "请重新选择"):
+                vc.convert_video(source, out, dev.video_profile, subtitle_path=subtitle)
+            self.assertFalse(out.exists())
+
     def test_video_profiles_transcode_subtitles_and_native_passthrough(self):
         with TemporaryDirectory() as tmp:
             site = Path(tmp).resolve()
@@ -233,6 +258,44 @@ class PodcastFeedTests(unittest.TestCase):
             self.assertEqual(out.read_bytes(), audio_bytes)
             self.assertTrue(marks)
 
+    def test_short_response_and_cancel_remove_only_download_temporary_data(self):
+        audio = (FIXTURES / "tone.mp3").read_bytes()
+        episode = pf.PodcastEpisode("Trailer", "https://example.com/clip.mp3", "audio/mpeg", 0, 0, "", "trailer")
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp)
+            existing = site / "01 - Trailer.mp3"
+            existing.write_bytes(audio)
+            truncated = _FakeHttp(audio[:len(audio)//2], {"Content-Length": str(len(audio))})
+            with patch.object(pf, "urlopen", return_value=truncated), self.assertRaisesRegex(ValueError, "下载不完整"):
+                pf.download_episode(episode, site)
+            self.assertEqual(list(site.iterdir()), [existing])
+            self.assertEqual(existing.read_bytes(), audio)
+            response = _FakeHttp(audio)
+            response.status = 206
+            with patch.object(pf, "urlopen", return_value=response), self.assertRaisesRegex(ValueError, "下载不完整"):
+                pf.download_episode(episode, site, index=2)
+            with patch.object(pf, "urlopen", return_value=_FakeHttp(audio)):
+                checks = iter((False, True))
+                self.assertIsNone(pf.download_episode(episode, site, index=2, cancelled=lambda: next(checks)))
+            self.assertEqual(list(site.iterdir()), [existing])
+
+    def test_episode_match_scopes_guid_and_title_to_a_show(self):
+        first = pf.PodcastFeed("Show A", "Host", "https://example.com/a", "", ())
+        second = pf.PodcastFeed("Show B", "Host", "https://example.com/b", "", ())
+        duplicate_name_new_feed = replace(first, feed_url=second.feed_url)
+        trailer = pf.PodcastEpisode("Trailer", "https://example.com/clip.mp3", "audio/mpeg", 0, 0, "", "first")
+        index = pf.PodcastSyncIndex([
+            (first.feed_url, first.title, first.author, "first", "Trailer"),
+            ("", second.title, second.author, "", "Chapter 2"),
+        ])
+        self.assertTrue(index.contains(first, trailer))
+        self.assertTrue(index.contains(first, replace(trailer, title="Renamed")))
+        self.assertFalse(index.contains(first, replace(trailer, guid="new")))
+        self.assertFalse(index.contains(second, trailer))
+        self.assertFalse(index.contains(duplicate_name_new_feed, trailer))
+        self.assertTrue(index.contains(second, replace(trailer, title=" Chapter 2 ")))
+        self.assertFalse(index.contains(first, replace(trailer, title="Chapter 2", guid="new")))
+
     def test_every_episode_is_read_newest_first_whatever_the_feed_order(self):
         items = "".join(
             f"<item><title>Ep {n}</title><pubDate>{(datetime(2020, 1, 1, tzinfo=timezone.utc) + timedelta(days=n)).strftime('%a, %d %b %Y %H:%M:%S +0000')}"
@@ -320,6 +383,73 @@ class VideoPodcastUITests(unittest.TestCase):
             time.sleep(0.015)
         self.fail("Timed out waiting for UI condition")
 
+    def test_reviewed_native_alac_transfers_as_aac_to_shuffle(self):
+        from mutagen.mp4 import MP4
+        window = self.make_window()
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "shuffle"
+            dev = make_shuffle_device(root, version=1)
+            self.assertFalse(dev.supports_alac)
+            ui = app.App(window)
+            ui.device = dev
+            source = FIXTURES / "lossless.m4a"
+            ui.add_files([source])
+            preview = self.wait_until(window, lambda: next((
+                w for w in window.winfo_children() if isinstance(w, app.ImportDialog) and w.rows and not w.scanning
+            ), None))
+            song = next(iter(preview.rows.values()))
+            self.assertEqual((song.copy_requires_alac, song.mode, song.choices), (True, "aac", ("aac",)))
+            preview.finish(False)
+            self.assertEqual(ui.pending[song.key].mode, "aac")
+            # Offline preview may still have selected copy; the real device must override that too.
+            original, errors = scan_inputs([source], {}, lambda _: None, lambda: False)
+            self.assertEqual(errors, [])
+            self.assertEqual(original[0].mode, "copy")
+            for reviewed in (ui.pending[song.key], original[0]):
+                added, skipped, _, _ = transfer_with_duplicates(
+                    dev, {song.key: reviewed}, site / "backup", decisions={song.key: "keep_both"})
+                self.assertEqual((added, skipped), (1, 0))
+                dev = Device.open(root)
+                saved = root / dev.library.snapshot.tracks[-1].metadata.location
+                self.assertTrue(MP4(saved).info.codec.startswith("mp4a"))
+
+    def test_download_cache_keeps_preview_source_and_discards_failed_items(self):
+        window = self.make_window()
+        bad = pf.PodcastEpisode("Broken", "https://example.com/bad.mp3", "audio/mpeg", 0, 0, "", "bad")
+        good = pf.PodcastEpisode("Trailer", "https://example.com/good.mp3", "audio/mpeg", 0, 0, "", "good")
+        feed = pf.PodcastFeed("Show", "Host", "https://example.com/show.xml", "", (bad, good))
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp)
+            received = []
+            cache_root = site / "cache"
+
+            def download(ep, dest_dir, **_):
+                local = dest_dir / (ep.guid + ".mp3")
+                if ep == bad:
+                    local.write_bytes(b"leftover")
+                    raise ValueError("bad data")
+                local.write_bytes((FIXTURES / "tone.mp3").read_bytes())
+                return local
+
+            with patch("podcast_dialog.PODCAST_CACHE", cache_root), patch.object(
+                    pf, "download_episode", side_effect=download), patch("podcast_dialog.messagebox.showwarning") as warning:
+                dialog = PodcastFeedDialog(window, on_ready=received.extend, subscriptions_path=site / "subs.json")
+                self.addCleanup(lambda: dialog.winfo_exists() and dialog.destroy())
+                dialog._render_feed(feed, None)
+                for _, var, _ in dialog.episode_rows:
+                    var.set(True)
+                dialog.download_selected()
+                self.wait_until(window, lambda: len(received) == 1)
+                warning.assert_called_once()
+            queued = replace(received.pop(), title="Renamed")
+            self.assertTrue(queued.path.is_file())
+            self.assertEqual(list(cache_root.iterdir()), [queued.path.parent])
+            saved_path = queued.path
+            del queued
+            gc.collect()
+            self.assertFalse(saved_path.exists())
+
     def test_long_show_is_listed_a_page_at_a_time(self):
         window = self.make_window()
         window.geometry("960x620+28000+28000")
@@ -329,7 +459,7 @@ class VideoPodcastUITests(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.object(pf, "fetch_feed", return_value=feed):
             subs = Path(tmp) / "podcasts.json"
             dialog = PodcastFeedDialog(window, on_ready=lambda songs: None, subscriptions_path=subs,
-                                       synced_guids=frozenset({"g1"}))
+                                       synced_episodes={(feed.feed_url, feed.title, feed.author, "g1", "第 1 期")})
             self.addCleanup(lambda: dialog.winfo_exists() and dialog.destroy())
             dialog.load_feed(feed.feed_url)
             self.wait_until(window, lambda: len(dialog.episode_rows) == 60)
@@ -526,7 +656,7 @@ class VideoPodcastUITests(unittest.TestCase):
                  patch.object(pf, "download_episode", return_value=dl_mp3):
                 pdlg = PodcastFeedDialog(
                     window, on_ready=lambda songs: ui.add_files((), initial=songs),
-                    subscriptions_path=subs_file, synced_guids=frozenset({"old-guid"}),
+                    subscriptions_path=subs_file, synced_episodes={(fake_feed.feed_url, fake_feed.title, fake_feed.author, "old-guid", ep_old.title)},
                 )
                 pdlg.input_var.set("测试电台")
                 pdlg.go_button.invoke()

@@ -124,10 +124,24 @@ class CheckTests(unittest.TestCase):
 
     def test_same_older_draft_and_prerelease_are_ignored(self):
         for payload in (release("v1.5.1"), release("v1.5.0"), release("v9.9.9", prerelease=True),
-                        release("v9.9.9", draft=True), release(""), ["unexpected"],
-                        release("v9.9.9", html_url="https://example.invalid/phish")):
-            with self.subTest(payload=payload), latest(payload):
+                        release("v9.9.9", draft=True)):
+            with self.subTest(payload=payload), latest(payload) as opened:
                 self.assertIsNone(check_for_updates("1.5.1"))
+                opened.assert_called_once()
+
+    def test_check_uses_cnb_if_github_metadata_is_unreadable(self):
+        bad_assets = release("v9.9.9")
+        bad_assets["assets"] = {"unexpected": "object"}
+        mirror = cnb_release("v9.9.9")
+        for corrupt in (b"<html>proxy sign-in</html>", b"\xff", b'{"message":"gateway"}',
+                        *[json.dumps(payload).encode() for payload in (["unexpected"], release(""), bad_assets,
+                          release("v9.9.9", html_url="https://example.invalid/phish"))]):
+            with self.subTest(corrupt=corrupt), patch.object(updates, "urlopen", side_effect=[
+                Reply(corrupt), Reply(json.dumps(mirror).encode())
+            ]) as opened:
+                info = check_for_updates("1.5.1")
+            self.assertEqual(info.url, "https://cnb.cool/pretenderlu/ClassicDrop/-/releases/tag/v9.9.9")
+            self.assertEqual(opened.call_count, 2)
 
     def test_missing_notes_are_empty(self):
         payload = release("v9.9.9")
@@ -195,7 +209,9 @@ class HistoryTests(unittest.TestCase):
             self.assertIsNone(release_history("9.9.9")[1])
         with latest([]):
             self.assertEqual(release_history("1.5.1"), ((), None))
-        with latest({"message": "API rate limit exceeded"}), self.assertRaisesRegex(UpdateError, "无法识别"):
+        with patch.object(updates, "urlopen", side_effect=[
+            Reply(b'{"message":"API rate limit exceeded"}'), URLError("mirror offline")
+        ]), self.assertRaisesRegex(UpdateError, "无法识别"):
             release_history("1.5.1")
 
     def test_plain_notes(self):
@@ -224,6 +240,16 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue(all(r.url.startswith("https://cnb.cool/") for r in releases))
         self.assertEqual(update.version, "v9.9.9")
         self.assertEqual(update.sha256, "" if system.MAC else DIGEST)
+
+    def test_history_uses_cnb_on_bad_github_metadata(self):
+        mirror = {"releases": [cnb_release("v9.9.9")]}
+        for corrupt in (b"<html>proxy error</html>", b'{"message":"gateway"}', b'["invalid"]'):
+            with self.subTest(corrupt=corrupt), patch.object(updates, "urlopen", side_effect=[
+                Reply(corrupt), Reply(json.dumps(mirror).encode())
+            ]) as opened:
+                releases, update = release_history("1.5.1")
+            self.assertEqual((releases[0].version, update.version), ("v9.9.9", "v9.9.9"))
+            self.assertEqual(opened.call_args.args[0].full_url, updates.MIRROR_RELEASES_URL)
 
 
 class DownloadTests(unittest.TestCase):
@@ -358,6 +384,28 @@ class DownloadTests(unittest.TestCase):
         self.assertIn("下载失败", str(result))
         self.assertEqual([c.args[0].full_url for c in opened.call_args_list],
                          [mirrored.download_url, mirrored.mirror_url, mirrored.alternate_url])
+
+    def test_forbidden_download_switches_addresses_but_bad_hash_stops(self):
+        from dataclasses import replace
+        mirror_url = "https://cnb.cool/pretenderlu/ClassicDrop/-/releases/download/v9.9.9/setup.exe"
+        info = replace(self.info, mirror_url=mirror_url)
+        forbidden = HTTPError(info.download_url, 403, "Forbidden", {}, None)
+        result, opened, _ = self.run_download([forbidden, Reply(self.content)], info)
+        self.assertEqual(result.read_bytes(), self.content)
+        self.assertEqual([c.args[0].full_url for c in opened.call_args_list], [info.download_url, mirror_url])
+        self.target.unlink()
+
+        result, opened, _ = self.run_download([forbidden, Reply(b"x" * len(self.content))], info)
+        self.assertIn("校验失败", str(result))
+        self.assertEqual((opened.call_count, self.leftovers()), (2, []))
+
+        denied_everywhere = [
+            forbidden, HTTPError(mirror_url, 403, "Forbidden", {}, None),
+            HTTPError(info.alternate_url, 403, "Forbidden", {}, None),
+        ]
+        result, opened, _ = self.run_download(denied_everywhere, info)
+        self.assertIsInstance(result, UpdateError)
+        self.assertEqual((opened.call_count, self.leftovers()), (3, []))
 
 
 class ReleaseConsistencyTests(unittest.TestCase):

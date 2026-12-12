@@ -308,13 +308,16 @@ class LyricsEngineAndDeviceTests(unittest.TestCase):
             stage_dir = root / tr.LYRICS_STAGE
             stage_dir.mkdir()
             (stage_dir / "old-1.m4a").write_bytes(orig_bytes)
-            live1.write_bytes(b"CORRUPTED_PARTIAL_WRITE")
+            # A valid pre-commit rollback has the known new audio in place. Unknown bytes
+            # may instead be a user's later edit and must not be overwritten.
+            lyr.write_embedded_lyrics(live1, "中断前的新歌词")
             plan = {
                 "version": 1,
                 "before": dev2.version,
                 "after": dev2.version,  # identical-DB-hash case without committed.ok -> must roll back!
                 "db": DB,
-                "files": [[nt1.metadata.location, len(orig_bytes), orig_sha, 23, "0" * 64, "old-1.m4a"]],
+                "files": [[nt1.metadata.location, len(orig_bytes), orig_sha, live1.stat().st_size,
+                           fingerprint(live1), "old-1.m4a"]],
             }
             (stage_dir / "plan.json").write_text(json.dumps(plan), encoding="utf8")
             self.assertTrue(tr.has_pending_recovery(root))

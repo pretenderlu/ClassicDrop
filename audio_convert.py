@@ -67,6 +67,17 @@ FLAC_PCM = {8: ("pcm_s8", "s8"), 16: ("pcm_s16le", "s16le"),
             24: ("pcm_s24le", "s24le"), 32: ("pcm_s32le", "s32le")}
 
 
+def is_alac_mp4(path, audio):
+    return Path(path).suffix.lower() in MP4_AUDIO_SUFFIXES and (getattr(audio.info, "codec", "") or "").lower() == "alac"
+
+
+def supported_audio_mode(mode, allow_alac, *, copy_requires_alac=False):
+    """A stock player without ALAC also cannot copy a native ALAC-in-MP4 source."""
+    if not allow_alac and (mode in ALAC_MODES or (mode == "copy" and copy_requires_alac)):
+        return "aac"
+    return mode
+
+
 def _decode_text(raw):
     for codec in ("utf-8-sig", "gb18030", "latin1"):
         try:
@@ -945,22 +956,19 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
         try:
             if reviewed:
                 song.check_source()
-                mode = formats.setdefault(item, song.mode)
-                if not allow_alac and mode in ALAC_MODES:
-                    formats[item] = "aac"
+                formats[item] = supported_audio_mode(formats.get(item, song.mode), allow_alac,
+                                                     copy_requires_alac=song.copy_requires_alac)
             elif isinstance(item, CueKey):
                 raise ValueError(tr("CUE 分轨需要通过导入预览确认后传入。"))
             elif is_video_file(item):
                 formats.setdefault(item, "video-fit")
             elif item.suffix.lower() in READERS:
                 audio = source_audio(item)
-                if not allow_alac and (
-                        formats.get(item) in ALAC_MODES
-                        or (item.suffix.lower() in MP4_AUDIO_SUFFIXES and (getattr(audio.info, "codec", "") or "").lower() == "alac")
-                        or needs_48k_alac(audio)):
-                    formats[item] = "aac"
-                elif needs_48k_alac(audio) and formats.get(item) != "alac-cd":
-                    formats[item] = "alac-48"
+                requested_mode = formats.get(item, "copy")
+                if needs_48k_alac(audio):
+                    if requested_mode != "alac-cd":
+                        requested_mode = "alac-48"
+                formats[item] = supported_audio_mode(requested_mode, allow_alac, copy_requires_alac=is_alac_mp4(item, audio))
                 if (supports_lyrics and formats.get(item, "copy") == "copy"
                         and supports_embedded_lyrics(item)):
                     emb_lyr = read_embedded_lyrics(item)

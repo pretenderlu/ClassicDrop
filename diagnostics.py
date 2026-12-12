@@ -41,7 +41,7 @@ def hide(*values):
     before = len(_secrets)
     for value in values:
         value = str(value).strip()
-        if len(value) < 3:
+        if not value:
             continue
         _secrets.add(value)
         if re.fullmatch(r"(?:0x)?[0-9a-fA-F]{8,}", value):
@@ -60,7 +60,11 @@ def scrub(text):
         _home_cache = home, re.compile("|".join(re.escape(c) for c in candidates), re.I)
     text = _home_cache[1].sub("~", text)
     for secret in _ordered_secrets:
-        text = text.replace(secret, "[已隐藏]")
+        if len(secret) < 3:
+            # A one-letter device name must not erase every occurrence inside other words.
+            text = re.sub(r"(?<!\w)" + re.escape(secret) + r"(?!\w)", "[已隐藏]", text)
+        else:
+            text = text.replace(secret, "[已隐藏]")
     return text
 
 

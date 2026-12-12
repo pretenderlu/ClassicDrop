@@ -229,6 +229,65 @@ class RatingClickTests(unittest.TestCase):
                 self.settle(lambda: order[-1] == "eject" and not self.ui.pending_ratings, seconds=15)
             self.assertEqual(Device.open(self.root).library.snapshot.tracks[1].rating, 100)
 
+    def test_failed_flush_keeps_unsaved_stars_and_newer_clicks_until_explicit_retry(self):
+        ui = self.ui
+        self.click("0", 2)
+        self.click("1", 3)
+        with patch.object(self.window, "destroy") as closed:
+            with patch.object(app, "transfer", side_effect=OSError("write failed")), \
+                    patch.object(ui, "_show_error") as prompt:
+                ui.close()
+                self.assertTrue(ui.busy)
+                self.click("0", 5)  # same row, a newer rating during the write
+                self.click("2", 4)
+                self.settle(lambda: prompt.called)
+            closed.assert_not_called()
+            self.assertEqual(ui.pending_ratings, dict(zip(self.ids, (100, 60, 80))))
+            self.assertIsNone(ui.rating_timer)
+            self.assertTrue(ui.rating_note.winfo_manager())
+            ui.close()
+            self.settle(lambda: closed.called)
+        self.assertEqual([t.rating for t in Device.open(self.root).library.snapshot.tracks], [100, 60, 80])
+
+    def test_refresh_failure_after_commit_does_not_queue_a_second_write(self):
+        ui = self.ui
+        self.click("0", 3)
+        with patch.object(self.window, "destroy") as closed, patch.object(app, "transfer", wraps=transfer) as writes:
+            with patch.object(Device, "reload", side_effect=OSError("read failed")), \
+                    patch.object(ui, "_show_error") as prompt:
+                ui.close()
+                self.settle(lambda: prompt.called)
+            closed.assert_not_called()
+            self.assertFalse(ui.pending_ratings)
+            self.assertEqual(self.glyphs(self.cell("0")), "★★★")
+            ui.close()
+            closed.assert_called_once()
+            writes.assert_called_once()
+        self.assertEqual(Device.open(self.root).library.snapshot.tracks[0].rating, 60)
+
+    def test_windows_update_waits_for_stars_before_starting_installer(self):
+        ui = self.ui
+        ui.latest_update = SimpleNamespace(version="v9", installer_name="test.exe")
+        target = self.site / "test.exe"
+        with patch.object(app.system, "MAC", False), patch.object(app, "download_update", return_value=target), \
+                patch.object(app, "subprocess") as proc, patch.object(self.window, "destroy") as closed:
+            with patch.object(ui, "_commit_ratings", side_effect=OSError("write failed")), \
+                    patch.object(ui, "_show_error") as prompt:
+                ui.download_update()
+                self.click("0", 2)  # still editable while downloading
+                self.settle(lambda: prompt.called)
+            closed.assert_not_called()
+            proc.Popen.assert_not_called()
+            self.assertEqual(ui.pending_ratings, {self.ids[0]: 40})
+            ui._install_update(target)
+            self.assertTrue(ui.busy)
+            self.click("1", 4)  # the last click while flushing also has to reach the device
+            proc.Popen.assert_not_called()
+            self.settle(lambda: closed.called)
+            proc.Popen.assert_called_once()
+            closed.assert_called_once()
+        self.assertEqual([t.rating for t in Device.open(self.root).library.snapshot.tracks], [40, 80, 0])
+
     def test_the_light_reload_never_re_reads_covers(self):
         with patch.object(app, "device_covers") as covers:
             self.ui._rating_hover(fake_event(y=self.row_y("0")))

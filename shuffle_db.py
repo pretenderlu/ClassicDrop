@@ -4,6 +4,7 @@ Neither iTunesSD version uses cryptographic signing. ClassicDrop keeps a plain u
 iTunesDB alongside iTunesSD so full track metadata and playlists remain browsable on reload.
 """
 
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import struct
@@ -201,7 +202,7 @@ def build_itunessd_v2(snapshot, *, voiceover=False):
         pl_specs.append((1, 0, list(range(track_count))))
     for pl in snapshot.playlists:
         members = [track_index[e.track_id] for e in pl.entries if e.track_id in track_index]
-        if not members:
+        if not members and pl.kind.name != "PLAYLIST":
             continue
         if pl.kind.name == "PODCAST" or getattr(pl, "podcast", False):
             stype = 3
@@ -281,38 +282,112 @@ def build_itunessd(snapshot, version):
     raise ValueError(tr("不支持的 iTunesSD 版本：{version}", version=version))
 
 
+@dataclass(frozen=True)
+class ShufflePlaylist:
+    playlist_id: int
+    indices: tuple[int, ...]
+
+
+def _bad_tracks():
+    return ValueError(tr("iTunesSD 曲目记录不完整。"))
+
+
+def _bad_playlists():
+    return ValueError(tr("iTunesSD 歌单记录不完整或含有不支持的记录。"))
+
+
+def _decode_path(raw, encoding):
+    try:
+        path = raw.decode(encoding).split("\x00", 1)[0].lstrip("/")
+    except UnicodeError as error:
+        raise _bad_tracks() from error
+    if not path:
+        raise _bad_tracks()
+    return path
+
+
 def parse_itunessd(data):
-    """Parse an iTunesSD v1 or v2 binary and return relative track paths (without leading slash)."""
+    """Read every indexed track in order, without dropping malformed records."""
     version = sd_version_from_bytes(data)
     if version == 1:
         count = int.from_bytes(data[0:3], "big")
+        if len(data) != _V1_HEADER_SIZE + count * _V1_ENTRY_SIZE:
+            raise _bad_tracks()
         paths = []
-        pos = _V1_HEADER_SIZE
-        for _ in range(count):
-            if pos + _V1_ENTRY_SIZE > len(data):
-                break
-            raw = data[pos + 33:pos + 33 + 522]
-            text = raw.decode("utf-16-le", "ignore").split("\x00", 1)[0].lstrip("/")
-            if text:
-                paths.append(text)
-            pos += _V1_ENTRY_SIZE
+        for pos in range(_V1_HEADER_SIZE, len(data), _V1_ENTRY_SIZE):
+            if int.from_bytes(data[pos:pos + 3], "big") != _V1_ENTRY_SIZE:
+                raise _bad_tracks()
+            paths.append(_decode_path(data[pos + 33:pos + 33 + 522], "utf-16-le"))
         return tuple(paths)
     if version == 2:
-        track_header_off = struct.unpack_from("<I", data, 36)[0]
-        if track_header_off + 20 > len(data) or data[track_header_off:track_header_off + 4] != b"hths":
-            raise ValueError(tr("iTunesSD 曲目表头无效。"))
-        count = struct.unpack_from("<I", data, track_header_off + 8)[0]
+        count = struct.unpack_from("<I", data, 12)[0]
+        track_header_off, track_end = struct.unpack_from("<II", data, 36)
+        if (track_header_off < _V2_HEADER_SIZE or track_header_off + 20 > track_end
+                or track_end > len(data) or data[track_header_off:track_header_off + 4] != b"hths"):
+            raise _bad_tracks()
+        header_length, actual_count = struct.unpack_from("<II", data, track_header_off + 4)
+        previous_end = track_header_off + header_length
+        if actual_count != count or header_length < 20 + 4 * count or previous_end > track_end:
+            raise _bad_tracks()
         paths = []
         for i in range(count):
             off_pos = track_header_off + 20 + 4 * i
-            if off_pos + 4 > len(data):
-                break
             rec = struct.unpack_from("<I", data, off_pos)[0]
-            if rec + 0x118 > len(data) or data[rec:rec + 4] != b"rths":
-                continue
-            raw = data[rec + 24:rec + 24 + 256]
-            text = raw.split(b"\x00", 1)[0].decode("utf-8", "replace").lstrip("/")
-            if text:
-                paths.append(text)
+            if rec < previous_end or rec + _V2_TRACK_SIZE > track_end or data[rec:rec + 4] != b"rths":
+                raise _bad_tracks()
+            size = struct.unpack_from("<I", data, rec + 4)[0]
+            previous_end = rec + size
+            if size < _V2_TRACK_SIZE or previous_end > track_end:
+                raise _bad_tracks()
+            raw = data[rec + 24:rec + 24 + 256].split(b"\x00", 1)[0]
+            paths.append(_decode_path(raw, "utf-8"))
         return tuple(paths)
     raise ValueError(tr("无法识别的 iTunesSD 格式。"))
+
+
+def parse_itunessd_playlists(data, track_count):
+    """Read ordinary v2 playlists, preserving native IDs and every occurrence.
+
+    iTunesSD stores no text titles. Its special podcast/audiobook playlists
+    cannot be recreated by our ordinary playlist writer, so do not pretend
+    their membership or playback semantics can safely be rewritten.
+    """
+    version = sd_version_from_bytes(data)
+    if version == 1:
+        return ()
+    if version != 2:
+        raise _bad_playlists()
+    expected, = struct.unpack_from("<I", data, 16)
+    offset, = struct.unpack_from("<I", data, 40)
+    if offset < _V2_HEADER_SIZE or offset + 20 > len(data) or data[offset:offset + 4] != b"hphs":
+        raise _bad_playlists()
+    size, count = struct.unpack_from("<IH", data, offset + 4)
+    previous_end = offset + size
+    if count != expected or size < 20 + 4 * count or previous_end > len(data):
+        raise _bad_playlists()
+    playlists, ids = [], set()
+    masters = 0
+    for i in range(count):
+        rec, = struct.unpack_from("<I", data, offset + 20 + 4 * i)
+        if rec < previous_end or rec + 44 > len(data) or data[rec:rec + 4] != b"lphs":
+            raise _bad_playlists()
+        length, n, _, identity, kind = struct.unpack_from("<IIIQI", data, rec + 4)
+        previous_end = rec + length
+        if length != 44 + 4 * n or previous_end > len(data):
+            raise _bad_playlists()
+        members = tuple(index for index, in struct.iter_unpack("<I", memoryview(data)[rec + 44:previous_end]))
+        if any(index >= track_count for index in members):
+            raise _bad_playlists()
+        if kind == 1:
+            masters += 1
+            if i or identity or n != track_count or any(pos != index for pos, index in enumerate(members)):
+                # Our writer derives master order directly from the track table.
+                raise _bad_playlists()
+        elif kind == 2 and identity and identity not in ids:
+            playlists.append(ShufflePlaylist(identity, members))
+            ids.add(identity)
+        else:
+            raise _bad_playlists()
+    if track_count and masters != 1:
+        raise _bad_playlists()
+    return tuple(playlists)

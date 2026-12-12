@@ -48,10 +48,13 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Checkout repository
+      - name: Checkout current mirror tooling
         if: steps.check.outputs.enabled == 'true'
         uses: actions/checkout@v7
         with:
+          # A release event points at its tag, which may have an older sync script.
+          # Always use the maintained implementation; SYNC_TAG still selects the release.
+          ref: refs/heads/main
           fetch-depth: 0
 
       - name: Sync Git main branch and tags to CNB

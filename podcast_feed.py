@@ -4,8 +4,10 @@ from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 import html
 import json
+import os
 from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
@@ -77,6 +79,45 @@ class PodcastFeed:
     feed_url: str
     cover_url: str
     episodes: tuple[PodcastEpisode, ...]
+
+
+def _show_key(title, author):
+    title, author = (title or "").strip().casefold(), (author or "").strip().casefold()
+    return ("show", title, author) if title and author else None
+
+
+class PodcastSyncIndex:
+    """Match episode IDs within their feed, not by title across the entire library."""
+
+    def __init__(self, rows=()):
+        self.guids = set()
+        self.titles = set()
+        self.titles_without_guid = set()
+        for rss, show, author, guid, title in rows:
+            # Older entries may lack the feed URL. Require both show name and author in that case.
+            scope = ("feed", rss.strip()) if rss and rss.strip() else _show_key(show, author)
+            if scope is None:
+                continue
+            if guid:
+                self.guids.add((scope, guid))
+            if title:
+                key = scope, title.strip().casefold()
+                self.titles.add(key)
+                if not guid:
+                    self.titles_without_guid.add(key)
+
+    def contains(self, feed, episode):
+        scopes = tuple(scope for scope in (
+            ("feed", feed.feed_url.strip()) if feed.feed_url and feed.feed_url.strip() else None,
+            _show_key(feed.title, feed.author),
+        ) if scope is not None)
+        guid = episode.guid
+        title = episode.title.strip().casefold() if episode.title else ""
+        if guid and any((scope, guid) in self.guids for scope in scopes):
+            return True
+        # When both records have a GUID, a title match must not hide a different episode.
+        titles = self.titles_without_guid if guid else self.titles
+        return bool(title) and any((scope, title) in titles for scope in scopes)
 
 
 @dataclass(frozen=True)
@@ -465,7 +506,7 @@ def set_track_number(path, number, total):
 
 
 def download_episode(episode, dest_dir, *, index=1, total=1, report=None, cancelled=None):
-    """Download one podcast episode audio/video enclosure to dest_dir with optional progress callback."""
+    """Publish an enclosure only after a complete download, with optional progress."""
     url = _validate_http_url(episode.audio_url)
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -473,38 +514,50 @@ def download_episode(episode, dest_dir, *, index=1, total=1, report=None, cancel
     suffix = _episode_suffix(episode)
     dest = dest_dir / f"{index:02d} - {safe}{suffix}"
     req = Request(url, headers={"User-Agent": _user_agent()})
-    with urlopen(req, timeout=DOWNLOAD_TIMEOUT, context=updates._ssl_context()) as resp:
-        header_len = resp.headers.get("Content-Length")
-        expected = int(header_len) if header_len and header_len.isdigit() else 0
-        if expected > MAX_EPISODE_BYTES:
-            raise ValueError(tr("该期播客文件超过 512 MB 上限。"))
-        written = 0
-        last_mark = -1
-        with dest.open("wb") as out:
-            while True:
-                if cancelled and cancelled():
-                    out.close()
-                    dest.unlink(missing_ok=True)
-                    return None
-                chunk = resp.read(128 * 1024)
-                if not chunk:
-                    break
-                written += len(chunk)
-                if written > MAX_EPISODE_BYTES:
-                    out.close()
-                    dest.unlink(missing_ok=True)
-                    raise ValueError(tr("该期播客文件超过 512 MB 上限。"))
-                out.write(chunk)
-                if report:
-                    if expected:
-                        pct = min(100, int(written * 100 / expected))
-                        if pct != last_mark and (pct == 100 or pct - last_mark >= 5):
-                            last_mark = pct
-                            report(percent(tr("下载播客 {index}/{total} · {title} · {pct}%", index=index, total=total, title=episode.title, pct=pct), pct))
-                    elif written // (1024 * 1024) != last_mark:
-                        last_mark = written // (1024 * 1024)
-                        report(counted(tr("下载播客 {index}/{total} · {title}（{value:.1f} MB）", index=index, total=total, title=episode.title, value=written / 2**20), index, total))
-    if not written:
-        dest.unlink(missing_ok=True)
-        raise ValueError(tr("播客音频下载为空：{title}", title=episode.title))
-    return dest
+    tmp = None
+    incomplete = tr("播客文件下载不完整，请重试：{title}", title=episode.title)
+    try:
+        with urlopen(req, timeout=DOWNLOAD_TIMEOUT, context=updates._ssl_context()) as resp:
+            # We never sent a Range request; a partial response is not a complete enclosure.
+            if getattr(resp, "status", None) == 206:
+                raise ValueError(incomplete)
+            header_len = resp.headers.get("Content-Length")
+            expected = int(header_len) if header_len and header_len.isdigit() else None
+            if expected is not None and expected > MAX_EPISODE_BYTES:
+                raise ValueError(tr("该期播客文件超过 512 MB 上限。"))
+            written = 0
+            last_mark = -1
+            with NamedTemporaryFile(dir=dest_dir, prefix=".episode-", suffix=".part", delete=False) as out:
+                tmp = Path(out.name)
+                while True:
+                    if cancelled and cancelled():
+                        return None
+                    chunk = resp.read(128 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > MAX_EPISODE_BYTES:
+                        raise ValueError(tr("该期播客文件超过 512 MB 上限。"))
+                    if expected is not None and written > expected:
+                        raise ValueError(incomplete)
+                    out.write(chunk)
+                    if report:
+                        if expected:
+                            pct = min(100, int(written * 100 / expected))
+                            if pct != last_mark and (pct == 100 or pct - last_mark >= 5):
+                                last_mark = pct
+                                report(percent(tr("下载播客 {index}/{total} · {title} · {pct}%", index=index, total=total, title=episode.title, pct=pct), pct))
+                        elif written // (1024 * 1024) != last_mark:
+                            last_mark = written // (1024 * 1024)
+                            report(counted(tr("下载播客 {index}/{total} · {title}（{value:.1f} MB）", index=index, total=total, title=episode.title, value=written / 2**20), index, total))
+        if not written:
+            raise ValueError(tr("播客音频下载为空：{title}", title=episode.title))
+        if expected is not None and written != expected:
+            raise ValueError(incomplete)
+        if cancelled and cancelled():
+            return None
+        os.replace(tmp, dest)
+        return dest
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)

@@ -3,8 +3,11 @@
 import hashlib
 import io
 import re
-from dataclasses import dataclass
+from shutil import rmtree
+from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import mkdtemp
+from weakref import finalize
 
 from PIL import Image, ImageOps
 from mutagen import MutagenError
@@ -19,12 +22,12 @@ import diagnostics
 from lyrics import (DEFAULT_LYRICS_MODE, find_sidecar_lyrics, mp3_needs_v23_lyrics, normalize_newlines,
                     read_embedded_lyrics, resolve_lyrics, supports_embedded_lyrics, write_embedded_lyrics)
 import system
-from audio_convert import (ASK_FORMAT, GENERIC_FOLDERS, READERS, _ape_pictures, exceeds_cd_alac, is_native_playable,
+from audio_convert import (ASK_FORMAT, GENERIC_FOLDERS, READERS, _ape_pictures, exceeds_cd_alac, is_alac_mp4, is_native_playable,
                            lossless_profile, needs_48k_alac, repaired_id3, riff_tags, source_audio, source_tags,
                            tag_text, TAG_KEYS)
 from video_convert import (DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE, DEFAULT_VIDEO_FRAMING,
                            VIDEO_EXTENSIONS, PreconvertedVideo, VideoFraming, extract_video_frame,
-                           find_sidecar_subtitle, is_native_ipod_video, is_video_file, probe_video,
+                           find_sidecar_subtitle, is_native_ipod_video, is_video_file, probe_video, require_subtitle_file,
                            video_transcode_signature)
 from i18n import tr
 
@@ -228,6 +231,18 @@ def _folder_cover(folder):
     return None
 
 
+class DownloadedSource:
+    """Own one temporary download until the last preview/queue reader lets it go."""
+
+    def __init__(self, root):
+        root.mkdir(parents=True, exist_ok=True)
+        self.path = Path(mkdtemp(dir=root, prefix="episode-"))
+        self._cleanup = finalize(self, rmtree, self.path, ignore_errors=True)
+
+    def cleanup(self):
+        self._cleanup()
+
+
 @dataclass(frozen=True)
 class ImportSong:
     path: Path
@@ -264,6 +279,9 @@ class ImportSong:
     track_number: int = 0
     total_tracks: int = 0
     original_track: tuple = (0, 0)
+    copy_requires_alac: bool = False
+    # Downloaded media is temporary; every preview/queue reference keeps its source alive.
+    source_cache: DownloadedSource | None = field(default=None, repr=False, compare=False)
 
     @property
     def track_changed(self):
@@ -342,6 +360,8 @@ class ImportSong:
             raise ValueError(tr("预览后歌曲已变化，请重新添加：{name}", name=self.path.name))
         if self.cue is not None and _stamp(self.cue.cue_path) != self.cue.cue_stamp:
             raise ValueError(tr("预览后 CUE 文件已变化，请重新添加：{name}", name=self.cue.cue_path.name))
+        if self.subtitle is not None:
+            require_subtitle_file(self.subtitle)
 
     def write_tags(self, dest, converted, *, lyrics_mode=DEFAULT_LYRICS_MODE, supports_lyrics=True):
         """Only called for a prepared PC copy, never an original."""
@@ -433,7 +453,7 @@ def _find_cover(path, embedded, album_folder, folder_covers):
 
 def _song_choices(path, audio, *, for_cue=False):
     suffix = path.suffix.lower()
-    alac_m4a = suffix in (".m4a", ".m4b") and (getattr(audio.info, "codec", "") or "").lower() == "alac"
+    alac_m4a = is_alac_mp4(path, audio)
     cd_option = ("alac-cd",) if exceeds_cd_alac(audio) else ()
     if needs_48k_alac(audio):
         return ("alac-48", "alac-cd")
@@ -501,7 +521,8 @@ def _read_song(path, folder_covers, *, default_kind="music", folder_lyrics=None)
                       media_kind=kind, release_date=release_date,
                       lyrics=lyr_text, original_lyrics=emb_lyrics, lyrics_source=lyr_src,
                       genre=genre, original_genre=tag_text(stored, "genre"),
-                      track_number=number[0], total_tracks=number[1], original_track=number)
+                      track_number=number[0], total_tracks=number[1], original_track=number,
+                      copy_requires_alac=is_alac_mp4(path, audio))
 
 
 def _read_video(path, folder_covers, *, default_kind="movie", video_profile=None):

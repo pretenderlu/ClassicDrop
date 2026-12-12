@@ -162,10 +162,29 @@ class RatingMixin:
             return
         selection, scroll = self.tree.selection(), self.tree.yview()[0]
 
+        committed = False
+
         def work(report):
+            nonlocal committed
             self._commit_ratings(dev, report, ratings)
+            committed = True
             new = dev.reload()
             return new, listening(new)
+
+        def failed():
+            if self.device is not dev:
+                return
+            if not committed:
+                # Keep new clicks, including a later edit of the same song. Don't auto-retry a
+                # failed disk operation; a new edit or an explicit flush can retry it.
+                self._cancel_rating_timer()
+                self.pending_ratings = {**ratings, **self.pending_ratings}
+            else:
+                # The disk write succeeded and only the refresh failed. Don't send the batch twice.
+                for tid, value in ratings.items():
+                    self.listening[tid] = (value, self.listening.get(tid, (0, 0))[1])
+            self.render(keep_view=True)
+            self._show_pending()
 
         def done(result):
             new, heard = result
@@ -180,9 +199,10 @@ class RatingMixin:
             if message:
                 self.status.set(message)
             if after:
-                after()
+                # Closing/ejecting/installing must also wait for clicks made during this write.
+                self._flush_ratings(after)
 
-        self._work(tr("正在保存评级…"), work, done)
+        self._work(tr("正在保存评级…"), work, done, on_error=failed)
 
     def _flush_ratings(self, then):
         """Save pending ratings first, then run then(); failure keeps the batch and stops here."""

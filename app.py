@@ -45,8 +45,8 @@ from library import (CDB, DB, SD, UNSIGNABLE_REASONS, Device, MediaType, Playlis
                      reclassify_tracks, rename_device, rename_playlist)
 from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_MODES, read_embedded_lyrics, supports_embedded_lyrics)
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, device_covers, load_cover, square_cover
-from transfer import (MANUAL_BACKUP_KEEP, PartialTransfer, apply_device_covers, backup_summary, export_tracks, format_bytes,
-                      has_pending_recovery, library_swap_pending, prune_backups, recover_interrupted,
+from transfer import (MANUAL_BACKUP_KEEP, PartialTransfer, apply_device_covers, backup_summary, can_recover_incomplete_shuffle,
+                      export_tracks, format_bytes, has_pending_recovery, library_swap_pending, prune_backups, recover_interrupted,
                       repair_missing_database, scan_device_lyrics, transfer, transfer_with_duplicates,
                       update_device_lyrics)
 from updates import PROJECT_URL, Release, check_for_updates, download_update, issue_url, plain_notes, release_history, version_key
@@ -560,10 +560,11 @@ class App(RatingMixin):
     def _commit_ratings(self, dev, report, ratings):
         transfer(dev, [], BACKUPS, report, ratings=ratings)
 
-    def _work(self, status, function, done, *, panel_title=None):
+    def _work(self, status, function, done, *, panel_title=None, on_error=None):
         """Run function(report) in the background and done(result) on the interface thread.
 
         With panel_title the transfer panel opens and follows the work instead of the small bar in the footer.
+        If supplied, on_error() runs on the interface thread before the error prompt.
         """
         if self.busy:
             return
@@ -588,7 +589,7 @@ class App(RatingMixin):
             except Exception as exc:
                 raw = str(exc) or type(exc).__name__
                 diagnostics.remember(raw, exc)
-                self.events.put(("error", diagnostics.friendly_error(exc)))
+                self.events.put(("error", (on_error, diagnostics.friendly_error(exc))))
         Thread(target=worker, daemon=True).start()
 
     def _show_error(self, title, message):
@@ -667,6 +668,9 @@ class App(RatingMixin):
                             callback, result = data
                             callback(result)
                         else:
+                            on_error, data = data
+                            if on_error is not None:
+                                on_error()
                             self.status.set(tr("操作未完成，请查看提示。"))
                             if self.transfer_panel.running:
                                 self.transfer_panel.finish(tr("传输未完成"), data, ok=False)
@@ -772,10 +776,7 @@ class App(RatingMixin):
             return  # not recorded, so the same change shows again on the next look
         seen, self._volumes_seen = self._volumes_seen, volumes
         dev = self.device
-        if dev is None:
-            if len(found) == 1:
-                self.load(found[0])
-        elif seen is not None and dev.root in seen and dev.root not in volumes:
+        if dev is not None and seen is not None and dev.root in seen and dev.root not in volumes:
             name = dev.library.snapshot.device_name or "iPod"
             self.stop_playback()
             self.pending_ratings = {}
@@ -786,6 +787,9 @@ class App(RatingMixin):
                 self.queue_target = None
             self.render()
             self.status.set(tr("「{name}」已断开。", name=name))
+        # Removal and insertion can arrive in the same poll. The next poll already considers found seen.
+        if self.device is None and len(found) == 1:
+            self.load(found[0])
 
     def pick_device(self):
         if not self.busy:
@@ -807,7 +811,8 @@ class App(RatingMixin):
                 self.queue_target = None
             self.render()
             self.status.set(tr("「{name}」已安全弹出，可以拔下数据线。", name=name))
-        self._work(tr("正在安全弹出「{name}」…", name=name), lambda _: dev.eject(), removed)
+        # _work logs the status; keep the personal device name only in the UI after ejection.
+        self._work(tr("正在安全弹出「{name}」…", name="iPod"), lambda _: dev.eject(), removed)
 
     def load(self, folder, guid=None, status=None, after_load=None, *, reload_covers=True):
         self._flush_ratings(lambda: self._load(folder, guid, status, after_load, reload_covers=reload_covers))
@@ -1664,16 +1669,13 @@ class App(RatingMixin):
         dev = self.device
         if self.busy or _disabled(self.window) or (dev and not getattr(dev, "supports_podcasts", True)):
             return
-        synced_guids = set()
-        synced_titles = set()
+        synced_episodes = set()
         synced_books = set()
         if dev:
             for t in dev.library.snapshot.tracks:
                 if is_podcast(t):
-                    if t.metadata.podcast_guid:
-                        synced_guids.add(t.metadata.podcast_guid)
-                    if t.title:
-                        synced_titles.add(t.title)
+                    synced_episodes.add((t.metadata.podcast_rss_url, t.album or "", t.artist or "",
+                                         t.metadata.podcast_guid, t.title))
                 elif is_audiobook(t) and t.title:
                     synced_books.add((t.album or "", t.title))
         PodcastFeedDialog(
@@ -1681,8 +1683,7 @@ class App(RatingMixin):
             on_ready=lambda songs: self.add_files((), initial=songs),
             allow_video=getattr(dev, "supports_video", False) if dev else True,
             video_profile=getattr(dev, "video_profile", None) if dev else None,
-            synced_guids=synced_guids,
-            synced_titles=synced_titles,
+            synced_episodes=synced_episodes,
             synced_books=synced_books,
         )
 
@@ -2090,7 +2091,12 @@ class App(RatingMixin):
                 if path not in failed_keys and (done_keys is None or path in done_keys):
                     self.pending.pop(path, None)
             stop_note = ""
-            if partial is not None:
+            cleanup_failed = partial is not None and partial.done_parts == partial.parts
+            if cleanup_failed:
+                # All batches were committed. The replacement error already describes recovery;
+                # do not report a fictional next batch or encourage another transfer.
+                stop_note = "\n" + str(partial.cause)
+            elif partial is not None:
                 left = sum(1 for path in reviewed if path in self.pending and path not in failed_keys)
                 where = tr("第 {value}/{parts} 批", value=partial.done_parts + 1, parts=partial.parts)
                 if partial.cancelled:
@@ -2150,8 +2156,10 @@ class App(RatingMixin):
                 title, ok = (tr("部分完成，已取消") if partial.cancelled else tr("部分完成")), False
             elif cancel.is_set():
                 message += tr("取消时已经开始提交，这一批已经写入。")
-            self.transfer_panel.finish(title, message + tr("可以安全弹出设备。"), failures=len(failed), ok=ok)
-            self.load(dev.root, _guid_hex(dev), message + tr("可以安全弹出设备。"), show_target)
+            if not cleanup_failed:
+                message += tr("可以安全弹出设备。")
+            self.transfer_panel.finish(title, message, failures=len(failed), ok=ok)
+            self.load(dev.root, _guid_hex(dev), message, show_target)
 
         cover_mode = self.cover_mode
         lyrics_mode = self.lyrics_mode
@@ -2784,7 +2792,8 @@ class App(RatingMixin):
                          state="normal" if can_enter_guid else "disabled")
         menu.add_command(label=tr("Apple 编码器"), command=self.apple_encoders,
                          state="disabled" if self.busy else "normal")
-        has_interrupted = bool(dev and dev.writable and not self.busy and has_pending_recovery(dev.root))
+        has_interrupted = bool(dev and not self.busy and (dev.writable or can_recover_incomplete_shuffle(dev))
+                               and has_pending_recovery(dev.root))
         menu.add_command(label=tr("恢复中断操作"),
                          command=lambda: self._work(tr("核对中断记录…"), lambda report: recover_interrupted(dev, BACKUPS, report),
                                                     lambda _: self.load(dev.root, _guid_hex(dev), tr("中断记录已处理。"))),
@@ -3167,6 +3176,14 @@ class App(RatingMixin):
         self._work(tr("正在下载更新 {version}…", version=info.version), work, self._install_update)
 
     def _install_update(self, installer):
+        # The user can still click stars during the download. Neither installer may start before
+        # the final write succeeds; launching first could terminate us with a write in progress.
+        if not isinstance(installer, Exception) and not (system.MAC and installer[0] == "manual"):
+            self._flush_ratings(lambda: self._launch_update(installer))
+        else:
+            self._launch_update(installer)
+
+    def _launch_update(self, installer):
         info = self.latest_update
         if system.MAC and not isinstance(installer, Exception):
             if installer[0] == "manual":
@@ -3178,7 +3195,7 @@ class App(RatingMixin):
             except OSError as exc:
                 installer = exc
             else:
-                self.close()  # normal close flushes pending ratings; the helper swaps once we exit
+                self.close()  # the helper swaps once we exit
                 return
         if not isinstance(installer, Exception):
             self.status.set(tr("更新包校验完成，正在安装…"))

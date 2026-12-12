@@ -7,13 +7,12 @@ from queue import Empty, Queue
 from threading import Event, Thread
 import tkinter as tk
 from tkinter import messagebox, ttk
-import uuid
 
 from PIL import ImageTk
 
 from cover_dialog import _bind_mousewheel, _fit_toplevel
 import diagnostics
-from music_import import Cover, scan_inputs, thumbnail
+from music_import import Cover, DownloadedSource, scan_inputs, thumbnail
 import podcast_feed
 import system
 import theme
@@ -38,7 +37,7 @@ class PodcastFeedDialog(tk.Toplevel):
 
     def __init__(self, parent, *, on_ready, allow_video=True, video_profile=None,
                  subscriptions_path=podcast_feed.SUBSCRIPTIONS_FILE,
-                 synced_guids=frozenset(), synced_titles=frozenset(), synced_books=frozenset()):
+                 synced_episodes=(), synced_books=frozenset()):
         super().__init__(parent)
         self.withdraw()
         self.title(tr("播客与有声书"))
@@ -52,8 +51,7 @@ class PodcastFeedDialog(tk.Toplevel):
         self.allow_video = allow_video
         self.video_profile = video_profile
         self.subscriptions_path = subscriptions_path
-        self.synced_guids = frozenset(synced_guids)
-        self.synced_titles = frozenset(t.casefold() for t in synced_titles if t)
+        self.synced_episodes = podcast_feed.PodcastSyncIndex(synced_episodes)
         # (album, title) of the audiobook chapters on the iPod; chapter titles alone repeat from book to book.
         self.synced_books = frozenset((a.casefold(), t.casefold()) for a, t in synced_books if t)
 
@@ -534,7 +532,7 @@ class PodcastFeedDialog(tk.Toplevel):
         if self._is_audiobook():
             album = self.feed.title.casefold() if self.feed is not None else ""
             return bool(ep.title) and (album, ep.title.casefold()) in self.synced_books
-        return (ep.guid and ep.guid in self.synced_guids) or (ep.title and ep.title.casefold() in self.synced_titles)
+        return self.feed is not None and self.synced_episodes.contains(self.feed, ep)
 
     def _render_feed(self, feed, cover_bytes):
         self.feed = feed
@@ -684,7 +682,6 @@ class PodcastFeedDialog(tk.Toplevel):
         gen = self.gen
 
         def worker():
-            dest_dir = PODCAST_CACHE / uuid.uuid4().hex[:12]
             downloaded = []
             errors = []
             show_cover = None
@@ -697,9 +694,12 @@ class PodcastFeedDialog(tk.Toplevel):
                 if cancelled.is_set():
                     return
                 messages.put(("dl_status", gen, tr("正在下载 {idx}/{n} · {title}…", idx=idx, n=len(selected), title=ep.title)))
+                cache = None
+                kept = False
                 try:
+                    cache = DownloadedSource(PODCAST_CACHE)
                     path = podcast_feed.download_episode(
-                        ep, dest_dir, index=idx, total=len(selected),
+                        ep, cache.path, index=idx, total=len(selected),
                         report=lambda text: messages.put(("dl_status", gen, text)),
                         cancelled=cancelled.is_set,
                     )
@@ -736,9 +736,14 @@ class PodcastFeedDialog(tk.Toplevel):
                         podcast_rss_url=feed.feed_url,
                         podcast_guid=ep.guid,
                         description=ep.description,
+                        source_cache=cache,
                     ))
+                    kept = True
                 except Exception as exc:
                     errors.append(tr("{title}：{value}", title=ep.title, value=diagnostics.friendly_error(exc)))
+                finally:
+                    if cache is not None and not kept:
+                        cache.cleanup()
             if not cancelled.is_set():
                 messages.put(("dl_done", gen, downloaded, errors))
 

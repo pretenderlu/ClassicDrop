@@ -12,7 +12,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from audio_convert import ALAC_MODES, prepared_files
+from audio_convert import prepared_files, supported_audio_mode
 import cpuarch
 import diagnostics
 import shuffle_db
@@ -284,14 +284,33 @@ def has_pending_recovery(root):
     )
 
 
+def can_recover_incomplete_shuffle(device):
+    """Recognize an explicit recovery path, not permission for a new device write."""
+    return bool(
+        device.synthesized_db
+        and device.readonly_reason == "shuffle_incomplete"
+        and (device.root / STAGE / "plan.json").is_file()
+    )
+
+
 @contextmanager
-def device_lock(device):
-    if not device.writable:
+def device_lock(device, *, recovery=False):
+    incomplete_recovery = recovery and can_recover_incomplete_shuffle(device)
+    if not device.writable and not incomplete_recovery:
         raise ValueError(tr("设备处于只读状态，无法写入。"))
     path = inside(device.root, "iPod_Control/iTunes/iTunesLock")
     lock_target = inside(device.root, device.lock_target_relative)
+    if incomplete_recovery and not lock_target.is_file():
+        # The companion file may be missing mid-swap. Hold the journal instead;
+        # recover_interrupted releases the read handle before settling the journal.
+        lock_target = _stage_file(device, "plan.json")
     with system.lock_file(path, lock_target) as release_database:
-        if not device.synthesized_db and fingerprint(inside(device.root, device.db_relative)) != device.version:
+        if device.synthesized_db:
+            # Recovery checks the on-disk transaction rather than expecting the
+            # companion database to still match the pre-transaction snapshot.
+            journal_recovery = recovery and _stage_file(device, "plan.json").is_file()
+            device.assert_shuffle_baseline(check_sd=not journal_recovery)
+        elif fingerprint(inside(device.root, device.db_relative)) != device.version:
             raise ValueError(tr("读取后曲库已改变。请刷新设备，再传入歌曲。"))
         yield release_database
 
@@ -406,6 +425,10 @@ def _swap_was_last_step(root, stage, plan):
             rel, size = (entry[0], entry[1]) if stage == STAGE else (entry[0], entry[3])
             path = inside(root, rel)
             if not path.is_file() or path.stat().st_size != size:
+                return False
+            if stage == LYRICS_STAGE and fingerprint(path) != entry[4]:
+                return False
+            if stage == STAGE and "replacement" in plan and fingerprint(path) != entry[2]:
                 return False
         for rel, _old_sha, new_sha, _backup_name in plan.get("extras", ()):
             if rel not in ALLOWED_EXTRAS:
@@ -547,6 +570,9 @@ def recover(device, backups=None):
                 raise ValueError(tr("暂存歌曲列表与电脑上的备份记录不符。"))
             settle_covers(device, receipt["covers"], cover_backup_dir, committed=committed)
         if deletion:
+            if committed:
+                for identity in plan.get("replacement_keep", ()):
+                    _check_replace_file(device, identity)
             settle_removal(device, plan, backups, committed=committed)
         elif before_matches:
             if not synthesized and current != device.version:
@@ -571,6 +597,8 @@ def recover(device, backups=None):
                 file.unlink()
         if plan.get("counts") and committed:
             _retire_play_counts(device, plan["counts"])
+        if committed and "replacement" in plan:
+            _handoff_replacement(device, plan)
     elif _stage_file(device, "media.part").exists() or _stage_file(device, "new.db").exists():
         raise ValueError(tr("缺少传输记录，已保留暂存文件：{folder}", folder=folder))
     if covers:
@@ -621,25 +649,36 @@ def recover_lyrics(device, backups=None):
             rolled_back = current == plan["before"]
             if not (committed or rolled_back):
                 raise ValueError(tr("曲库与歌词中断记录不一致。已保留暂存文件：{folder}", folder=folder))
+        # Validate the entire set before modifying any companion database or original. A live file
+        # matching neither version can be an independent tag edit made after the interruption.
+        restore = []
+        for rel, old_size, old_sha, new_size, new_sha, backup_name in plan.get("files", ()):
+            if not rel.casefold().startswith(MUSIC.casefold() + "/") or not _LYRICS_ORIG_FILE.fullmatch(backup_name):
+                raise ValueError(tr("歌词中断记录中的音频路径无效。"))
+            live = inside(device.root, rel)
+            saved = _lyrics_stage_file(device, backup_name)
+            actual = (live.stat().st_size, fingerprint(live)) if live.is_file() else None
+            if committed:
+                if actual != (new_size, new_sha):
+                    raise ValueError(tr("歌词音频已变化或丢失，已保留暂存副本：{rel}", rel=rel))
+                continue
+            if actual == (old_size, old_sha):
+                continue
+            if live.exists() and actual != (new_size, new_sha):
+                raise ValueError(tr("歌词音频已变化或丢失，已保留暂存副本：{rel}", rel=rel))
+            if not saved.is_file() or saved.stat().st_size != old_size or fingerprint(saved) != old_sha:
+                raise ValueError(tr("无法验证歌词回滚副本，已保留现场：{rel}", rel=rel))
+            restore.append((saved, live, old_sha, rel))
         extras = plan.get("extras", ())
         backup_dir = (Path(backups) / device.backup_key / plan["before"][:20]) if backups is not None else None
         if extras:
             # The music stage folder does not exist during a lyrics update, so restores are staged here.
             _settle_extras(device, extras, backup_dir, committed=committed,
                            part=_lyrics_stage_file(device, "extra.part"))
-        if rolled_back:
-            for rel, old_size, old_sha, new_size, new_sha, backup_name in plan.get("files", ()):
-                if not rel.casefold().startswith(MUSIC.casefold() + "/") or not _LYRICS_ORIG_FILE.fullmatch(backup_name):
-                    raise ValueError(tr("歌词中断记录中的音频路径无效。"))
-                live = inside(device.root, rel)
-                saved = _lyrics_stage_file(device, backup_name)
-                if live.is_file() and live.stat().st_size == old_size and fingerprint(live) == old_sha:
-                    continue
-                if not saved.is_file() or saved.stat().st_size != old_size or fingerprint(saved) != old_sha:
-                    raise ValueError(tr("无法验证歌词回滚副本，已保留现场：{rel}", rel=rel))
-                os.replace(saved, live)
-                if fingerprint(live) != old_sha:
-                    raise OSError(tr("回滚歌词修改的音频后校验失败：{rel}", rel=rel))
+        for saved, live, old_sha, rel in restore:
+            os.replace(saved, live)
+            if fingerprint(live) != old_sha:
+                raise OSError(tr("回滚歌词修改的音频后校验失败：{rel}", rel=rel))
     elif _lyrics_stage_file(device, "media.part").exists() or _lyrics_stage_file(device, "new.db").exists():
         raise ValueError(tr("缺少歌词中断记录，已保留暂存文件：{folder}", folder=folder))
     for entry in list(folder.iterdir()):
@@ -650,12 +689,15 @@ def recover_lyrics(device, backups=None):
 
 def recover_interrupted(device, backups=None, report=lambda _: None):
     from native_photos import recover_photos
-    with device_lock(device) as release_database:
+    incomplete_shuffle = can_recover_incomplete_shuffle(device)
+    with device_lock(device, recovery=True) as release_database:
         if device.synthesized_db:
             # The lock holds iTunesSD on a shuffle without an iTunesDB, and rolling back may have to replace
             # that very file, which Windows refuses while it is open. iTunesLock stays exclusive.
             release_database()
         recover(device, backups)
+        if incomplete_shuffle:
+            return
         recover_lyrics(device, backups)
         recover_photos(device, backups)
     # Resume any interrupted multi-phase duplicate replacement batch after low-level stages are settled.
@@ -890,6 +932,10 @@ def _copy_media(source, out, progress, chunk_size=1024 * 1024):
     return written
 
 
+class _CommitPending(OSError):
+    """The database has been verified on disk, but rolling the journal forward still needs recovery."""
+
+
 def _commit_stage(device, backups, database, new_hash, backup, plan, receipt, additions, covers,
                   extra_records, extra_bytes, release_database, removed, report, cancelled=None):
     """Write journal, stage and verify media/covers/companions, atomically swap DB, then settle."""
@@ -940,13 +986,18 @@ def _commit_stage(device, backups, database, new_hash, backup, plan, receipt, ad
             report(tr("写入并核对设备伴随曲库…"))
             if device.synthesized_db:
                 # Release lock reference on iTunesSD before replacing it on Windows.
+                device.assert_shuffle_baseline()
                 release_database()
             _publish_extras(device, extra_records, extra_bytes)
         # The last chance to stop. Everything so far is undone by recover(); from here on the batch goes in.
         check(cancelled)
         report(committing(tr("提交曲库…")))
         live = inside(device.root, device.db_relative)
-        if not device.synthesized_db and fingerprint(live) != device.version:
+        if device.synthesized_db:
+            device.assert_shuffle_baseline(check_sd=not extra_records)
+            if extra_records:
+                _settle_extras(device, extra_records, None, committed=True)
+        elif fingerprint(live) != device.version:
             raise ValueError(tr("传输期间曲库发生变化。"))
         # Windows replace needs the destination closed; iTunesLock stays exclusive.
         release_database()
@@ -964,14 +1015,15 @@ def _commit_stage(device, backups, database, new_hash, backup, plan, receipt, ad
     try:
         recover(device, backups)
     except (OSError, ValueError) as exc:
-        raise OSError(tr("曲库已写入，暂存记录尚未处理完。请刷新后点「恢复中断操作」。\n{exc}", exc=exc)) from exc
+        raise _CommitPending(tr("曲库已写入，暂存记录尚未处理完。请刷新后点「恢复中断操作」。\n{exc}", exc=exc)) from exc
 
 
 def transfer(device, files, backups, report=lambda _: None, *, desired=None, remove_ids=(),
              formats=None, playlist_id=None, new_playlist_name=None, delete_playlist_id=None, repair_covers=False, reviewed=None,
              ratings=None, cover_mode=DEFAULT_COVER_MODE, custom_covers=None, remove_music_only=True,
              allow_duplicate_files=frozenset(), extra_playlist_track_ids=(), added_locations_out=None,
-             failed_out=None, lyrics_mode=DEFAULT_LYRICS_MODE, cancelled=None, protected_backups=frozenset()):
+             failed_out=None, lyrics_mode=DEFAULT_LYRICS_MODE, cancelled=None, protected_backups=frozenset(),
+             _replacement=None):
     """ratings maps track ids to a new rating from 0 to 100, in steps of 20 for whole stars.
 
     protected_backups names backup folders (see backup.parent.name) the automatic pruning must keep, such as
@@ -1019,7 +1071,7 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
                          reviewed_items=reviewed_items, allow_duplicate_indices=allow_duplicate_indices,
                          extra_playlist_track_ids=extra_playlist_track_ids,
                          added_locations_out=added_locations_out, failed_out=failed_out,
-                         lyrics_mode=lyrics_mode, cancelled=cancelled, protected_backups=protected_backups)
+                         lyrics_mode=lyrics_mode, cancelled=cancelled, protected_backups=protected_backups, replacement=_replacement)
     except OSError as exc:
         explained = space.explain(exc, where=step[0], device_root=device.root, backups=backups)
         if explained is None:
@@ -1031,7 +1083,7 @@ def transfer(device, files, backups, report=lambda _: None, *, desired=None, rem
 def _transfer(device, files, backups, report, step, *, desired, removed, formats, playlist_id, new_playlist_name,
               delete_playlist_id, repair_covers, reviewed, ratings, cover_mode, custom_covers, remove_music_only,
               ordered_files, reviewed_items, allow_duplicate_indices, extra_playlist_track_ids,
-              added_locations_out, failed_out, lyrics_mode, cancelled, protected_backups):
+              added_locations_out, failed_out, lyrics_mode, cancelled, protected_backups, replacement):
     """The body of transfer(); step[0] says which disk is written to, for an out-of-space error."""
     prep_kept = []
     with prepared_files(ordered_files, formats, device.root, report, reviewed=reviewed,
@@ -1047,6 +1099,7 @@ def _transfer(device, files, backups, report, step, *, desired, removed, formats
         with device_lock(device) as release_database, ExitStack() as stack:
             recover(device, backups)
             recover_lyrics(device, backups)
+            _check_replace_state(device, replacement)
             prepared, noop = _prepare_commit(
                 device, ready, stack, report, desired=desired, removed=removed,
                 delete_playlist_id=delete_playlist_id, playlist_id=playlist_id,
@@ -1071,10 +1124,19 @@ def _transfer(device, files, backups, report, step, *, desired, removed, formats
                 counts=counts, removed=removed, ratings=ratings, desired=desired,
                 genius=genius, extra_bytes=extra_bytes, report=report,
             )
+            if replacement is not None:
+                _replacement_plan(device, replacement, database, plan, additions, added_locations_out, removed)
             step[0] = "ipod"
-            _commit_stage(device, backups, database, new_hash, backup, plan, receipt,
-                          additions, covers, extra_records, extra_bytes, release_database, removed, report,
-                          cancelled=cancelled)
+            try:
+                _commit_stage(device, backups, database, new_hash, backup, plan, receipt,
+                              additions, covers, extra_records, extra_bytes, release_database, removed, report,
+                              cancelled=cancelled)
+            except _CommitPending as exc:
+                raise PartialTransfer(exc, added=len(additions), skipped=skipped, replaced=0, backup=backup,
+                                      done_keys=ordered_files, parts=1, done_parts=1) from exc
+            if replacement is not None:
+                replacement.expected = new_hash
+                replacement.journal = plan.get("replacement")
             step[0] = "done"
             try:
                 prune_backups(backups, device=device, keep=DEFAULT_BACKUP_KEEP,
@@ -1090,11 +1152,127 @@ def _transfer(device, files, backups, report, step, *, desired, removed, formats
             return len(additions), skipped, backup
 
 
+@dataclass
+class _Replacement:
+    """In-memory state of one send. Only 'journal' is persisted, by the same stage as the DB."""
+
+    expected: str
+    journal: dict | None = None
+    targets: dict | None = None  # present during add batches, absent during settlement
+    stats: dict | None = None
+    playlist_id: int | None = None
+
+
+def _read_replace_journal(device):
+    path = inside(device.root, REPLACE_JOURNAL)
+    if not path.is_file():
+        return None
+    if path.stat().st_size > 16 * 1024 * 1024:
+        raise ValueError(tr("替换中断记录超出可读取范围。"))
+    data = json.loads(path.read_text(encoding="utf8"))
+    if isinstance(data, dict) and data.get("version") == 1:
+        # v1 recorded only transient track numbers. Even db_track_id can be reused after deletion.
+        raise ValueError(tr("旧版替换记录缺少音频校验信息。已停止自动删除，请先备份并人工核对新旧曲目。"))
+    if not isinstance(data, dict) or data.get("version") != 2 or not data.get("pairs"):
+        raise ValueError(tr("替换中断记录格式无效，已保留现场。"))
+    return data
+
+
+def _check_replace_state(device, replacement):
+    """Called under the database lock, after any stage has handed off its successor journal."""
+    pending = _read_replace_journal(device)
+    if replacement is None:
+        if pending is not None:
+            raise ValueError(tr("替换操作尚未完成。请先点「工具与备份 → 恢复中断操作」。"))
+        return
+    if (pending != replacement.journal or device.version != replacement.expected
+            or (pending is not None and pending.get("database") != device.version)):
+        raise ValueError(tr("曲库与替换记录不一致。已保留新旧曲目，请先核对。"))
+
+
+def _check_replace_file(device, identity):
+    rel, size, sha = identity
+    path = inside(device.root, rel)
+    if (not rel.casefold().startswith(MUSIC.casefold() + "/") or not path.is_file()
+            or path.stat().st_size != size or fingerprint(path) != sha):
+        raise ValueError(tr("替换曲目的音频已变化或丢失，已停止清理：{rel}", rel=rel))
+
+
+def _replacement_plan(device, replacement, database, plan, additions, locations, removed):
+    """Record the next journal in plan.json *before* committing the corresponding database.
+
+    Recovery publishes it only when that DB is live. A failed/rolled-back batch therefore leaves
+    the previous pairs intact, whereas a disconnect after a swap cannot strand the new songs.
+    """
+    previous = replacement.journal
+    if replacement.targets is None:
+        # Migration/removal: verify both identities under the same lock as the change.
+        by_id = {t.track_id: t.metadata.location for t in device.library.snapshot.tracks}
+        identities = previous["identities"]
+        for old, new in previous["pairs"]:
+            for tid in (old, new):
+                identity = identities[str(tid)]
+                if by_id.get(tid) != identity[0]:
+                    raise ValueError(tr("曲库与替换记录不一致。已保留新旧曲目，请先核对。"))
+                _check_replace_file(device, identity)
+        if removed:
+            # Retain the old audio in quarantine if the replacement goes missing during the swap.
+            plan["replacement_keep"] = [identities[str(n)] for _, n in previous["pairs"]]
+            plan["replacement"] = None
+        else:
+            plan["replacement"] = dict(previous, database=plan["after"], migrated=True)
+        return
+
+    pairs = list(previous["pairs"]) if previous else []
+    identities = dict(previous["identities"]) if previous else {}
+    stats = dict(previous["stats"]) if previous else {}
+    deps = {a.dependency.relative_path: a.dependency for a in additions}
+    targets = [(old, deps[loc]) for key, old in replacement.targets.items()
+               if (loc := locations.get(key)) in deps]
+    if targets:
+        old_tracks = {t.track_id: t for t in device.library.snapshot.tracks}
+        new_ids = {t.metadata.location: t.track_id for t in IPodLibrary(database).snapshot.tracks}
+        for old, dep in targets:
+            new = new_ids[dep.relative_path]
+            rel = old_tracks[old].metadata.location
+            path = inside(device.root, rel)
+            identities[str(old)] = [rel, path.stat().st_size, fingerprint(path)]
+            identities[str(new)] = [dep.relative_path, dep.size, dep.sha256]
+            pairs.append([old, new])
+            stats[str(new)] = list(replacement.stats[old])
+    if pairs:
+        journal = dict(version=2, database=plan["after"], pairs=pairs, identities=identities,
+                       stats=stats, target_playlist_id=replacement.playlist_id, migrated=False)
+        if len(json.dumps(journal, ensure_ascii=False).encode("utf8")) > 16 * 1024 * 1024:
+            raise ValueError(tr("替换中断记录超出可读取范围。"))
+        plan["replacement"] = journal
+
+
+def _handoff_replacement(device, plan):
+    """Idempotent: a crash may leave both the music stage and the new replacement journal."""
+    successor = plan["replacement"]
+    current = _read_replace_journal(device)
+    if current == successor:
+        return
+    if current is not None and current.get("database") != plan["before"]:
+        raise ValueError(tr("曲库与替换记录不一致。已保留新旧曲目，请先核对。"))
+    if successor is None:
+        inside(device.root, REPLACE_JOURNAL).unlink(missing_ok=True)
+    else:
+        if successor.get("database") != plan["after"]:
+            raise ValueError(tr("曲库与替换记录不一致。已保留新旧曲目，请先核对。"))
+        _write_replace_journal(device, successor)
+
+
 def _write_replace_journal(device, payload):
     dest = inside(device.root, REPLACE_JOURNAL)
     tmp = inside(device.root, REPLACE_JOURNAL + ".tmp")
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf8")
+    # A failed rename can leave a partial scratch file. The durable stage still owns the payload.
+    tmp.unlink(missing_ok=True)
     write_file(tmp, raw)
+    if fingerprint(tmp) != hashlib.sha256(raw).hexdigest():
+        raise OSError(tr("替换中断记录格式无效，已保留现场。"))
     os.replace(tmp, dest)
 
 
@@ -1128,56 +1306,41 @@ def _apply_replace_migration(snap, old_to_new, new_to_stats, *, target_playlist_
 
 
 def _settle_replace_journal(device, backups, report=lambda _: None):
-    """Resume and finish an interrupted duplicate-replacement batch from ClassicDrop.replace.json."""
-    journal_path = inside(device.root, REPLACE_JOURNAL)
-    if not journal_path.is_file():
+    """The add, migration and removal commits each advance the journal under the device lock."""
+    data = _read_replace_journal(device)
+    if data is None:
         return 0
-    if journal_path.stat().st_size > 16 * 1024 * 1024:
-        raise ValueError(tr("替换中断记录超出可读取范围。"))
-    data = json.loads(journal_path.read_text(encoding="utf8"))
-    if data.get("version") != 1 or not isinstance(data.get("pairs"), list):
-        raise ValueError(tr("替换中断记录格式无效，已保留现场。"))
-    pairs = [(int(o), int(n)) for o, n in data["pairs"]]
-    stats_raw = data.get("stats") or {}
-    new_to_stats = {int(k): (int(v[0]), int(v[1])) for k, v in stats_raw.items()}
-    target_pl_id = data.get("target_playlist_id")
-    guid_hex = device.guid.hex() if device.guid else None
-
-    cur_dev = device
-    snap = cur_dev.library.snapshot
-    live_ids = {t.track_id for t in snap.tracks}
-    active_pairs = [(o, n) for o, n in pairs if n in live_ids]
-
-    if not data.get("migrated") and active_pairs:
-        report(tr("正在将原曲歌单与评级迁移至新曲目（{n} 项）…", n=len(active_pairs)))
-        old_to_new = {o: n for o, n in active_pairs if o in live_ids}
-        migrated = _apply_replace_migration(
-            snap, old_to_new, new_to_stats, target_playlist_id=target_pl_id,
-        )
-        if migrated != snap:
-            transfer(cur_dev, (), backups, report, desired=migrated)
-            cur_dev = Device.open(cur_dev.root, guid_hex)
-            snap = cur_dev.library.snapshot
-            live_ids = {t.track_id for t in snap.tracks}
-        data["migrated"] = True
-        _write_replace_journal(cur_dev, data)
-
-    remaining_old = [o for o, n in pairs if o in live_ids and n in live_ids]
-    if remaining_old:
-        report(tr("正在清理被替换的原曲目（{n} 项）…", n=len(remaining_old)))
-        transfer(cur_dev, (), backups, report, remove_ids=remaining_old, remove_music_only=False)
-
-    journal_path.unlink(missing_ok=True)
-    inside(cur_dev.root, REPLACE_JOURNAL + ".tmp").unlink(missing_ok=True)
+    if data.get("database") != device.version:
+        raise ValueError(tr("曲库与替换记录不一致。已保留新旧曲目，请先核对。"))
+    pairs = data["pairs"]
     try:
-        prune_backups(backups, device=cur_dev, keep=DEFAULT_BACKUP_KEEP)
-    except OSError as exc:
-        diagnostics.log.warning("自动清理旧曲库备份失败（不影响本次替换）：%s", exc)
-    return len(active_pairs)
+        ids = [tid for pair in pairs for tid in pair]
+        if (not isinstance(pairs, list) or any(len(pair) != 2 for pair in pairs)
+                or not all(type(tid) is int and tid > 0 for tid in ids)
+                or len(ids) != len(set(ids)) or not set(ids) <= {t.track_id for t in device.library.snapshot.tracks}
+                or set(data["identities"]) != {str(tid) for tid in ids}
+                or set(data["stats"]) != {str(n) for _, n in pairs}):
+            raise ValueError
+        new_to_stats = {int(k): (int(v[0]), int(v[1])) for k, v in data["stats"].items()}
+    except (TypeError, KeyError, ValueError, IndexError, AttributeError) as exc:
+        raise ValueError(tr("替换中断记录格式无效，已保留现场。")) from exc
+    replacement = _Replacement(device.version, journal=data)
+    if not data.get("migrated"):
+        report(tr("正在将原曲歌单与评级迁移至新曲目（{n} 项）…", n=len(pairs)))
+        snap = device.library.snapshot
+        migrated = _apply_replace_migration(snap, dict(pairs), new_to_stats,
+                                            target_playlist_id=data.get("target_playlist_id"))
+        if migrated != snap:
+            transfer(device, (), backups, report, desired=migrated, _replacement=replacement)
+            device = Device.open(device.root, device.guid.hex() if device.guid else None)
+    report(tr("正在清理被替换的原曲目（{n} 项）…", n=len(pairs)))
+    transfer(device, (), backups, report, remove_ids=[o for o, _ in pairs], remove_music_only=False,
+             _replacement=replacement)
+    return len(pairs)
 
 
-class PartialTransfer(Exception):
-    """A send split into batches stopped (cancelled or failed) after some batches were committed.
+class PartialTransfer(OSError):
+    """A send stopped after a confirmed commit, including a failure while settling replacements.
 
     done_keys are the reviewed keys now on the iPod or settled (skipped duplicates), cause the exception that
     stopped the rest. added, skipped, replaced and backup count what the committed batches did.
@@ -1211,8 +1374,7 @@ def send_batches(device, keys, reviewed, formats, *, lyrics_mode=DEFAULT_LYRICS_
             report(counted(tr("正在估算所需空间 {index}/{total}", index=index, total=total), index, total))
         song = reviewed[key]
         mode = formats.get(key, song.mode)
-        if not device.supports_alac and mode in ALAC_MODES:
-            mode = "aac"
+        mode = supported_audio_mode(mode, device.supports_alac, copy_requires_alac=song.copy_requires_alac)
         staged = mode != "copy" or song.needs_copy_for(lyrics_mode, supports_lyrics)
         sizes.append(space.item_size(song, mode, staged=staged, video_profile=device.video_profile))
     return space.plan(sizes, device_root=device.root, cover_bytes=space.cover_reserve(device),
@@ -1232,8 +1394,8 @@ def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *
     its own. When a later batch is cancelled or fails, the replacements of the committed ones still finish and
     PartialTransfer is raised; a failure in the first batch raises as it is.
 
-    Replacing writes a resumable batch journal (ClassicDrop.replace.json) after Phase 1 commits the new track,
-    so any interruption between add, playlist/rating migration, and old-track removal is cleanly resumed by
+    Every replacement phase stages its successor journal before swapping the database. The committed
+    pairs survive a disconnect between batches or during playlist/rating migration and are resumed by
     recover_interrupted(). Returns (added_new, skipped_total, replaced_count, backup).
     """
     decisions = decisions or {}
@@ -1255,9 +1417,10 @@ def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *
         elif action == "replace" and old_id is not None:
             active_keys.append(key)
             allow_dup_keys.add(key)
-            if old_id not in claimed_old_ids:
-                claimed_old_ids.add(old_id)
-                replace_targets[key] = old_id
+            if old_id in claimed_old_ids:
+                raise ValueError(tr("同一首原曲只能选一个替换版本，请调整重复项选择。"))
+            claimed_old_ids.add(old_id)
+            replace_targets[key] = old_id
         elif action == "keep_both":
             active_keys.append(key)
             allow_dup_keys.add(key)
@@ -1286,12 +1449,14 @@ def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *
         by_id_before = {t.track_id: t for t in snap_before.tracks}
         for old_id in replace_targets.values():
             old_track = by_id_before.get(old_id)
-            if old_track is not None:
-                old_stats[old_id] = heard.get(old_id, (old_track.rating, old_track.play_count))
+            if old_track is None:
+                raise ValueError(tr("有曲目已不在当前曲库中。请刷新后再操作。"))
+            old_stats[old_id] = heard.get(old_id, (old_track.rating, old_track.play_count))
 
     active_reviewed = {k: reviewed[k] for k in active_keys}
     active_formats = {k: reviewed[k].mode for k in active_keys}
-    added_locations = {}
+    replacement = (_Replacement(device.version, targets=replace_targets, stats=old_stats, playlist_id=playlist_id)
+                   if replace_targets else None)
     batches = send_batches(device, active_keys, active_reviewed, active_formats, lyrics_mode=lyrics_mode,
                            report=report, cancelled=cancelled)
     guid_hex = device.guid.hex() if device.guid else None
@@ -1312,26 +1477,32 @@ def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *
                 first[0] = False
         else:
             batch_report = report
-        if part > 1:
-            current = Device.open(device.root, guid_hex)
-            if new_name is not None:
-                made = next((pl for pl in current.library.snapshot.playlists
-                             if pl.name.casefold() == new_name.strip().casefold()), None)
-                if made is not None:
-                    target, new_name = made.playlist_id, None
         try:
+            if part > 1:
+                current = Device.open(device.root, guid_hex)
+                if new_name is not None:
+                    made = next((pl for pl in current.library.snapshot.playlists
+                                 if pl.name.casefold() == new_name.strip().casefold()), None)
+                    if made is not None:
+                        target, new_name = made.playlist_id, None
             batch_added, batch_skipped, batch_backup = transfer(
                 current, keys, backups, batch_report,
                 reviewed={k: active_reviewed[k] for k in keys}, formats={k: active_formats[k] for k in keys},
                 playlist_id=target, new_playlist_name=new_name,
                 cover_mode=cover_mode, allow_duplicate_files=frozenset(allow_dup_keys.intersection(keys)),
                 extra_playlist_track_ids=extra,
-                added_locations_out=added_locations,
+                added_locations_out={}, _replacement=replacement,
                 failed_out=failed_out,
                 lyrics_mode=lyrics_mode,
                 cancelled=cancelled,
                 protected_backups=frozenset({backup.parent.name}) if backup is not None else frozenset(),
             )
+        except PartialTransfer as partial:
+            # The DB swap succeeded. Leave the pending stage untouched for explicit recovery.
+            raise PartialTransfer(partial.cause, added=added + partial.added,
+                                  skipped=pre_skipped + post_skipped + partial.skipped, replaced=0,
+                                  backup=backup or partial.backup, done_keys=(*skipped_keys, *done_keys, *keys),
+                                  parts=len(batches), done_parts=done_parts + 1) from partial
         except Exception as exc:
             if done_parts == 0:
                 raise
@@ -1350,33 +1521,15 @@ def transfer_with_duplicates(device, reviewed, backups, report=lambda _: None, *
             diagnostics.log.info("分批传输：第 %d/%d 批已提交（%d 项）", part, len(batches), batch_added)
 
     replaced_count = 0
-    if replace_targets and added_locations:
-        guid_hex = device.guid.hex() if device.guid else None
-        dev2 = Device.open(device.root, guid_hex)
-        snap2 = dev2.library.snapshot
-        by_loc = {t.metadata.location: t.track_id for t in snap2.tracks if t.metadata.location}
-        replace_pairs = []
-        for song_key, old_id in replace_targets.items():
-            loc = added_locations.get(song_key)
-            new_id = by_loc.get(loc) if loc else None
-            if new_id is not None and new_id != old_id:
-                replace_pairs.append((old_id, new_id))
-
-        if replace_pairs:
-            journal_payload = {
-                "version": 1,
-                "pairs": [[o, n] for o, n in replace_pairs],
-                "stats": {str(n): list(old_stats[o]) for o, n in replace_pairs if o in old_stats},
-                "target_playlist_id": playlist_id,
-                "migrated": False,
-            }
-            _write_replace_journal(dev2, journal_payload)
-            try:
-                replaced_count = _settle_replace_journal(dev2, backups, report)
-            except Exception as exc:
-                raise OSError(
-                    tr("新曲目已安全写入 iPod，但替换收尾（迁移歌单或清理原曲）中断。重新连接后点「工具与备份 → 恢复中断操作」即可自动完成剩余替换。\n{exc}", exc=exc)
-                ) from exc
+    if replacement is not None and replacement.journal is not None:
+        try:
+            fresh = Device.open(device.root, guid_hex)
+            _check_replace_state(fresh, replacement)
+            replaced_count = _settle_replace_journal(fresh, backups, report)
+        except Exception as exc:
+            stopped = OSError(
+                tr("新曲目已安全写入 iPod，但替换收尾（迁移歌单或清理原曲）中断。重新连接后点「工具与备份 → 恢复中断操作」即可自动完成剩余替换。\n{exc}", exc=exc)
+            )
 
     if stopped is not None:
         raise PartialTransfer(stopped, added=max(0, added - replaced_count), skipped=pre_skipped + post_skipped,
@@ -1481,6 +1634,7 @@ def update_device_lyrics(device, updates, backups, report=lambda _: None):
     ) as workdir:
         recover(device, backups)
         recover_lyrics(device, backups)
+        _check_replace_state(device, None)
         snap = device.library.snapshot
         by_id = {t.track_id: t for t in snap.tracks}
 
