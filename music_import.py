@@ -280,6 +280,8 @@ class ImportSong:
     total_tracks: int = 0
     original_track: tuple = (0, 0)
     copy_requires_alac: bool = False
+    source_channels: int = 0
+    preserve_channels: bool = False
     # Downloaded media is temporary; every preview/queue reference keeps its source alive.
     source_cache: DownloadedSource | None = field(default=None, repr=False, compare=False)
 
@@ -467,6 +469,8 @@ def _song_choices(path, audio, *, for_cue=False):
         if exact and suffix == ".wav":
             return ("alac", *cd_option, "copy", "aac")
         return (("alac" if exact else "alac-fit"), *cd_option, "aac")
+    if alac_m4a and audio.info.channels > 2:
+        return ("aac", "alac-fit", *cd_option)
     if is_native_playable(suffix, audio.info):
         return ("copy", *cd_option, "aac") if alac_m4a else ("copy", "aac")
     return ("aac",)
@@ -522,7 +526,7 @@ def _read_song(path, folder_covers, *, default_kind="music", folder_lyrics=None)
                       lyrics=lyr_text, original_lyrics=emb_lyrics, lyrics_source=lyr_src,
                       genre=genre, original_genre=tag_text(stored, "genre"),
                       track_number=number[0], total_tracks=number[1], original_track=number,
-                      copy_requires_alac=is_alac_mp4(path, audio))
+                      copy_requires_alac=is_alac_mp4(path, audio), source_channels=audio.info.channels)
 
 
 def _read_video(path, folder_covers, *, default_kind="movie", video_profile=None):
@@ -597,7 +601,8 @@ def _read_cue(cue_path, known, folder_covers, *, default_kind="music", folder_ly
                                     lyrics=sidecar_lyrics, original_lyrics="", lyrics_source=sidecar_name,
                                     genre=genre, original_genre=genre, track_number=item.track_number,
                                     total_tracks=item.total_tracks,
-                                    original_track=(item.track_number, item.total_tracks)))
+                                    original_track=(item.track_number, item.total_tracks),
+                                    source_channels=info.channels))
         consumed.add(audio_path)
     return songs, consumed
 

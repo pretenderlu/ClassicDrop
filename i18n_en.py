@@ -1,6 +1,12 @@
 """English text for i18n.tr(), keyed by the Chinese in the code. Generated, then edited by hand."""
 
 CATALOG = {
+    "保留多声道（实验性）": "Preserve surround channels (experimental)",
+    "iPod 多声道兼容性": "iPod multichannel compatibility",
+    "源文件的 5.1 等声道将尽量原样保留，不会自动降为双声道。iPod 原厂固件不保证能播放，多声道文件也不代表 iPod 能输出环绕声。建议先传一首试听；若不能播放，请关闭此选项再转换。\n\n仍要为所选曲目开启吗？": "ClassicDrop will try to keep the original channel layout (such as 5.1) instead of downmixing to stereo. Stock iPod firmware may not play the file, and a multichannel file does not make the iPod output surround sound. Try one song first. If it does not play, turn this option off and convert again.\n\nEnable this for the selected tracks?",
+    "已选保留源声道布局；iPod 原厂固件不保证能播放。": "Original channel layout selected; playback on stock iPod firmware is not guaranteed.",
+    "无法确认音频的声道布局。": "Could not verify the audio channel layout.",
+    "无法保留原声道布局（{source} → {output}）。请关闭「保留多声道」后重试。": "Could not preserve the original channel layout ({source} → {output}). Turn off “Preserve surround channels” and try again.",
     "同一首原曲只能选一个替换版本，请调整重复项选择。": "Choose only one replacement for each existing song.",
     "照片库已经改变，请刷新设备后重试。": "The photo library changed. Refresh the device and try again.",
     "照片文件已存在，已停止写入：{rel}": "Photo file already exists; stopped writing: {rel}",

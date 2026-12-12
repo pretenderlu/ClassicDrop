@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from mutagen import MutagenError
 from PIL import Image, ImageTk
-from audio_convert import (DEFAULT_LOSSLESS_MODE, DSD_FILES, LABELS, LOSSLESS_MODES, READERS,
+from audio_convert import (ALAC_MODES, DEFAULT_LOSSLESS_MODE, DSD_FILES, LABELS, LOSSLESS_MODES, READERS,
                            supported_audio_mode)
 from cover_dialog import BatchCoverDialog, CoverSearchDialog
 import dialogs
@@ -363,6 +363,12 @@ class ImportDialog(tk.Toplevel):
         self.mode = ttk.Combobox(kind_fmt, state="readonly")
         self.mode.grid(row=1, column=1, sticky="ew")
         self.mode.bind("<<ComboboxSelected>>", self.change_mode)
+        self.preserve_channels = tk.BooleanVar(self, False)
+        self.preserve_channels_check = ttk.Checkbutton(
+            kind_fmt, text=tr("保留多声道（实验性）"), variable=self.preserve_channels,
+            command=self.change_preserve_channels)
+        self.preserve_channels_check.grid(row=2, column=1, sticky="w", pady=px(3, 0))
+        self.preserve_channels_check.grid_remove()
         self.sub_row = ttk.Frame(edit, style="Import.TFrame")
         self.sub_row.grid(row=5, sticky="ew", pady=px(2, 0))
         self.sub_row.columnconfigure(0, weight=1)
@@ -680,6 +686,7 @@ class ImportDialog(tk.Toplevel):
             self.mode.configure(values=[tr(MODE_NAMES[k]) for k in choices], state="readonly" if editable else "disabled")
             self.mode.set(tr(MODE_NAMES[modes.pop()]) if len(modes) == 1 else tr("保留各曲设置") if songs else "")
 
+            self._show_preserve_channels(songs)
             all_video = bool(songs) and all(s.is_video for s in songs)
             all_audio = bool(songs) and all(not s.is_video for s in songs)
             if all_video:
@@ -790,14 +797,17 @@ class ImportDialog(tk.Toplevel):
             lines.append(tr("将按 CUE 自动分轨并转为独立曲目。"))
         if any(s.path.suffix.lower() in DSD_FILES for s in songs):
             lines.append(tr("DSF、DFF 的 DSD 音频会先转换为 PCM。"))
-        if any(s.mode == "alac-48" for s in songs):
+        standard = [s for s in songs if not s.preserve_channels]
+        if any(s.mode == "alac-48" for s in standard):
             lines.append(tr("高规格音源统一转为 {value}，最多双声道。", value=tr(LABELS['alac-48'])))
-        if any(s.mode == "alac-cd" for s in songs):
+        if any(s.mode == "alac-cd" for s in standard):
             lines.append(tr("将转为 {value}（CD 品质），最多双声道。", value=tr(LABELS['alac-cd'])))
-        if any(s.mode == "alac-fit" for s in songs):
+        if any(s.mode == "alac-fit" for s in standard):
             lines.append(tr("兼容转换保留采样率，最多输出双声道。"))
-        elif any(s.mode == "aac" for s in songs):
+        elif any(s.mode == "aac" for s in standard):
             lines.append(tr("AAC-LC 使用立体声 256 / 单声道 128 kbps。"))
+        if any(self._can_preserve_channels(s) and s.preserve_channels for s in songs):
+            lines.append(tr("已选保留源声道布局；iPod 原厂固件不保证能播放。"))
         if any(s.is_video for s in songs):
             vinfo = songs[0].video_info if len(songs) == 1 else None
             sub_note = tr("，烧录内嵌字幕") if any(s.subtitle for s in songs) else ""
@@ -1394,9 +1404,42 @@ class ImportDialog(tk.Toplevel):
             else:
                 mode = selected
             if mode in song.choices:
-                self.rows[p] = replace(song, mode=mode)
+                self.rows[p] = replace(song, mode=mode,
+                                       preserve_channels=song.preserve_channels and mode != "copy")
                 self._row(self.rows[p])
-        self._hint([self.rows[p] for p in self.selected_paths])
+        songs = [self.rows[p] for p in self.selected_paths]
+        self._show_preserve_channels(songs)
+        self._hint(songs)
+
+    @staticmethod
+    def _can_preserve_channels(song):
+        return song.source_channels > 2 and not song.is_video and song.mode in ("aac", *ALAC_MODES)
+
+    def _show_preserve_channels(self, songs):
+        eligible = [s for s in songs if self._can_preserve_channels(s)]
+        values = {s.preserve_channels for s in eligible}
+        self.preserve_channels.set(values == {True})
+        self.preserve_channels_check.state(["alternate" if len(values) == 2 else "!alternate"])
+        if eligible:
+            self.preserve_channels_check.grid()
+        else:
+            self.preserve_channels_check.grid_remove()
+
+    def change_preserve_channels(self):
+        enabled = self.preserve_channels.get()
+        if enabled and not messagebox.askokcancel(
+                tr("iPod 多声道兼容性"),
+                tr("源文件的 5.1 等声道将尽量原样保留，不会自动降为双声道。iPod 原厂固件不保证能播放，多声道文件也不代表 iPod 能输出环绕声。建议先传一首试听；若不能播放，请关闭此选项再转换。\n\n仍要为所选曲目开启吗？"),
+                default=messagebox.CANCEL, parent=self):
+            self._show_preserve_channels([self.rows[p] for p in self.selected_paths])
+            return
+        for key in self.selected_paths:
+            song = self.rows[key]
+            if self._can_preserve_channels(song):
+                self.rows[key] = replace(song, preserve_channels=enabled)
+        songs = [self.rows[p] for p in self.selected_paths]
+        self._show_preserve_channels(songs)
+        self._hint(songs)
 
     def _show_lyrics_status(self, songs):
         audio_songs = [s for s in songs if not s.is_video]

@@ -46,6 +46,39 @@ def _make_window(testcase):
     return window
 
 
+class PreserveSurroundPreviewTests(unittest.TestCase):
+    def test_default_cancel_confirm_and_reopen(self):
+        window = _make_window(self)
+        with TemporaryDirectory() as tmp:
+            src = Path(tmp).resolve() / "Surround.wav"
+            write_wave(src, channels=6)
+            tracks, errors = scan_inputs([src], {}, lambda _: None, lambda: False)
+            self.assertEqual(errors, [])
+            results = []
+            dialog = ImportDialog(window, on_close=results.append, initial=tracks)
+            window.update()
+            self.assertFalse(dialog.preserve_channels.get())
+            self.assertTrue(dialog.preserve_channels_check.winfo_manager())
+            with patch("import_dialog.messagebox.askokcancel", side_effect=(False, True)) as confirm:
+                dialog.preserve_channels_check.invoke()
+                self.assertFalse(dialog.preserve_channels.get())
+                self.assertFalse(dialog.rows[src].preserve_channels)
+                dialog.preserve_channels_check.invoke()
+                self.assertTrue(dialog.preserve_channels.get())
+                self.assertTrue(dialog.rows[src].preserve_channels)
+                self.assertEqual(confirm.call_count, 2)
+                self.assertEqual(confirm.call_args.kwargs["default"], "cancel")
+                dialog.finish(False)
+                self.assertTrue(results[-1][0][src].preserve_channels)
+                later = ImportDialog(window, on_close=lambda _: None, initial=results[-1][0].values())
+                window.update()
+                self.assertTrue(later.preserve_channels.get())
+                later.preserve_channels_check.invoke()
+                self.assertFalse(later.rows[src].preserve_channels)
+                self.assertEqual(confirm.call_count, 2)
+                later.cancel()
+
+
 def _settle(testcase, window, ui, timeout=25):
     end = time.monotonic() + timeout
     while time.monotonic() < end:

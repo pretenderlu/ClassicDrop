@@ -221,9 +221,14 @@ def item_size(song, mode, *, staged, video_profile=None):
         size += TAG_ROOM
         return ItemSize(size, size)
     seconds, info = _read(song)
-    channels = min(2, int(getattr(info, "channels", 2) or 2))
+    channels = int(getattr(info, "channels", 2) or 2)
+    preserve = getattr(song, "preserve_channels", False) and channels > 2
+    if not preserve:
+        channels = min(2, channels)
     if mode == "aac":
-        size = int(seconds * (AAC_STEREO if channels == 2 else AAC_MONO) * 1.05) if seconds else source
+        from audio_convert import aac_bitrate
+        rate = aac_bitrate(channels) / 8 if preserve else (AAC_STEREO if channels == 2 else AAC_MONO)
+        size = int(seconds * rate * 1.05) if seconds else source
     else:
         from audio_convert import CD_ALAC_BITS, CD_ALAC_RATE, MAX_ALAC_BITS, MAX_ALAC_RATE
         if mode == "alac-cd":
@@ -235,7 +240,10 @@ def item_size(song, mode, *, staged, video_profile=None):
             bits = MAX_ALAC_BITS if (getattr(info, "bits_per_sample", 0) or 16) > 16 else 16
         pcm = int(seconds * rate * channels * bits / 8) if seconds else 0
         # ALAC is at most about 3/4 of the PCM it holds, and about the size of another lossless source.
-        size = min(int(pcm * 0.75), int(source * 1.15)) if pcm and source else (int(pcm * 0.75) or source)
+        if preserve:
+            size = int(pcm * 1.05) if pcm else source
+        else:
+            size = min(int(pcm * 0.75), int(source * 1.15)) if pcm and source else (int(pcm * 0.75) or source)
     size += TAG_ROOM
     return ItemSize(size, size)
 

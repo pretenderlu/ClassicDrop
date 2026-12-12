@@ -59,6 +59,10 @@ APE_KEYS = {"title": ("title",), "artist": ("artist",), "album": ("album",),
             "genre": ("genre",), "tracknumber": ("track", "tracknumber"), "discnumber": ("disc", "discnumber")}
 MP4_ATOMS = {"title": "©nam", "artist": "©ART", "album": "©alb", "albumartist": "aART",
              "date": "©day", "genre": "©gen", "tracknumber": "trkn", "discnumber": "disk"}
+def aac_bitrate(channels):
+    return (128_000 * channels) if channels <= 2 else max(256_000, 64_000 * channels)
+
+
 AAC_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
 GENERIC_FOLDERS = {"music", "my music", "audio", "downloads", "desktop", "documents", "albums", "flac", "wav", "dsd", "dsf", "dff",
                    "mp3", "lossless", "various artists", "音乐", "音樂", "下载", "下載", "歌曲", "专辑", "專輯",
@@ -249,7 +253,10 @@ def mp4_channels(path):
                         info = _asc(data[i + 8:])  # box name + FullAtom version/flags
                         if info and len(info) >= 2:
                             count = info[1] >> 3 & 0x0F
-                            return {7: 8}.get(count, count) or None
+                            if 1 <= count <= 7:
+                                return 8 if count == 7 else count
+                            # A PCE or extended channelConfiguration is not a channel count.
+                            return _decoded_layout(path)[0]
     except Exception:
         pass
     return None
@@ -654,6 +661,23 @@ def _ffmpeg(arguments, timeout=900):
     return process.stdout.strip()
 
 
+def _decoded_layout(path, input_args=()):
+    """Read the first decoded frame using bundled FFmpeg; no ffprobe is required."""
+    try:
+        proc = subprocess.run(
+            [get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "info", "-xerror",
+             "-protocol_whitelist", "file", *input_args, "-i", str(path), "-map", "0:a:0",
+             "-af", "ashowinfo", "-frames:a", "1", "-f", "null", "-"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30, **system.NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(tr("无法确认音频的声道布局。")) from exc
+    match = re.search(rb"channels:(\d+) chlayout:(.+?) rate:", proc.stderr)
+    if proc.returncode or not match:
+        raise ValueError(tr("无法确认音频的声道布局。"))
+    return int(match[1]), match[2].decode("ascii", "replace")
+
+
 def _pcm_md5(path, rate, channels, codec, input_args=()):
     output = _ffmpeg(["-protocol_whitelist", "file", "-err_detect", "crccheck+explode",
                       *input_args, "-i", str(path),
@@ -777,7 +801,8 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
         mode = "aac"
     alac_m4a = suffix in MP4_AUDIO_SUFFIXES and (getattr(info, "codec", "") or "").lower() == "alac"
     alac_m4a_cue = cue is not None and alac_m4a
-    if mode in ("alac", "alac-fit") and suffix not in ASK_FORMAT and not alac_m4a_cue:
+    if (mode in ("alac", "alac-fit") and suffix not in ASK_FORMAT and not alac_m4a_cue
+            and not (mode == "alac-fit" and alac_m4a and info.channels > 2)):
         raise ValueError(tr("请选择无损音频作为 ALAC 转换源。"))
     if mode == "alac-cd" and not needs_48k_alac(audio) and suffix not in ASK_FORMAT and not alac_m4a:
         raise ValueError(tr("请选择无损音频作为 ALAC 转换源。"))
@@ -794,13 +819,18 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
         bits = MAX_ALAC_BITS if getattr(info, "bits_per_sample", 0) > 16 else 16
     if mode == "aac" and rate not in AAC_RATES:
         rate = 44100 if rate % 44100 == 0 else 48000
-    channels = min(2, info.channels)
-    codec = (["-c:a", "aac", "-profile:a", "aac_low", "-b:a", "256k" if channels == 2 else "128k"]
+    keep_layout = bool(getattr(song, "preserve_channels", False) and info.channels > 2)
+    channels = info.channels if keep_layout else min(2, info.channels)
+    codec = (["-c:a", "aac", "-profile:a", "aac_low", "-b:a", str(aac_bitrate(channels))]
              if mode == "aac" else ["-c:a", "alac", "-sample_fmt", "s16p" if bits == 16 else "s32p",
                                     "-bits_per_raw_sample", str(bits)])
     decoder = ["-c:a", info.pcm_decoder] if hasattr(info, "pcm_decoder") else []
     # Bound the stereo mix before encoding multichannel DSD, including the floating-point AAC path.
-    downmix_expr = f"aresample={rate}:ochl=stereo:rematrix_maxval=1" if suffix in DSD_FILES and info.channels > 2 else ""
+    downmix_expr = (f"aresample={rate}:ochl=stereo:rematrix_maxval=1"
+                    if suffix in DSD_FILES and info.channels > 2 and not keep_layout else "")
+    source_layout = _decoded_layout(source, decoder) if keep_layout else None
+    if source_layout and (source_layout[0] != channels or "channels" in source_layout[1].lower()):
+        raise ValueError(tr("无法确认音频的声道布局。"))
 
     def slice_parts(raw_pcm):
         """Return (pre_input_args, post_input_args, filter_args) for optional CUE track slicing."""
@@ -824,15 +854,16 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
         return [*pre, *decoder, *origin_input, "-i", str(origin), "-map", "0:a:0", "-vn", "-sn", "-dn",
                 *post, *af, "-ar", str(rate), "-ac", str(channels), "-threads:a", "1",
                 "-fflags", "+bitexact", "-flags:a", "+bitexact"]
+    # The external paths use raw PCM or a fixed Mono/Stereo layout. Let FFmpeg carry channel labels.
     candidates = []
-    if mode == "aac":
+    if not keep_layout and mode == "aac":
         apple = encoders.qaac()
         if apple:
             exe, env = apple
             candidates.append((f"qaac --cvbr {256 if channels == 2 else 128}", exe, env,
                                ["--cvbr", "256" if channels == 2 else "128", "--raw", "--raw-format", "F32L",
                                 "--raw-channels", str(channels), "--raw-rate", str(rate), "--silent"], "f32le"))
-    else:
+    elif not keep_layout:
         raw_format, raw_name = ("s24le", "S24L") if bits == 24 else ("s16le", "S16L")
         raw_args = ["--raw", "--raw-format", raw_name, "--raw-channels", str(channels),
                     "--raw-rate", str(rate), "--silent"]
@@ -849,6 +880,11 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
         _metadata(source, audio, destination, song=song, cue=cue,
                   lyrics_mode=lyrics_mode, supports_lyrics=supports_lyrics)
         encoded = mp4_audio(destination).info
+        if source_layout:
+            output_layout = _decoded_layout(destination)
+            if output_layout != source_layout:
+                raise ValueError(tr("无法保留原声道布局（{source} → {output}）。请关闭「保留多声道」后重试。",
+                                    source=source_layout[1], output=output_layout[1]))
         want = "mp4a.40.2" if mode == "aac" else "alac"
         if (encoded.codec != want or encoded.sample_rate != rate or encoded.channels != channels or encoded.length <= 0
                 or (mode != "aac" and encoded.bits_per_sample != bits)):
@@ -865,7 +901,7 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
         pcm_source = (origin, origin_input)
         # On macOS, use Apple's afconvert for lossy AAC only; ALAC is bit-exact lossless so encoding directly
         # via FFmpeg avoids CAF round-trips and CoreAudio ALAC zero-sample frame quirks on newer macOS releases.
-        if mode == "aac" and encoders.afconvert():
+        if mode == "aac" and not keep_layout and encoders.afconvert():
             layout = "-l", "Stereo" if channels == 2 else "Mono"
             af_args = ["-f", "m4af", "-d", "aac", "-b", "256000" if channels == 2 else "128000",
                        "-c", str(channels), *layout, "-s", "2", "-q", "127"]
@@ -897,11 +933,20 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
             diagnostics.log.info("%s 编码：%s", label, source.name)
             return
         pre, post, af = slice_parts(raw_pcm=origin != source)
-        _ffmpeg(["-n", "-protocol_whitelist", "file", *pre, *decoder, *origin_input, "-i", str(origin),
-                 "-map", "0:a:0", "-vn", "-sn", "-dn",
-                 "-map_metadata", "0", "-map_chapters", "-1", "-metadata", "creation_time=",
-                 *post, *af, *codec, "-ar", str(rate), "-ac", str(channels), "-threads:a", "1", "-fflags", "+bitexact",
-                 "-flags:a", "+bitexact", "-f", "ipod", str(destination)])
+        command = ["-n", "-protocol_whitelist", "file", *pre, *decoder, *origin_input, "-i", str(origin),
+                   "-map", "0:a:0", "-vn", "-sn", "-dn",
+                   "-map_metadata", "0", "-map_chapters", "-1", "-metadata", "creation_time=",
+                   *post, *af, *codec, "-ar", str(rate), "-ac", str(channels), "-threads:a", "1",
+                   "-fflags", "+bitexact", "-flags:a", "+bitexact", "-f", "ipod"]
+        try:
+            _ffmpeg([*command, str(destination)])
+        except ValueError as exc:
+            if not (keep_layout and mode in ALAC_MODES and "put_bits buffer too small" in str(exc)):
+                raise
+            # FFmpeg can overrun its compressed-frame buffer on short multichannel packets.
+            # Verbatim ALAC frames still preserve the exact PCM, at the cost of a larger file.
+            destination.unlink(missing_ok=True)
+            _ffmpeg([*command, "-compression_level", "0", str(destination)])
         try:
             finalize(pcm_source)
         except _SourceIntegrityError:

@@ -17,7 +17,8 @@ from xml.parsers.expat import ExpatError
 
 from device_identity import device_secrets, identify, read_device_files
 from device_registry.metadata import _extract_plist_bytes, _load_plist_mapping
-from audio_convert import MAX_ALAC_RATE, lossless_profile, needs_48k_alac, source_audio, source_tags, tag_text
+from audio_convert import (ALAC_MODES, MAX_ALAC_RATE,
+                           lossless_profile, needs_48k_alac, source_audio, source_tags, tag_text)
 
 import cpuarch
 import diagnostics
@@ -1030,7 +1031,11 @@ def audio_track(source, track_id, destination, size, *, allow_alac=True, song=No
     else:
         raise ValueError(tr("此音源需要转换。请在待传列表中选择传输格式。"))
     info = audio.info
-    if not (0 < info.length and 0 < info.sample_rate <= MAX_ALAC_RATE and info.channels in (1, 2)):
+    opted_in = (getattr(song, "preserve_channels", False)
+                and getattr(song, "mode", None) in ("aac", *ALAC_MODES)
+                and suffix == ".m4a" and source != song.path
+                and info.channels == song.source_channels > 2)
+    if not (0 < info.length and 0 < info.sample_rate <= MAX_ALAC_RATE and (info.channels in (1, 2) or opted_in)):
         raise ValueError(tr("请使用单声道或立体声、采样率不超过 48 kHz 的音频。"))
     if size >= 2**32 or info.length * 1000 >= 2**32:
         raise ValueError(tr("文件大小或时长超过 iPod 单曲上限。"))

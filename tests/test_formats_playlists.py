@@ -15,7 +15,7 @@ from mutagen.easymp4 import EasyMP4
 from mutagen.flac import FLAC
 from iPodDB.iTunesDB.writer.signature import verify_hash58
 from iPodDB.library import PlaylistKind, PlaylistSortOrder, playlist_entries
-from audio_convert import _verify_duration, prepared_files, source_audio
+from audio_convert import _decoded_layout, _verify_duration, prepared_files, source_audio
 from library import audio_track, delete_playlist, fingerprint, move_playlist_entries, playlist_edit, rename_playlist
 from music_import import scan_inputs
 from transfer import transfer
@@ -291,6 +291,64 @@ class FormatsAndPlaylists(unittest.TestCase):
                     self.assertEqual((info.codec, info.sample_rate, info.bits_per_sample), ("alac", 48000, 24))
                     self.assertEqual(ffmpeg("-i", result, "-map", "0:a:0", "-f", "s24le", "-"),
                                      ffmpeg("-i", src, "-map", "0:a:0", "-ar", 48000, "-f", "s24le", "-"))
+
+    def test_surround_opt_in_preserves_channel_layout_and_transfers_both_codecs(self):
+        from transfer import transfer_with_duplicates
+
+        pcm_source = self.site / "Surround.wav"
+        write_wave(pcm_source, channels=6)
+        for mode, codec in (("alac-fit", "alac"), ("aac", "mp4a.40.2")):
+            with self.subTest(mode=mode):
+                src = self.site / f"Surround-{mode}.flac"
+                ffmpeg("-channel_layout", "5.1", "-i", pcm_source, "-c:a", "flac", src)
+                songs, errors = scan_inputs([src], {}, lambda _: None, lambda: False)
+                self.assertEqual(errors, [])
+                song, = songs
+                self.assertEqual(song.source_channels, 6)
+                self.assertFalse(song.preserve_channels)
+                with prepared_files([src], {src: mode}, self.root, lambda _: None,
+                                    reviewed={src: replace(song, mode=mode)}) as files:
+                    self.assertEqual(_decoded_layout(files[0]), (2, "stereo"))
+                opted_in = replace(song, mode=mode, preserve_channels=True)
+                from space import item_size
+                self.assertGreater(item_size(opted_in, mode, staged=True).device,
+                                   item_size(song, mode, staged=True).device)
+                raw, = scan_inputs([src], {}, lambda _: None, lambda: False)[0]
+                self.assertFalse(raw.preserve_channels)
+                added, skipped, _, _ = transfer_with_duplicates(
+                    self.device, {src: opted_in}, self.backups, decisions={src: "keep_both"})
+                self.assertEqual((added, skipped), (1, 0))
+                self.device = Device.open(self.root)
+                path = self.root / next(t for t in self.device.library.snapshot.tracks
+                                        if t.title == opted_in.title).metadata.location
+                self.assertEqual(source_audio(path).info.codec, codec)
+                self.assertEqual(_decoded_layout(path), (6, "5.1"))
+                if codec == "alac":
+                    self.assertEqual(ffmpeg("-i", path, "-f", "s16le", "-"),
+                                     ffmpeg("-i", src, "-f", "s16le", "-"))
+                with self.assertRaisesRegex(ValueError, "48 kHz"):
+                    audio_track(path, -1, "raw.m4a", path.stat().st_size)
+
+    def test_surround_aac_reads_extended_channel_configuration(self):
+        src = self.site / "7.1.flac"
+        ffmpeg("-f", "lavfi", "-i", "anullsrc=r=44100:cl=7.1", "-t", "0.12", "-c:a", "flac", src)
+        song, = scan_inputs([src], {}, lambda _: None, lambda: False)[0]
+        with prepared_files([src], {}, self.root, lambda _: None,
+                            reviewed={src: replace(song, mode="aac", preserve_channels=True)}) as files:
+            self.assertEqual(source_audio(files[0]).info.channels, 8)
+            self.assertEqual(_decoded_layout(files[0]), (8, "7.1"))
+
+    def test_surround_layout_change_is_not_silently_transferred(self):
+        src = self.site / "Side.flac"
+        ffmpeg("-f", "lavfi", "-i", "anullsrc=r=44100:cl=5.1(side)", "-t", "0.12", "-c:a", "flac", src)
+        song, = scan_inputs([src], {}, lambda _: None, lambda: False)[0]
+        with patch("audio_convert._decoded_layout", side_effect=[(6, "5.1(side)"), (6, "5.1")]):
+            errors = []
+            with prepared_files([src], {}, self.root, lambda _: None, failed_out=errors,
+                                reviewed={src: replace(song, mode="alac-fit", preserve_channels=True)}) as files:
+                self.assertEqual(files, [])
+                self.assertEqual(len(errors), 1)
+                self.assertIn("5.1(side)", errors[0][-1])
 
     def test_in_range_wav_flac_and_alac_preserve_original_samples(self):
         for rate, width, codec in ((44100, 2, "wav"), (48000, 2, "flac"), (44100, 3, "wav"), (44100, 3, "flac"),
