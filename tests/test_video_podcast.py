@@ -444,7 +444,10 @@ class VideoPodcastUITests(unittest.TestCase):
                 warning.assert_called_once()
             queued = replace(received.pop(), title="Renamed")
             self.assertTrue(queued.path.is_file())
-            self.assertEqual(list(cache_root.iterdir()), [queued.path.parent])
+            cache_entries = list(cache_root.iterdir())
+            self.assertEqual(len(cache_entries), 1)
+            # macOS may return /private/var for a path reached through /var.
+            self.assertTrue(cache_entries[0].samefile(queued.path.parent))
             saved_path = queued.path
             del queued
             gc.collect()
