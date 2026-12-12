@@ -352,9 +352,17 @@ def parse_itunessd_playlists(data, track_count):
     cannot be recreated by our ordinary playlist writer, so do not pretend
     their membership or playback semantics can safely be rewritten.
     """
+    playlists, special = read_itunessd_playlists(data, track_count)
+    if special:
+        raise _bad_playlists()
+    return playlists
+
+
+def read_itunessd_playlists(data, track_count):
+    """(ordinary playlists, number of podcast/audiobook playlists left out); raises when the table is unreadable."""
     version = sd_version_from_bytes(data)
     if version == 1:
-        return ()
+        return (), 0  # 1st/2nd gen iTunesSD has no playlists
     if version != 2:
         raise _bad_playlists()
     expected, = struct.unpack_from("<I", data, 16)
@@ -366,7 +374,7 @@ def parse_itunessd_playlists(data, track_count):
     if count != expected or size < 20 + 4 * count or previous_end > len(data):
         raise _bad_playlists()
     playlists, ids = [], set()
-    masters = 0
+    masters = special = 0
     for i in range(count):
         rec, = struct.unpack_from("<I", data, offset + 20 + 4 * i)
         if rec < previous_end or rec + 44 > len(data) or data[rec:rec + 4] != b"lphs":
@@ -386,8 +394,10 @@ def parse_itunessd_playlists(data, track_count):
         elif kind == 2 and identity and identity not in ids:
             playlists.append(ShufflePlaylist(identity, members))
             ids.add(identity)
+        elif kind in (3, 4):  # podcasts / audiobooks: read, but not something our writer can recreate
+            special += 1
         else:
             raise _bad_playlists()
     if track_count and masters != 1:
         raise _bad_playlists()
-    return tuple(playlists)
+    return tuple(playlists), special

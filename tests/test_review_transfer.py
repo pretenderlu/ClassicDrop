@@ -171,9 +171,11 @@ class ReviewTransferTests(TestCase):
         data = json.loads(self.journal.read_text())
         legacy = json.dumps(dict(version=1, pairs=data["pairs"], migrated=True))
         self.journal.write_text(legacy)
-        with self.assertRaises(ValueError):
-            tr.recover_interrupted(dev, self.backups)
-        self.assertEqual(self.journal.read_text(), legacy)
+        # Recovery sets it aside with the PC backup instead of finishing it: nothing is deleted or migrated.
+        self.assertIn("旧版本", tr.recover_interrupted(dev, self.backups))
+        self.assertFalse(self.journal.exists())
+        saved, = self.backups.rglob("ClassicDrop.replace-v1-*.json")
+        self.assertEqual(saved.read_text(), legacy)
         self.assertTrue(self.original.exists())
         self.assertEqual(Device.open(self.root).version, dev.version)
 

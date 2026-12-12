@@ -343,24 +343,43 @@ def _seed_shuffle_playlists(empty, playlists):
     return write_iTunesDB(replace(document, children=tuple(datasets)))
 
 
-def _synthesize_shuffle_library(root, sd_bytes, version):
-    """Build a browseable library and report whether it is safe to edit."""
+EMPTY_SD_DIGEST = hashlib.sha256(b"").hexdigest()  # baseline of a shuffle that has no iTunesSD yet
+
+
+def _blank_shuffle_library():
     target = WriteTarget(checksum=WriteChecksum.NONE, database_version=0x30)
-    empty = create_empty_library("iPod shuffle", target, supports_podcasts=False).prepared.itunes
+    return create_empty_library("iPod shuffle", target, supports_podcasts=False).prepared.itunes
+
+
+def _synthesize_shuffle_library(root, sd_bytes, version):
+    """Build a browseable library from iTunesSD: (database, library, issues, rebuildable).
+
+    issues names what the library leaves out, as (kind, detail) pairs: "missing" or "unreadable" with the
+    song's path, "special_playlists" with a count, "playlists" or "sd" with None. A write rewrites iTunesSD
+    from the library and would drop them, so a device with issues opens read-only until the user agrees
+    (Device.accept_shuffle_rebuild). That is offered only when rebuildable, not when the track table itself
+    can't be read. No iTunesSD at all is a blank shuffle, with nothing to lose.
+    """
+    target = WriteTarget(checksum=WriteChecksum.NONE, database_version=0x30)
+    empty = _blank_shuffle_library()
+    if not sd_bytes:
+        return empty, IPodLibrary(empty), (), True
     if shuffle_db.sd_version_from_bytes(sd_bytes) != version:
-        return empty, IPodLibrary(empty), False
+        return empty, IPodLibrary(empty), (("sd", None),), False
     try:
         paths = shuffle_db.parse_itunessd(sd_bytes)
     except ValueError:
-        return empty, IPodLibrary(empty), False
-    complete = True
+        return empty, IPodLibrary(empty), (("sd", None),), False
+    issues = []
     try:
-        playlists = shuffle_db.parse_itunessd_playlists(sd_bytes, len(paths))
+        playlists, special = shuffle_db.read_itunessd_playlists(sd_bytes, len(paths))
+        if special:
+            issues.append(("special_playlists", special))
     except ValueError:
         # Still show readable media, but a lost/unsupported playlist record must
         # never be silently replaced by a new database with no playlists.
         playlists = ()
-        complete = False
+        issues.append(("playlists", None))
     if playlists:
         empty = _seed_shuffle_playlists(empty, playlists)
     lib = IPodLibrary(empty)
@@ -369,7 +388,7 @@ def _synthesize_shuffle_library(root, sd_bytes, version):
         try:
             candidate = inside(root, rel)
             if not candidate.is_file():
-                complete = False
+                issues.append(("missing", rel))
                 continue
             size = candidate.stat().st_size
             track, enc = audio_track(candidate, -idx - 1, rel, size, allow_alac=version == 2)
@@ -378,9 +397,9 @@ def _synthesize_shuffle_library(root, sd_bytes, version):
         except Exception:
             # One missing file, unsupported encoding, or I/O error makes the
             # source incomplete even if the other tracks remain available.
-            complete = False
+            issues.append(("unreadable", rel))
     if not additions:
-        return empty, lib, complete
+        return empty, lib, tuple(issues), True
     snap = lib.snapshot
     by_id = {playlist.playlist_id: playlist for playlist in playlists}
     desired = replace(snap, tracks=tuple(a.track for a in additions), playlists=tuple(
@@ -397,8 +416,8 @@ def _synthesize_shuffle_library(root, sd_bytes, version):
     )
     result = lib.prepare(plan, WriteResources(media=media, pending_playback_sidecars=False))
     if result.prepared is None:
-        return empty, lib, False
-    return result.prepared.itunes, IPodLibrary(result.prepared.itunes), complete
+        return empty, lib, (*issues, ("sd", None)), False
+    return result.prepared.itunes, IPodLibrary(result.prepared.itunes), tuple(issues), True
 
 
 def _open_database_file(root, shuf):
@@ -406,26 +425,36 @@ def _open_database_file(root, shuf):
     cdb_path = inside(root, CDB)
     if cdb_path.is_file() and cdb_path.stat().st_size:
         original, is_cdb = _read_database_bytes(cdb_path, allow_cdb=True)
-        return CDB, original, IPodLibrary(original), is_cdb, False, None, ""
+        return CDB, original, IPodLibrary(original), is_cdb, False, None, "", (), False
     db_path = inside(root, DB)
     if db_path.is_file():
         original, is_cdb = _read_database_bytes(db_path, allow_cdb=False)
-        return DB, original, IPodLibrary(original), is_cdb, False, None, ""
+        return DB, original, IPodLibrary(original), is_cdb, False, None, "", (), False
     if shuf is not None:
         sd_path = inside(root, SD)
-        sd_bytes = b""
+        sd_bytes, unreadable = b"", False
         try:
-            if sd_path.is_file() and 0 < sd_path.stat().st_size <= shuffle_db.MAX_SD:
-                with sd_path.open("rb") as source:
-                    sd_bytes = source.read(shuffle_db.MAX_SD + 1)
+            if sd_path.exists():
+                if not sd_path.is_file() or sd_path.stat().st_size > shuffle_db.MAX_SD:
+                    unreadable = True
+                else:
+                    with sd_path.open("rb") as source:
+                        sd_bytes = source.read(shuffle_db.MAX_SD + 1)
         except OSError:
-            pass
-        if len(sd_bytes) > shuffle_db.MAX_SD:
-            sd_bytes = b""
-        original, lib, complete = _synthesize_shuffle_library(root, sd_bytes, shuf[1])
-        digest = hashlib.sha256(sd_bytes).hexdigest() if sd_bytes else None
-        reason = "" if complete and not db_path.exists() and not cdb_path.exists() else "shuffle_incomplete"
-        return DB, original, lib, False, True, digest, reason
+            unreadable = True
+        if not sd_bytes and inside(root, STAGE).exists():
+            unreadable = True  # gone in the middle of a write: recovery puts it back, it is not a blank shuffle
+        if unreadable or len(sd_bytes) > shuffle_db.MAX_SD:
+            blank = _blank_shuffle_library()
+            original, lib, issues, rebuildable, digest = blank, IPodLibrary(blank), (("sd", None),), False, None
+        else:
+            # A missing or empty iTunesSD is a blank shuffle; its baseline is the empty file.
+            original, lib, issues, rebuildable = _synthesize_shuffle_library(root, sd_bytes, shuf[1])
+            digest = hashlib.sha256(sd_bytes).hexdigest()
+        if db_path.exists() or cdb_path.exists():  # something unreadable where the master database would be
+            rebuildable = False
+        reason = "" if not issues and rebuildable else "shuffle_incomplete"
+        return DB, original, lib, False, True, digest, reason, issues, rebuildable
     raise ValueError(tr("未找到原厂曲库。请选择包含 iPod_Control 的 iPod 根目录。"))
 
 
@@ -532,6 +561,10 @@ class Device:
     # (Windows only), this Mac's iPod records, or the user typing it in. remember_guid() then notes it on the iPod.
     guid_on_device: bool = True
     shuffle_sd_digest: str | None = None
+    # What an iTunesSD-only shuffle's library leaves out (see _synthesize_shuffle_library) and whether the user
+    # may still choose to rewrite iTunesSD from what could be read.
+    shuffle_issues: tuple = ()
+    shuffle_rebuildable: bool = False
 
     @property
     def writable(self):
@@ -632,6 +665,9 @@ class Device:
             else:
                 if not check_sd:
                     unchanged = True
+                elif self.shuffle_sd_digest == EMPTY_SD_DIGEST:  # a blank shuffle: still none, or the empty file
+                    path = inside(self.root, SD)
+                    unchanged = not path.exists() or (path.is_file() and path.stat().st_size == 0)
                 elif self.shuffle_sd_digest is not None:
                     path = inside(self.root, SD)
                     unchanged = (path.is_file() and 0 < path.stat().st_size <= shuffle_db.MAX_SD
@@ -640,6 +676,12 @@ class Device:
             pass
         if not unchanged:
             raise ValueError(tr("仅有 iTunesSD 的 Shuffle 曲库已改变。请刷新设备再试。"))
+
+    def accept_shuffle_rebuild(self):
+        """This device, writable: the next write rewrites iTunesSD from what could be read, dropping shuffle_issues."""
+        if self.readonly_reason != "shuffle_incomplete" or not self.shuffle_rebuildable:
+            raise ValueError(tr("这台 Shuffle 的曲库无法按可读取的内容重建。"))
+        return replace(self, readonly_reason="")
 
     def write_target(self, *, cover_formats=(), artwork=None, preserve_artwork_aspect=False):
         return WriteTarget(
@@ -674,7 +716,7 @@ class Device:
                 scsi_bytes = -1
         profile = identify(root, usb_instance, files=files, scsi_data=scsi_data)
         (db_relative, original, library, is_cdb, synthesized_db, shuffle_sd_digest,
-         shuffle_readonly) = _open_database_file(root, shuf)
+         shuffle_readonly, shuffle_issues, shuffle_rebuildable) = _open_database_file(root, shuf)
         scheme = int.from_bytes(original[48:50], "little")
         direct_raw = (_guid(manual_guid),) if manual_guid else _device_guids(root, disk_ids, files)
         direct_candidates = tuple(dict.fromkeys(g for g in direct_raw if g))
@@ -774,6 +816,7 @@ class Device:
             reason, scheme, len(direct_candidates), len(files), db_relative, checksum, is_cdb, uses_sqlite,
             hash72_material, shuffle_version, synthesized_db, scsi_bytes, len(scsi_candidates), mac_usb_count,
             mac_usb_shapes, guid is None or guid in on_device, shuffle_sd_digest=shuffle_sd_digest,
+            shuffle_issues=shuffle_issues, shuffle_rebuildable=shuffle_rebuildable,
         )
 
     def reload(self):
@@ -787,6 +830,7 @@ class Device:
             return Device.open(self.root)
         return replace(self, original=original, version=hashlib.sha256(original).hexdigest(),
                        library=IPodLibrary(original), is_cdb=is_cdb, synthesized_db=False, shuffle_sd_digest=None,
+                       shuffle_issues=(), shuffle_rebuildable=False,
                        readonly_reason="" if self.readonly_reason == "shuffle_incomplete" else self.readonly_reason)
 
     def eject(self):
@@ -847,12 +891,39 @@ def remember_guid(device):
     return True
 
 
+def shuffle_issue_lines(device, limit=10):
+    """What an iTunesSD-only shuffle's library leaves out, one line each, for the rebuild prompt."""
+    issues = getattr(device, "shuffle_issues", ())
+    lines = []
+    for kind, detail in issues[:limit]:
+        if kind == "missing":
+            lines.append(tr("找不到文件：{path}", path=detail))
+        elif kind == "unreadable":
+            lines.append(tr("无法读取：{path}", path=detail))
+        elif kind == "special_playlists":
+            lines.append(tr("{n} 个播客或有声书歌单（本软件不能重写这类歌单）", n=detail))
+        elif kind == "playlists":
+            lines.append(tr("歌单记录无法读取（重建后不保留任何歌单）"))
+        else:
+            lines.append(tr("iTunesSD 曲目表无法识别"))
+    if len(issues) > limit:
+        lines.append(tr("……另有 {n} 处", n=len(issues) - limit))
+    return lines
+
+
+def _shuffle_incomplete_text(device):
+    if getattr(device, "shuffle_rebuildable", False):
+        return tr("当前为只读：这台 Shuffle 的曲库有 {n} 处无法完整读取。可以在「工具与备份 → 按可读内容重建 Shuffle 曲库…」查看并继续。",
+                  n=len(getattr(device, "shuffle_issues", ())))
+    return tr("当前为只读：这台 Shuffle 的 iTunesSD 无法识别，只能浏览和导出。")
+
+
 def readonly_message(device):
     """One-line status bar message explaining why a device is read-only and what to do next."""
     reason = getattr(device, "readonly_reason", "")
     root_word = tr("盘符根目录") if system.WINDOWS else tr("宗卷根目录")
     messages = {
-        "shuffle_incomplete": tr("当前为只读：Shuffle 曲库无法完整读取。请备份设备文件并刷新。"),
+        "shuffle_incomplete": _shuffle_incomplete_text(device),
         "unsigned": tr("当前为只读：该机型需要签名校验，但当前曲库不含签名，请先用 iTunes 同步一次。"),
         "unsupported_signature": tr("当前为只读：该曲库使用不支持的签名格式，仅支持浏览和导出。"),
         "missing_hash72": tr("当前为只读：未找到 nano 第 5 代所需的 HASH72 校验信息（HashInfo / 原曲库签名），请先用 iTunes 同步一次。"),
@@ -878,7 +949,7 @@ def readonly_explanation(device):
         tr("· 可先用官方 iTunes 连接同步一次，或在「工具与备份 → 填写设备 GUID」手动填入这台 iPod 的 16 位十六进制 FireWire GUID。")
     )
     guide = {
-        "shuffle_incomplete": tr("当前为只读：Shuffle 曲库无法完整读取。请备份设备文件并刷新。"),
+        "shuffle_incomplete": "\n".join((_shuffle_incomplete_text(device), "", *shuffle_issue_lines(device))),
         "unsigned": (
             tr("该机型（如 iPod classic 或 nano 第 3、4 代）需要 Hash58 签名，但当前曲库缺少签名标记。\n\n"
             "请先用 iTunes 连接并同步一次重新生成签名曲库；当前仍可浏览曲库和导出音频。")
@@ -938,6 +1009,13 @@ def readonly_log_detail(device):
         shapes = getattr(device, "mac_usb_shapes", ())
         if shapes:
             extra += tr("（{value}）", value='/'.join(shapes))
+    issues = getattr(device, "shuffle_issues", ())
+    if issues:  # counts by kind only, never the song paths
+        kinds = {}
+        for kind, _ in issues:
+            kinds[kind] = kinds.get(kind, 0) + 1
+        extra += "，shuffle=" + "/".join(f"{k}:{v}" for k, v in kinds.items())
+        extra += "，rebuildable=" + str(bool(getattr(device, "shuffle_rebuildable", False)))
     return (tr("原因={reason}，scheme={value}，cdb={value2}，volume={value3}，sysinfo={value4}，disk_ids={n}，apple_usb={value5}，candidates={value6}，scsi_bytes={value7}，scsi_guids={value8}{extra}", reason=reason, value=getattr(device, 'signature_scheme', '?'), value2=getattr(device, 'is_cdb', False), value3=system.is_volume_root(device.root), value4=getattr(device, 'sysinfo_files', 0), n=len(getattr(device, 'disk_ids', ())), value5=bool(getattr(device, 'usb_instance', None)), value6=getattr(device, 'guid_candidates', 0), value7=getattr(device, 'scsi_bytes', 0), value8=getattr(device, 'scsi_guids', 0), extra=extra))
 
 

@@ -21,7 +21,7 @@ import system
 from progress import Cancelled, check, committing, copied, counted, in_batch
 cpuarch.import_wasmtime()
 from iPodDB.library import FileDependency, IPodLibrary, PreparedLyrics, WriteResources
-from library import (CDB, DB, MUSIC, PLAY_COUNTS, SD, SQLITE_DIR, SQLITE_NAMES, STAGE, Device, delete_playlist,
+from library import (CDB, DB, EMPTY_SD_DIGEST, MUSIC, PLAY_COUNTS, SD, SQLITE_DIR, SQLITE_NAMES, STAGE, Device, delete_playlist,
                      editable_playlist, fingerprint, inside, is_managed_media, is_podcast, is_video,
                      listening, playlist_edit, playlist_entries, prepared_database, read_sqlite_sources,
                      remember_guid, select_additions, validate_playlist_name, with_listening, without_tracks,
@@ -304,6 +304,12 @@ def device_lock(device, *, recovery=False):
         # The companion file may be missing mid-swap. Hold the journal instead;
         # recover_interrupted releases the read handle before settling the journal.
         lock_target = _stage_file(device, "plan.json")
+    elif (device.synthesized_db and device.shuffle_sd_digest == EMPTY_SD_DIGEST
+          and not lock_target.exists() and not lock_target.is_symlink()):
+        # A blank shuffle has no iTunesSD yet. The lock needs a file to hold; the commit replaces this empty one.
+        lock_target.parent.mkdir(parents=True, exist_ok=True)
+        with lock_target.open("xb"):
+            pass
     with system.lock_file(path, lock_target) as release_database:
         if device.synthesized_db:
             # Recovery checks the on-disk transaction rather than expecting the
@@ -688,6 +694,7 @@ def recover_lyrics(device, backups=None):
 
 
 def recover_interrupted(device, backups=None, report=lambda _: None):
+    """Settle every interrupted operation on the device. Returns a note for the user, or None."""
     from native_photos import recover_photos
     incomplete_shuffle = can_recover_incomplete_shuffle(device)
     with device_lock(device, recovery=True) as release_database:
@@ -697,15 +704,17 @@ def recover_interrupted(device, backups=None, report=lambda _: None):
             release_database()
         recover(device, backups)
         if incomplete_shuffle:
-            return
+            return None
         recover_lyrics(device, backups)
         recover_photos(device, backups)
+        note = _retire_legacy_replace_journal(device, backups)
     # Resume any interrupted multi-phase duplicate replacement batch after low-level stages are settled.
     journal = inside(device.root, REPLACE_JOURNAL)
     if journal.is_file():
         guid_hex = device.guid.hex() if device.guid else None
         fresh = Device.open(device.root, guid_hex)
         _settle_replace_journal(fresh, backups, report)
+    return note
 
 
 def _prepare_commit(device, ready, stack, report, *, desired, removed, delete_playlist_id, playlist_id,
@@ -1163,6 +1172,34 @@ class _Replacement:
     playlist_id: int | None = None
 
 
+def _retire_legacy_replace_journal(device, backups):
+    """Set aside a replacement journal from 2.4.3 or earlier, under the device lock. Returns a note, or None.
+
+    That journal names the songs only by track numbers, which can point at other songs once the library has
+    changed, so the rest of the replacement is not done automatically: both versions stay on the iPod, and the
+    journal is kept with the PC backup. Without backups it stays, and writes stay blocked until recovery runs.
+    """
+    path = inside(device.root, REPLACE_JOURNAL)
+    if backups is None or not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
+        return None
+    data = path.read_bytes()
+    try:
+        journal = json.loads(data)
+    except ValueError:
+        return None
+    if not (isinstance(journal, dict) and journal.get("version") == 1):
+        return None
+    digest = hashlib.sha256(data).hexdigest()
+    backup_bytes(Path(backups) / device.backup_key / device.version[:20] / f"ClassicDrop.replace-v1-{digest}.json",
+                 data, digest)
+    path.unlink()
+    inside(device.root, REPLACE_JOURNAL + ".tmp").unlink(missing_ok=True)
+    pairs = journal.get("pairs")
+    diagnostics.log.warning("旧版替换记录（%d 对曲目）已备份到电脑并从 iPod 移除，新旧曲目都保留",
+                            len(pairs) if isinstance(pairs, list) else 0)
+    return tr("上次中断的「替换重复歌曲」来自旧版本，无法安全地自动完成：新旧两个版本都保留在 iPod 上，请手动删除不需要的那一首。旧记录已备份到电脑。")
+
+
 def _read_replace_journal(device):
     path = inside(device.root, REPLACE_JOURNAL)
     if not path.is_file():
@@ -1171,8 +1208,9 @@ def _read_replace_journal(device):
         raise ValueError(tr("替换中断记录超出可读取范围。"))
     data = json.loads(path.read_text(encoding="utf8"))
     if isinstance(data, dict) and data.get("version") == 1:
-        # v1 recorded only transient track numbers. Even db_track_id can be reused after deletion.
-        raise ValueError(tr("旧版替换记录缺少音频校验信息。已停止自动删除，请先备份并人工核对新旧曲目。"))
+        # v1 recorded only transient track numbers. Even db_track_id can be reused after deletion, so
+        # recover_interrupted sets it aside (_retire_legacy_replace_journal) instead of finishing it.
+        raise ValueError(tr("替换操作尚未完成。请先点「工具与备份 → 恢复中断操作」。"))
     if not isinstance(data, dict) or data.get("version") != 2 or not data.get("pairs"):
         raise ValueError(tr("替换中断记录格式无效，已保留现场。"))
     return data

@@ -42,6 +42,7 @@ import theme
 from library import (CDB, DB, SD, UNSIGNABLE_REASONS, Device, MediaType, PlaylistKind, editable_playlist,
                      inside, is_audiobook, is_managed_media, is_music, is_podcast, is_video, listening,
                      move_playlist_entries, playlist_edit, readonly_explanation, readonly_log_detail, readonly_message,
+                     shuffle_issue_lines,
                      reclassify_tracks, rename_device, rename_playlist)
 from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_MODES, read_embedded_lyrics, supports_embedded_lyrics)
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, device_covers, load_cover, square_cover
@@ -150,6 +151,7 @@ class App(RatingMixin):
         self.window = window
         self._watching = watch_devices
         self._volumes_seen = None
+        self._shuffle_rebuild_ok = set()  # (root, iTunesSD digest) the user agreed to rebuild from what could be read
         self._looking_at_volumes = False
         self.latest_update = self.update_dialog = self.feedback_dialog = self.support_dialog = None
         self.settings_dialog = None
@@ -850,6 +852,9 @@ class App(RatingMixin):
                     except ValueError:
                         pass
                 device = device or Device.open(folder, guid)
+            if (device.readonly_reason == "shuffle_incomplete" and device.shuffle_rebuildable
+                    and (device.root, device.shuffle_sd_digest) in self._shuffle_rebuild_ok):
+                device = device.accept_shuffle_rebuild()  # agreed earlier this run, the iTunesSD is unchanged
             # Asking a sleeping disk for its free space can take seconds, so it is done here, off the interface.
             try:
                 usage = shutil.disk_usage(device.root) if system.is_volume_root(device.root) else None
@@ -2796,8 +2801,11 @@ class App(RatingMixin):
                                and has_pending_recovery(dev.root))
         menu.add_command(label=tr("恢复中断操作"),
                          command=lambda: self._work(tr("核对中断记录…"), lambda report: recover_interrupted(dev, BACKUPS, report),
-                                                    lambda _: self.load(dev.root, _guid_hex(dev), tr("中断记录已处理。"))),
+                                                    lambda note: self.load(dev.root, _guid_hex(dev), note or tr("中断记录已处理。"))),
                          state="normal" if has_interrupted else "disabled")
+        if dev and getattr(dev, "readonly_reason", "") == "shuffle_incomplete" and dev.shuffle_rebuildable:
+            menu.add_command(label=tr("按可读内容重建 Shuffle 曲库…"), command=self.rebuild_shuffle,
+                             state="disabled" if self.busy or has_pending_recovery(dev.root) else "normal")
         menu.add_separator()
         # The defaults (theme, formats, covers, lyrics, duplicates, video) live in the 设置 window.
         menu.add_command(label=tr("设置…"), accelerator="Cmd+," if system.MAC else "Ctrl+,",
@@ -2806,6 +2814,26 @@ class App(RatingMixin):
         menu.add_command(label=tr("使用说明"), command=lambda: messagebox.showinfo(
             "ClassicDrop " + __version__, dialogs.help_text(BACKUPS), parent=self.window))
         menu.tk_popup(self.tools_button.winfo_rootx(), self.tools_button.winfo_rooty() + self.tools_button.winfo_height())
+
+    def rebuild_shuffle(self):
+        """Let an iTunesSD-only shuffle be written although part of its iTunesSD can't be read or rewritten."""
+        dev = self.device
+        if (self.busy or dev is None or dev.readonly_reason != "shuffle_incomplete" or not dev.shuffle_rebuildable
+                or has_pending_recovery(dev.root)):
+            return
+        lines = "\n".join("· " + line for line in shuffle_issue_lines(dev))
+        if not messagebox.askokcancel(
+                tr("按可读内容重建 Shuffle 曲库"),
+                tr("这台 Shuffle 的 iTunesSD 有以下内容读不出来，或本软件不能重写：\n\n{lines}\n\n"
+                   "继续后，下次写入（传歌、删除或改歌单）会按能读取的内容重写 iTunesSD，以上内容不再出现在 iPod 上。"
+                   "音频文件仍留在 iPod 上，不会删除；写入前的 iTunesSD 会备份到电脑。\n\n要继续吗？", lines=lines),
+                icon="warning", default=messagebox.CANCEL, parent=self.window):
+            return
+        self._shuffle_rebuild_ok.add((dev.root, dev.shuffle_sd_digest))
+        diagnostics.log.info("用户同意按可读内容重建 Shuffle 曲库（%d 处无法读取）", len(dev.shuffle_issues))
+        self.device = dev.accept_shuffle_rebuild()
+        self.render()
+        self.status.set(tr("已可以写入。下次写入时会按能读取的内容重写 iTunesSD。"))
 
     def edit_device_lyrics(self):
         self._flush_ratings(self._edit_device_lyrics)
