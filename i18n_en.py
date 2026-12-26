@@ -172,6 +172,7 @@ CATALOG = {
     "填写设备 GUID": "Enter Device GUID",
     "Apple 编码器": "Apple Encoder",
     "恢复中断操作": "Recover Interrupted Operation",
+    "iPod 上的中断写入记录已损坏，而且和 iPod 上现在的曲库对不上，看不出上次写入了什么。iPod 上现在的曲库是完整的，已按它继续，原记录保存在电脑的备份里。上次那次写入可能没有生效：如有歌曲没出现在 iPod 上，请重新传一次；封面不对可以用「补齐设备封面」。建议检查一下 iPod 的磁盘（{check}）。": "The interrupted-write record on the iPod was damaged and doesn’t match the library now on the iPod, so there is no telling what the last write did. The library on the iPod is complete, so ClassicDrop carries on from it, and the old record was saved with the backup on this computer. The last write may not have taken effect: if songs are missing on the iPod, send them again; if covers look wrong, use “Fill In iPod Artwork”. Consider checking the iPod’s disk ({check}).",
     "iPod 上的中断写入记录已损坏，暂时不能写入。请点「工具与备份 → 恢复中断操作」处理。": "The interrupted-write record on the iPod is damaged, so nothing can be written for now. Click “Tools & Backup → Recover Interrupted Operation”.",
     "中断记录写入校验失败。": "The interrupted-write record failed its check after writing.",
     "iPod 上的中断写入记录已损坏，无法自动处理，已保留现场。请点右下角「反馈」把运行日志发给开发者。": "The interrupted-write record on the iPod is damaged and can’t be settled automatically, so everything was left as it is. Click “Feedback” at the bottom right to send the log to the developer.",

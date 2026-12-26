@@ -83,12 +83,53 @@ class DamagedJournalTests(unittest.TestCase):
         self.assertEqual(len(dev.library.snapshot.tracks), 2)
         self.assertEqual(self.music_files(), before)
 
-    def test_unrecognisable_journal_is_kept(self):
+    def set_aside(self):
+        """recover_interrupted on a journal it can't place: the stage goes to the PC, the library stays as it is."""
+        dev = Device.open(self.root)
+        before = dev.version
+        note = recover_interrupted(dev, self.backups)
+        self.assertIn("对不上", note)
+        self.assertFalse((self.root / tr.STAGE).exists())
+        saved = list(self.backups.rglob("damaged-stage/plan.json-*"))
+        self.assertEqual(len(saved), 1)
+        dev = Device.open(self.root)
+        self.assertEqual(dev.version, before)
+        return dev, saved[0]
+
+    def test_unrecognisable_journal_of_a_send_is_set_aside(self):
         with self.assertRaises(SystemExit):
             transfer(Device.open(self.root), [FIXTURES / "tone.mp3"], self.backups, report=abort_at_commit)
         self.journal.write_bytes(b"\xca\x80" * 3000)
+        dev, saved = self.set_aside()
+        self.assertEqual(saved.read_bytes(), b"\xca\x80" * 3000)
+        self.assertEqual(dev.library.snapshot.tracks, ())
+        self.assertEqual(len(self.music_files()), 1)  # the uncommitted song's file is left, not guessed at
+        transfer(dev, [FIXTURES / "aac.m4a"], self.backups)  # writes work again
+        self.assertEqual(len(Device.open(self.root).library.snapshot.tracks), 1)
+
+    def test_journal_naming_another_library_is_set_aside(self):
+        # Issue #11: the hashes the journal still shows match neither library, e.g. its first bytes are an
+        # older journal's, or another program changed the library since.
+        transfer(Device.open(self.root), [FIXTURES / "tone.mp3"], self.backups)
+        with self.assertRaises(SystemExit):
+            transfer(Device.open(self.root), [FIXTURES / "aac.m4a"], self.backups, report=abort_at_commit)
+        data = self.journal.read_bytes()
+        start = data.index(b'"before": "') + 11
+        other = data[:start] + b"0" * 64 + b'", "after": "' + b"1" * 64 + b'"'
+        self.journal.write_bytes(other + bytes([0xCA, 0x80, 0xFF]) * 40)
+        dev, _ = self.set_aside()
+        self.assertEqual(len(dev.library.snapshot.tracks), 1)
+
+    def test_unplaceable_journal_of_a_deletion_keeps_the_songs_it_set_aside(self):
+        transfer(Device.open(self.root), [FIXTURES / "tone.mp3", FIXTURES / "aac.m4a"], self.backups)
+        dev = Device.open(self.root)
+        with self.assertRaises(SystemExit):
+            transfer(dev, [], self.backups, remove_ids=[dev.library.snapshot.tracks[0].track_id], report=abort_at_commit)
+        slots = sorted((self.root / tr.STAGE / "removed").iterdir())
+        self.journal.write_bytes(b"\xca\x80" * 3000)
         with self.assertRaisesRegex(ValueError, "无法自动处理"):
             recover_interrupted(Device.open(self.root), self.backups)
+        self.assertEqual(sorted((self.root / tr.STAGE / "removed").iterdir()), slots)
         self.assertEqual(self.journal.read_bytes(), b"\xca\x80" * 3000)
 
     def test_journal_damaged_right_after_writing_is_settled_from_memory(self):
