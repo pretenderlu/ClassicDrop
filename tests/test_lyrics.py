@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from imageio_ffmpeg import get_ffmpeg_exe
 from mutagen.flac import FLAC
-from mutagen.id3 import USLT
+from mutagen.id3 import ID3, TALB, TIT2, TPE1, TXXX, USLT, ID3NoHeaderError
 from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4
 
@@ -76,6 +76,25 @@ def _make_flac_with_lyrics(wav_path, flac_path, lyrics_text):
     audio["lyrics"] = [lyrics_text]
     audio.save()
     return flac_path
+
+
+def _tagged_mp3(path, *frames, version=3):
+    shutil.copyfile(FIXTURES / "tone.mp3", path)
+    try:
+        ID3(path).delete(path)
+    except ID3NoHeaderError:
+        pass
+    tags = ID3()
+    for frame in frames:
+        tags.add(frame)
+    tags.save(path, v2_version=version)
+    return path
+
+
+def _lyrics_frames(path):
+    """(ID3 version, [(USLT encoding, text)], [TXXX descs]) of an MP3."""
+    tags = ID3(path)
+    return tags.version, [(int(f.encoding), f.text) for f in tags.getall("USLT")], [f.desc for f in tags.getall("TXXX")]
 
 
 class LyricsEngineAndDeviceTests(unittest.TestCase):
@@ -245,6 +264,76 @@ class LyricsEngineAndDeviceTests(unittest.TestCase):
             tr.transfer(mini, [mp3], backups)
             t_mini = Device.open(mini_root).library.snapshot.tracks[0]
             self.assertFalse(t_mini.metadata.has_lyrics)
+
+    def test_mp3_copies_keep_their_lyrics_where_the_ipod_reads_them(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "classic"
+            backups = site / "backups"
+            dev = mock_device(root, model="MC293")
+            folder = site / "周杰伦 - 叶惠美"
+            folder.mkdir()
+            plain = "故事的小黄花\n从出生那年就飘着"
+            known = (TPE1(encoding=3, text=["周杰伦"]), TALB(encoding=3, text=["叶惠美"]))
+            # Copied to fill in the artist and album from the folder name; saving that copy used to leave ID3v2.4.
+            filled = _tagged_mp3(folder / "filled.mp3", TIT2(encoding=3, text=["filled"]),
+                                 USLT(encoding=1, lang="chi", desc="Lyrics", text=plain))
+            # Lyrics only in TXXX, which the iPod ignores.
+            txxx = _tagged_mp3(folder / "txxx.mp3", TIT2(encoding=3, text=["txxx"]), *known,
+                               TXXX(encoding=1, desc="LYRICS", text=[plain]))
+            # Already readable on the iPod, so it is sent as is.
+            ready = _tagged_mp3(folder / "ready.mp3", TIT2(encoding=3, text=["ready"]), *known,
+                                USLT(encoding=1, lang="eng", desc="", text=plain))
+            self.assertEqual([lyr.mp3_needs_v23_lyrics(p) for p in (filled, txxx, ready)], [False, True, False])
+
+            songs, errs = scan_inputs([filled, txxx, ready], {}, lambda _: None, lambda: False)
+            self.assertEqual(errs, [])
+            self.assertEqual({s.path.name: s.needs_copy for s in songs},
+                             {"filled.mp3": True, "txxx.mp3": True, "ready.mp3": False})
+            tr.transfer(dev, [s.key for s in songs], backups, reviewed={s.key: s for s in songs})
+
+            tracks = {t.title: t for t in Device.open(root).library.snapshot.tracks}
+            for title in ("filled", "txxx", "ready"):
+                with self.subTest(title):
+                    path = root / tracks[title].metadata.location
+                    self.assertTrue(tracks[title].metadata.has_lyrics)
+                    self.assertEqual(_lyrics_frames(path), ((2, 3, 0), [(1, plain)], []))
+                    self.assertFalse(lyr.mp3_needs_v23_lyrics(path))
+            self.assertEqual((root / tracks["ready"].metadata.location).read_bytes(), ready.read_bytes())
+
+    def test_organize_moves_txxx_lyrics_on_the_ipod_into_uslt(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "classic"
+            backups = site / "backups"
+            dev = mock_device(root, model="MC293")
+            song = _tagged_mp3(site / "old.mp3", TIT2(encoding=3, text=["old"]), TPE1(encoding=3, text=["歌手"]),
+                               TALB(encoding=3, text=["专辑"]))
+            tr.transfer(dev, [song], backups)
+            dev = Device.open(root)
+            (track,) = dev.library.snapshot.tracks
+            # Lyrics another tool left in a TXXX frame on the iPod.
+            path = root / track.metadata.location
+            tags = ID3(path)
+            tags.add(TXXX(encoding=1, desc="LYRICS", text=["机内 TXXX 歌词"]))
+            tags.save(path, v2_version=3)
+
+            scan = tr.scan_device_lyrics(dev)
+            self.assertEqual((scan.v23_upgrades, scan.flag_fixes), ({track.track_id: "机内 TXXX 歌词"}, {}))
+            _, rew, flg, _ = tr.organize_device_lyrics(dev, backups)
+            self.assertEqual((rew, flg), (1, 0))
+            dev = Device.open(root)
+            (track,) = dev.library.snapshot.tracks
+            self.assertTrue(track.metadata.has_lyrics)
+            self.assertEqual(_lyrics_frames(root / track.metadata.location), ((2, 3, 0), [(1, "机内 TXXX 歌词")], []))
+            self.assertEqual(tr.scan_device_lyrics(dev).merged_updates, {})
+
+    def test_clearing_mp3_lyrics_also_clears_a_txxx_copy(self):
+        with TemporaryDirectory() as tmp:
+            path = _tagged_mp3(Path(tmp) / "a.mp3", TXXX(encoding=1, desc="Lyrics", text=["旧歌词"]), version=4)
+            self.assertTrue(lyr.write_embedded_lyrics(path, ""))
+            self.assertEqual(lyr.read_embedded_lyrics(path), "")
+            self.assertEqual(_lyrics_frames(path), ((2, 3, 0), [], []))
 
     def test_in_place_edit_batch_organize_and_crash_rollback_recovery(self):
         with TemporaryDirectory() as tmp:

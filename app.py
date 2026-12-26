@@ -3057,7 +3057,7 @@ class App(RatingMixin):
             if summary.flag_fixes:
                 lines.append(tr("· {n} 首已有内嵌歌词但未开启设备歌词显示标志（将自动修复）", n=len(summary.flag_fixes)))
             if summary.v23_upgrades:
-                lines.append(tr("· {n} 首 MP3 歌词为 ID3v2.4（将转为 iPod 兼容的 ID3v2.3）", n=len(summary.v23_upgrades)))
+                lines.append(tr("· {n} 首 MP3 歌词格式 iPod 读不到（ID3v2.4 或 TXXX，将转为 iPod 兼容的 ID3v2.3）", n=len(summary.v23_upgrades)))
             if summary.stale_flags:
                 lines.append(tr("· {n} 首空歌词但仍标有歌词标志（将自动清理）", n=len(summary.stale_flags)))
             prompt = (

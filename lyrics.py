@@ -303,6 +303,13 @@ def find_sidecar_lyrics(audio_path, *, cue=None, index=None):
     return "", ""
 
 
+def _txxx_lyrics(tags):
+    """TXXX frames some taggers store lyrics in; the iPod only reads USLT."""
+    return [frame for frame in tags.getall("TXXX")
+            if (getattr(frame, "desc", "") or "").strip().casefold() in ("lyrics", "unsyncedlyrics",
+                                                                          "unsynced lyrics", "lyric")]
+
+
 def _read_id3_lyrics(tags):
     if not tags:
         return ""
@@ -310,12 +317,10 @@ def _read_id3_lyrics(tags):
         text = getattr(frame, "text", "") or ""
         if text.strip():
             return normalize_newlines(text)
-    for frame in tags.getall("TXXX"):
-        desc = (getattr(frame, "desc", "") or "").strip().casefold()
-        if desc in ("lyrics", "unsyncedlyrics", "unsynced lyrics", "lyric"):
-            text = "\n".join(str(x) for x in (frame.text or ()))
-            if text.strip():
-                return normalize_newlines(text)
+    for frame in _txxx_lyrics(tags):
+        text = "\n".join(str(x) for x in (frame.text or ()))
+        if text.strip():
+            return normalize_newlines(text)
     return ""
 
 
@@ -377,7 +382,11 @@ def supports_embedded_lyrics(path):
 
 
 def mp3_needs_v23_lyrics(path):
-    """Return True if an MP3 has USLT stored in ID3v2.4 or UTF-8 (which older iPod firmware often skips)."""
+    """Return True if an MP3's lyrics are where older iPod firmware doesn't show them.
+
+    That is a USLT frame stored in ID3v2.4 or UTF-8, or lyrics only in a TXXX frame. Rewriting them with
+    `write_embedded_lyrics` fixes both.
+    """
     p = Path(path)
     if p.suffix.lower() != ".mp3":
         return False
@@ -388,8 +397,8 @@ def mp3_needs_v23_lyrics(path):
     if not tags:
         return False
     frames = tags.getall("USLT")
-    if not frames or not any((getattr(f, "text", "") or "").strip() for f in frames):
-        return False
+    if not any((getattr(f, "text", "") or "").strip() for f in frames):
+        return bool(_read_id3_lyrics(tags))  # lyrics only in TXXX
     version = getattr(tags, "version", (3, 0, 0))
     return (version and version[0] >= 4) or any(getattr(f, "encoding", 1) == 3 for f in frames)
 
@@ -418,6 +427,8 @@ def write_embedded_lyrics(dest, text):
         if audio.tags is None:
             audio.add_tags()
         audio.tags.delall("USLT")
+        for frame in _txxx_lyrics(audio.tags):  # else they would still be read back, e.g. after clearing
+            del audio.tags[frame.HashKey]
         if cleaned:
             # encoding=1 (UTF-16 with BOM) + ID3v2.3 maximizes iPod classic/video/nano compatibility.
             audio.tags.add(USLT(encoding=1, lang="eng", desc="", text=cleaned))

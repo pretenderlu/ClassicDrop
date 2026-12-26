@@ -1827,7 +1827,8 @@ class LyricsScanSummary:
 
 
 def scan_device_lyrics(device, report=lambda _: None):
-    """Read-only scan of all iPod MP3/M4A tracks for timestamped lyrics, missing flags, or ID3v2.4 USLT."""
+    """Read-only scan of all iPod MP3/M4A tracks for timestamped lyrics, missing flags, or MP3 lyrics the iPod
+    doesn't show (ID3v2.4 USLT or TXXX)."""
     tracks = [t for t in device.library.snapshot.tracks if not is_video(t) and t.metadata.location]
     ts_updates = {}
     flag_fixes = {}

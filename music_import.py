@@ -375,7 +375,9 @@ class ImportSong:
         change_cover = self.cover != self.original_cover or (converted and self.cover is not None)
         cover_data, mime = self.cover.for_tag() if change_cover and self.cover else (None, "")
         write_lyrics = (supports_lyrics and not self.is_video and supports_embedded_lyrics(dest)
-                        and (converted or self.lyrics_need_write(lyrics_mode, supports_lyrics)))
+                        and (converted or self.lyrics_need_write(lyrics_mode, supports_lyrics)
+                             # saving this MP3 copy below moves its tag to ID3v2.4, where the iPod skips the lyrics
+                             or (dest.suffix.lower() == ".mp3" and bool(self.effective_lyrics(lyrics_mode)))))
         final_lyrics = self.effective_lyrics(lyrics_mode) if write_lyrics else None
         if dest.suffix.lower() in (".m4a", ".m4b"):
             audio = MP4(dest)
