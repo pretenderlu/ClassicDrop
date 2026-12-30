@@ -14,8 +14,8 @@ import diagnostics
 import system
 from progress import counted
 cpuarch.import_wasmtime()
-from iPodDB.sidecars import (MAX_SIDECAR_BYTES, genius_playlist_number, is_playback_sidecar,
-                             parse_itunes_stats, parse_play_counts_plist, remap_genius_playlist,
+from iPodDB.sidecars import (MAX_SIDECAR_BYTES, genius_playlist_number, is_playback_sidecar, otg_number,
+                             parse_itunes_stats, parse_otg_playlist, parse_play_counts_plist, remap_genius_playlist,
                              remap_playback_sidecar)
 from iPodDB.SQLiteDB.genius import GeniusData, GeniusDatabase, parse_genius_database, serialize_genius_database
 from library import DB, MEDIA_SUFFIXES, MUSIC, STAGE, fingerprint, inside, write_file
@@ -67,14 +67,7 @@ def _remap(name, data, before, after, old_ids, new_ids):
     if data[:4] in (b"mhdp", b"pdhm"):
         return remap_playback_sidecar(data, old_ids, new_ids)
     if data[:4] in (b"mhpo", b"ophm"):
-        try:
-            return remap_playback_sidecar(data, old_ids, new_ids)
-        except ValueError as error:
-            diagnostics.log.warning(
-                "%s 无法对应当前曲库（%s），备份到电脑后从 iPod 移除",
-                name, error,
-            )
-            return None
+        return _remap_otg(name, data, old_ids, new_ids)
     if name.casefold() == "playcounts.plist":
         counts = parse_play_counts_plist(data)
         deleted = {t.ipod.db_track_id for t in before} - {t.ipod.db_track_id for t in after}
@@ -88,6 +81,28 @@ def _remap(name, data, before, after, old_ids, new_ids):
     if name.casefold() == "itunesstats":
         return _remap_itunes_stats(data, old_ids, new_ids)
     raise ValueError(tr("无法识别播放记录格式。"))
+
+
+def _remap_otg(name, data, old_ids, new_ids):
+    """An On-The-Go playlist with its positions moved to the songs that remain.
+
+    A file that can't be read, or that names positions past the end of the library, was written for another
+    library (another program removed songs, say), so none of its positions can be trusted. It no longer stops the
+    removal; the PC backup keeps it. OTGPlaylistInfo is left empty instead of removed: it is the switch for the
+    saved On-The-Go playlists (OTGPlaylistInfo_1 and on, not read without it), and the firmware itself leaves it
+    empty. A numbered file is removed.
+    """
+    try:
+        stale = any(position >= len(old_ids) for position in parse_otg_playlist(data).positions)
+        why = "列表中的位置超出曲库"
+    except ValueError as error:
+        stale, why = True, str(error)
+    if not stale:
+        return remap_playback_sidecar(data, old_ids, new_ids)
+    switch = otg_number(name) == 0
+    diagnostics.log.warning("%s 无法对应当前曲库（%s），备份到电脑后%s", name, why,
+                            "清空（保留空文件，已保存的 On-The-Go 歌单照常保留）" if switch else "从 iPod 移除")
+    return b"" if switch else None
 
 
 _STATS_MINIMUM = {3: 18, 4: 32}  # shortest row of the 24-bit and 32-bit layouts

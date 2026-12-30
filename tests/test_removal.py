@@ -12,8 +12,9 @@ from unittest.mock import patch
 from test_classicdrop import FIXTURES, GUID, mock_device
 from iPodDB.iTunesDB.writer.signature import sign_hash58, verify_hash58
 from iPodDB.library import MediaType
+from iPodDB.sidecars import PlaybackSidecar
 from library import DB, MUSIC, STAGE, Device, is_music, playlist_edit, rename_device
-from transfer import export_tracks, recover_interrupted, transfer
+from transfer import export_tracks, recover, recover_interrupted, transfer
 
 
 def positions(magic, header, width, values):
@@ -254,7 +255,7 @@ class MusicRemovalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_write(remove_ids=[reloaded.tracks[0].track_id])
 
-    def test_stale_otg_playlist_is_retired_and_backed_up_without_blocking_removal(self):
+    def test_stale_otg_playlist_is_emptied_and_backed_up_without_blocking_removal(self):
         snap = self.device.library.snapshot
         ids = [t.track_id for t in snap.tracks]
         stale_otg = self.db.parent / "OTGPlaylistInfo"
@@ -267,10 +268,46 @@ class MusicRemovalTests(unittest.TestCase):
             after = self.run_write(remove_ids=[ids[1]])
 
         self.assertEqual(tuple(t.track_id for t in after.tracks), (ids[0], ids[2]))
-        self.assertFalse(stale_otg.exists())
+        self.assertEqual(stale_otg.read_bytes(), b"")  # left empty, not removed
         self.assertEqual(valid_otg.read_bytes(), positions(b"mhpo", 20, 4, (1, 0)))
         self.assertTrue(any("OTGPlaylistInfo" in msg for msg in logs.output))
         saved = list(self.backups.rglob("OTGPlaylistInfo-*"))
         self.assertEqual([p.read_bytes() for p in saved], [stale_bytes])
         self.assertTrue(verify_hash58(self.device.original, GUID))
+        # The engine reads the saved On-The-Go playlists only while OTGPlaylistInfo exists.
+        for files, shown in (((stale_otg, valid_otg), [("On-The-Go 2", 2)]), ((valid_otg,), [])):
+            sidecars = tuple(PlaybackSidecar(p.name, p.read_bytes()) for p in files)
+            lists = self.device.library.with_sidecars(sidecars).snapshot.playlists
+            self.assertEqual([(p.name, len(p.entries)) for p in lists if p.name.startswith("On-The-Go")], shown)
 
+    def test_stale_or_unreadable_numbered_otg_playlist_is_removed_and_backed_up(self):
+        ids = [t.track_id for t in self.device.library.snapshot.tracks]
+        switch = self.db.parent / "OTGPlaylistInfo"
+        switch.write_bytes(positions(b"mhpo", 20, 4, (2,)))
+        stale = self.db.parent / "OTGPlaylistInfo_1"
+        stale.write_bytes(positions(b"mhpo", 20, 4, (len(ids),)))
+        broken = self.db.parent / "OTGPlaylistInfo_2"
+        broken.write_bytes(b"mhpo\0")  # too short to read
+        originals = {stale.read_bytes(), broken.read_bytes()}
+        with self.assertLogs("ClassicDrop", level="WARNING"):
+            self.run_write(remove_ids=[ids[1]])
+        self.assertEqual(switch.read_bytes(), positions(b"mhpo", 20, 4, (1,)))
+        self.assertFalse(stale.exists() or broken.exists())
+        self.assertEqual({p.read_bytes() for p in self.backups.rglob("OTGPlaylistInfo_*-*")}, originals)
+
+    def test_an_interrupted_removal_still_empties_a_stale_otg_switch(self):
+        ids = [t.track_id for t in self.device.library.snapshot.tracks]
+        switch = self.db.parent / "OTGPlaylistInfo"
+        switch.write_bytes(positions(b"mhpo", 20, 4, (len(ids),)))
+
+        def after_commit(dev, backups, **options):
+            if self.db.read_bytes() != dev.original:
+                raise SystemExit  # the power goes once the new library is in place
+            recover(dev, backups, **options)
+
+        with patch("transfer.recover", side_effect=after_commit), self.assertRaises(SystemExit):
+            self.run_write(remove_ids=[ids[1]])
+        self.assertNotEqual(switch.read_bytes(), b"")
+        recover_interrupted(Device.open(self.root), self.backups)
+        self.assertEqual(switch.read_bytes(), b"")
+        self.assertEqual(tuple(t.track_id for t in self.refresh().tracks), (ids[0], ids[2]))
