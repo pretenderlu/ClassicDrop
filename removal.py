@@ -64,8 +64,17 @@ def _remap(name, data, before, after, old_ids, new_ids):
     if genius_playlist_number(name) is not None:
         return remap_genius_playlist(data, tuple(t.ipod.db_track_id for t in before),
                                      tuple(t.ipod.db_track_id for t in after))
-    if data[:4] in (b"mhdp", b"pdhm", b"mhpo", b"ophm"):
+    if data[:4] in (b"mhdp", b"pdhm"):
         return remap_playback_sidecar(data, old_ids, new_ids)
+    if data[:4] in (b"mhpo", b"ophm"):
+        try:
+            return remap_playback_sidecar(data, old_ids, new_ids)
+        except ValueError as error:
+            diagnostics.log.warning(
+                "%s 无法对应当前曲库（%s），备份到电脑后从 iPod 移除",
+                name, error,
+            )
+            return None
     if name.casefold() == "playcounts.plist":
         counts = parse_play_counts_plist(data)
         deleted = {t.ipod.db_track_id for t in before} - {t.ipod.db_track_id for t in after}

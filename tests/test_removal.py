@@ -253,3 +253,24 @@ class MusicRemovalTests(unittest.TestCase):
         bad.mkdir()
         with self.assertRaises(ValueError):
             self.run_write(remove_ids=[reloaded.tracks[0].track_id])
+
+    def test_stale_otg_playlist_is_retired_and_backed_up_without_blocking_removal(self):
+        snap = self.device.library.snapshot
+        ids = [t.track_id for t in snap.tracks]
+        stale_otg = self.db.parent / "OTGPlaylistInfo"
+        stale_bytes = positions(b"mhpo", 20, 4, (0, len(ids) + 5))
+        stale_otg.write_bytes(stale_bytes)
+        valid_otg = self.db.parent / "OTGPlaylistInfo_1"
+        valid_otg.write_bytes(positions(b"mhpo", 20, 4, (2, 1, 0)))
+
+        with self.assertLogs("ClassicDrop", level="WARNING") as logs:
+            after = self.run_write(remove_ids=[ids[1]])
+
+        self.assertEqual(tuple(t.track_id for t in after.tracks), (ids[0], ids[2]))
+        self.assertFalse(stale_otg.exists())
+        self.assertEqual(valid_otg.read_bytes(), positions(b"mhpo", 20, 4, (1, 0)))
+        self.assertTrue(any("OTGPlaylistInfo" in msg for msg in logs.output))
+        saved = list(self.backups.rglob("OTGPlaylistInfo-*"))
+        self.assertEqual([p.read_bytes() for p in saved], [stale_bytes])
+        self.assertTrue(verify_hash58(self.device.original, GUID))
+
