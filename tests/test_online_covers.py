@@ -6,9 +6,11 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import time
+import unicodedata
 import unittest
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, quote, urlparse
 
 from PIL import Image
 
@@ -18,6 +20,7 @@ from test_native_covers import ART_DB
 
 sys.path.insert(0, str(ROOT))
 import app
+import cover_dialog
 from cover_dialog import BatchCoverDialog, CoverSearchDialog
 from library import Device
 from music_import import Cover
@@ -235,6 +238,140 @@ class OnlineCoverSearchTests(unittest.TestCase):
         self.assertEqual(first, png)
         self.assertEqual(second, png)
         self.assertEqual(opener.call_count, 1)
+
+    def test_simplified_and_traditional_names_compare_equal(self):
+        import opencc_chars
+        for pairs in (opencc_chars.S2T, opencc_chars.T2S):
+            self.assertEqual(len(pairs) % 2, 0)
+            self.assertTrue(all(unicodedata.category(ch) == "Lo" for ch in pairs))
+        self.assertLessEqual(set(opencc_chars.S2T_SHARED), set(opencc_chars.S2T[0::2]))
+        self.assertLessEqual(set(opencc_chars.T2S_SHARED), set(opencc_chars.T2S[0::2]))
+
+        self.assertEqual(oc._norm("周杰倫 葉惠美"), oc._norm("周杰伦 叶惠美"))
+        self.assertEqual(oc._norm("真的見証"), oc._norm("真的见证"))
+        self.assertEqual(oc._chinese_script("周杰伦 叶惠美"), "hans")
+        self.assertEqual(oc._chinese_script("周杰倫 葉惠美"), "hant")
+        self.assertEqual(oc._chinese_script("李健 似水流年"), "")
+        self.assertEqual(oc._other_script("草东没有派对 丑奴儿"), "草東沒有派對 醜奴兒")
+        self.assertEqual(oc._other_script("許巍 在別處"), "许巍 在别处")
+        self.assertEqual(oc._other_script("宇多田ヒカル 初恋"), "")
+        self.assertEqual(oc._other_script("Oasis Definitely Maybe"), "")
+        # Rewriting names leaves characters 简体 text uses too, and anything with kana.
+        cand = oc.AlbumCandidate("Apple Music", "乾隆下江南 夢", "鄭鈞", track_name="ヒカルの夢")
+        self.assertEqual(oc._in_simplified(cand), replace(cand, album="乾隆下江南 梦", artist="郑钧"))
+
+    def test_search_albums_retries_in_the_other_script_and_follows_the_query_script(self):
+        calls = []
+
+        def query_of(url):
+            params = parse_qs(urlparse(url).query)
+            return (params.get("q") or params.get("term") or [""])[0]
+
+        def deezer_traditional_only(req, timeout=None, context=None):
+            url = req.full_url
+            calls.append(query_of(url))
+            if "api.deezer.com/search/album" in url and "草東沒有派對" in query_of(url):
+                return _FakeResponse({"data": [{
+                    "title": "醜奴兒", "artist": {"name": "草東沒有派對"}, "nb_tracks": 10,
+                    "cover_medium": "https://cdn-images.dzcdn.net/images/cover/cdmypd/250x250.jpg",
+                    "cover_xl": "https://cdn-images.dzcdn.net/images/cover/cdmypd/1000x1000.jpg",
+                }]}, url)
+            return _FakeResponse({"results": [], "data": [], "releases": []}, url)
+
+        with patch.object(oc, "urlopen", side_effect=deezer_traditional_only):
+            hits = oc.search_albums("草东没有派对 丑奴儿", artist="草东没有派对", album="丑奴儿")
+        self.assertIn("草東沒有派對 醜奴兒", calls)
+        self.assertEqual((hits[0].album, hits[0].artist, hits[0].source), ("丑奴儿", "草东没有派对", "Deezer"))
+        self.assertGreaterEqual(hits[0].score, oc.AUTO_SELECT_SCORE)
+
+        def apple_hk(req, timeout=None, context=None):
+            url = req.full_url
+            calls.append(query_of(url))
+            if "itunes.apple.com/search" in url and "country=hk" in url:
+                return _FakeResponse({"results": [{
+                    "artistName": "許巍", "collectionName": "在別處", "releaseDate": "1997-01-01T00:00:00Z",
+                    "trackCount": 10, "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/zbc/100x100bb.jpg",
+                }]}, url)
+            return _FakeResponse({"results": [], "data": [], "releases": []}, url)
+
+        # A good first match needs no second search; a 简体 search shows 简体 names, a 繁體 one keeps them.
+        calls.clear()
+        with patch.object(oc, "urlopen", side_effect=apple_hk):
+            hits = oc.search_albums("许巍 在别处", artist="许巍", album="在别处")
+        self.assertEqual({c for c in calls if c}, {"许巍 在别处"})
+        self.assertEqual((hits[0].album, hits[0].artist, hits[0].score), ("在别处", "许巍", 100.0))
+        with patch.object(oc, "urlopen", side_effect=apple_hk):
+            hits = oc.search_albums("許巍 在別處", artist="許巍", album="在別處")
+        self.assertEqual((hits[0].album, hits[0].artist), ("在別處", "許巍"))
+
+    def test_download_pasted_image_takes_any_web_address_but_only_images(self):
+        for bad in ("ftp://example.com/a.png", "file:///C:/a.png", "C:\\a.png", "https:///nohost.png"):
+            with self.assertRaises(ValueError):
+                oc.download_pasted_image(bad)
+        png = _png_bytes((800, 800))
+        # Unlike search results, a pasted address may point anywhere, but it has to be an image.
+        with patch.object(oc, "urlopen", return_value=_FakeResponse(png, "http://example.com/a.png")) as opener:
+            self.assertEqual(oc.download_pasted_image(" http://example.com/a.png\n"), png)
+        self.assertEqual(opener.call_args[0][0].full_url, "http://example.com/a.png")
+        with patch.object(oc, "urlopen", return_value=_FakeResponse(b"<html></html>", "https://example.com/a.png")):
+            with self.assertRaises(OSError):
+                oc.download_pasted_image("https://example.com/a.png")
+        with patch.object(oc, "urlopen", return_value=_FakeResponse(png, "ftp://example.com/a.png")):
+            with self.assertRaises(ValueError):
+                oc.download_pasted_image("https://example.com/a.png")
+
+    def test_pasted_qq_and_netease_addresses_ask_for_800px_first(self):
+        self.assertEqual(
+            oc._larger_cover_url("http://y.gtimg.cn/music/photo_new/T002R300x300M000003RMaRI1iFoYd_1.jpg?max_age=2592000"),
+            "https://y.gtimg.cn/music/photo_new/T002R800x800M000003RMaRI1iFoYd_1.jpg?max_age=2592000")
+        self.assertEqual(oc._larger_cover_url("http://p1.music.126.net/abc==/109951.jpg?param=130y130"),
+                         "https://p1.music.126.net/abc==/109951.jpg?param=800y800")
+        self.assertEqual(oc._larger_cover_url("https://example.com/a.jpg?x=1"), "https://example.com/a.jpg?x=1")
+        self.assertEqual(oc.image_source_name("https://y.gtimg.cn/x.jpg"), "QQ 音乐")
+        self.assertEqual(oc.image_source_name("https://p3.music.126.net/x.jpg"), "网易云音乐")
+        self.assertEqual(oc.image_source_name("https://Images.Example.com/x.jpg"), "images.example.com")
+
+        png = _png_bytes((300, 300))
+        opened = []
+
+        def no_800(req, timeout=None, context=None):
+            opened.append(req.full_url)
+            if "800x800" in req.full_url:
+                raise HTTPError(req.full_url, 404, "Not Found", None, None)
+            return _FakeResponse(png, req.full_url)
+
+        # When the 800×800 copy is missing, the address as pasted still works.
+        with patch.object(oc, "urlopen", side_effect=no_800):
+            self.assertEqual(oc.download_pasted_image("https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg"), png)
+        self.assertEqual(opened, ["https://y.gtimg.cn/music/photo_new/T002R800x800M000abc.jpg",
+                                  "https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg"])
+
+    def test_clipboard_bitmap_wins_over_an_image_address_and_keeps_real_transparency(self):
+        class Widget:
+            def __init__(self, text):
+                self.text = text
+
+            def clipboard_get(self):
+                if self.text is None:
+                    raise app.tk.TclError("CLIPBOARD selection doesn't exist")
+                return self.text
+
+        bitmap = Image.new("RGB", (10, 10))
+        with patch.object(cover_dialog.ImageGrab, "grabclipboard", return_value=bitmap):
+            self.assertEqual(cover_dialog._read_clipboard(Widget("https://img.example.com/a.jpg")), ("image", bitmap))
+        with patch.object(cover_dialog.ImageGrab, "grabclipboard", side_effect=OSError("no access")):
+            self.assertEqual(cover_dialog._read_clipboard(Widget(" https://img.example.com/a.jpg \n")),
+                             ("url", "https://img.example.com/a.jpg"))
+        with patch.object(cover_dialog.ImageGrab, "grabclipboard", return_value=["C:/covers/a.png"]):
+            self.assertIsNone(cover_dialog._read_clipboard(Widget("周杰伦 叶惠美")))
+            self.assertIsNone(cover_dialog._read_clipboard(Widget(None)))
+
+        see_through = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+        see_through.putpixel((0, 0), (255, 0, 0, 255))
+        with Image.open(io.BytesIO(cover_dialog._image_bytes(see_through))) as img:
+            self.assertEqual(img.format, "PNG")
+        with Image.open(io.BytesIO(cover_dialog._image_bytes(Image.new("RGBA", (8, 8), (9, 9, 9, 0))))) as img:
+            self.assertEqual((img.format, img.mode), ("JPEG", "RGB"))
 
 
 class OnlineCoverStorageTests(unittest.TestCase):
@@ -658,6 +795,88 @@ class OnlineCoverUITests(unittest.TestCase):
                 self.wait_until(window, lambda: not batch.fetching and batch.rows[0]["chosen"] is not None
                                 and batch.rows[0]["chosen"].album == "Album-gb")
                 self.assertEqual(changed, ["jp", "gb"])
+            finally:
+                if batch.winfo_exists():
+                    batch.cancel()
+
+    def test_cover_dialog_pastes_images_and_addresses_and_opens_web_searches(self):
+        small_cover = _png_bytes((240, 240), (30, 150, 210))
+        found = oc.AlbumCandidate("Apple Music", "叶惠美", "周杰伦", "2003", 11,
+                                  "https://is1-ssl.mzstatic.com/yhm/200x200bb.jpg",
+                                  "https://is1-ssl.mzstatic.com/yhm/600x600bb.jpg", 94.0)
+        window = self.make_window()
+        window.geometry("600x400+28000+28000")
+        window.update()
+        applied = []
+        clipboard = [None]
+        address = "https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg"
+        with patch.object(oc, "search_albums", return_value=[found]), \
+             patch.object(oc, "download_image", return_value=small_cover), \
+             patch.object(oc, "download_pasted_image", return_value=small_cover) as fetched, \
+             patch.object(cover_dialog, "_read_clipboard", side_effect=lambda widget: clipboard[0]), \
+             patch.object(cover_dialog.webbrowser, "open") as opened:
+            dlg = CoverSearchDialog(window, artist="周杰伦", album="叶惠美",
+                                    on_apply=lambda data, cand, meta: applied.append((data, cand, meta)))
+            try:
+                self.wait_until(window, lambda: not dlg.searching and dlg.candidates)
+                # The menu says both sites need a sign-in; an entry opens its album search for what is typed.
+                self.assertEqual([dlg.web_menu.entrycget(i, "label") for i in range(dlg.web_menu.index("end") + 1)],
+                                 ["QQ 音乐（需登录）", "网易云音乐（需登录）"])
+                dlg.web_menu.invoke(1)
+                opened.assert_called_once_with(
+                    "https://music.163.com/#/search/m/?s=" + quote("周杰伦 叶惠美") + "&type=10", new=2)
+                self.assertIn("要先在网页上登录", dlg.status_var.get())
+
+                # Nothing usable on the clipboard: the results stay and the status says what to copy.
+                dlg.paste_image()
+                self.assertIn("剪贴板里没有图片", dlg.status_var.get())
+                self.assertEqual(dlg.candidates, [found])
+                self.assertEqual(str(dlg.meta_check["state"]), "normal")
+
+                # A QQ 音乐 image address becomes the only card, flagged as too small for the iPod.
+                clipboard[0] = ("url", address)
+                dlg.paste_image()
+                self.wait_until(window, lambda: dlg.candidates and cover_dialog._is_pasted(dlg.candidates[0]))
+                fetched.assert_called_once_with(address)
+                _card, _canvas, title_lbl, info_lbl, badge_lbl = dlg.cards[0]
+                self.assertEqual(title_lbl.cget("text"), "粘贴的图片")
+                self.assertEqual(info_lbl.cget("text"), "QQ 音乐 · 240×240")
+                self.assertEqual(badge_lbl.cget("text"), "尺寸偏小")
+                self.assertIn("尺寸偏小", dlg.status_var.get())
+                self.assertEqual(str(dlg.meta_check["state"]), "disabled")
+
+                # A copied bitmap replaces it. Windows' unused alpha channel doesn't make it transparent.
+                clipboard[0] = ("image", Image.new("RGBA", (500, 500), (200, 40, 40, 0)))
+                dlg.paste_image()
+                self.assertEqual(len(dlg.candidates), 1)
+                self.assertIn("500×500", dlg.status_var.get())
+                dlg.apply_meta_var.set(True)
+                dlg.apply_button.invoke()
+                self.wait_until(window, lambda: not dlg.winfo_exists())
+            finally:
+                if dlg.winfo_exists():
+                    dlg.cancel()
+
+            data, cand, _meta = applied[0]
+            with Image.open(io.BytesIO(data)) as img:
+                self.assertEqual((img.format, img.size), ("JPEG", (500, 500)))
+                self.assertGreater(img.convert("RGB").getpixel((250, 250))[0], 180)
+            self.assertEqual((cand.artist, cand.album, cand.source), ("", "", "剪贴板图片"))
+
+            # A pasted image picked for one album of a batch shows as chosen.
+            batch = BatchCoverDialog(window, targets=[oc.AlbumTarget("k1", "周杰伦", "叶惠美", "晴天", 1)],
+                                     on_apply=lambda *_: None)
+            try:
+                self.wait_until(window, lambda: not batch.fetching and batch.rows[0]["chosen"] is not None)
+                batch._pick_for_row(0)
+                child = self.wait_until(window, lambda: next(
+                    (w for w in batch.winfo_children() if isinstance(w, CoverSearchDialog)), None))
+                clipboard[0] = ("image", Image.new("RGB", (400, 400), (0, 90, 200)))
+                child.paste_image()
+                child.apply_button.invoke()
+                self.wait_until(window, lambda: not child.winfo_exists())
+                self.assertEqual(batch.rows[0]["info_lbl"].cget("text"), "已选用：剪贴板图片")
+                self.assertIsNotNone(batch.rows[0]["bytes"])
             finally:
                 if batch.winfo_exists():
                     batch.cancel()

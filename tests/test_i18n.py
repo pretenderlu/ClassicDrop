@@ -51,6 +51,7 @@ class Catalog(unittest.TestCase):
                   "device_backup": ["LAYOUTS", "CATEGORY_FOLDERS"],
                   "native_photos": ["PHOTO_FILETYPES"], "online_covers": ["COVER_REGIONS"],
                   "podcast_dialog": ["SOURCES"], "progress": ["BATCH_PREFIX"], "dialogs": ["SUPPORT_TIERS"],
+                  "cover_dialog": ["WEB_SEARCHES"],
                   "theme": ["THEMES"],
                   "video_convert": ["VIDEO_KINDS", "VIDEO_MODE_LABELS", "VIDEO_FIT_MODES", "SUBTITLE_SIZES",
                                     "_WINDOWS_FONTS", "_MAC_FONTS", "_LINUX_FONTS"]}

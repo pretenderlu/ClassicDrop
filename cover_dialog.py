@@ -1,12 +1,16 @@
 """Modal dialogs for single-album online cover search and batch missing-cover fetching."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import io
 from queue import Empty, Queue
+import re
 from threading import Event, Thread
 import tkinter as tk
 from tkinter import messagebox, ttk
+from urllib.parse import quote
+import webbrowser
 
-from PIL import ImageTk
+from PIL import Image, ImageGrab, ImageTk
 
 import diagnostics
 from music_import import cover_size, thumbnail
@@ -54,6 +58,50 @@ def _region_code(label):
     return next((code for code, name in _REGION_ITEMS if tr(name) == label), online_covers.DEFAULT_COVER_REGION)
 
 
+# Album search pages to open in the browser, for covers the public catalogs don't have. Both sites show search
+# results only to signed-in users. The user copies a cover there and pastes it back; ClassicDrop never calls them.
+WEB_SEARCHES = (
+    ("QQ 音乐", "https://y.qq.com/n/ryqq/search?w={query}&t=album"),
+    ("网易云音乐", "https://music.163.com/#/search/m/?s={query}&type=10"),
+)
+_PASTED = "pasted:"  # cover_url prefix of a pasted image; its bytes stay in the dialog
+_IMAGE_ADDRESS = re.compile(r"https?://\S+", re.I)
+_SHARP_SIDE = 320  # the largest cover an iPod shows
+
+
+def _is_pasted(cand):
+    return cand.cover_url.startswith(_PASTED)
+
+
+def _read_clipboard(widget):
+    """A cover the clipboard holds: ("image", Pillow image), ("url", image address) or None."""
+    try:
+        grabbed = ImageGrab.grabclipboard()
+    except Exception:
+        grabbed = None
+    if isinstance(grabbed, Image.Image):
+        return "image", grabbed
+    try:
+        text = widget.clipboard_get().strip()
+    except tk.TclError:
+        return None
+    return ("url", text) if _IMAGE_ADDRESS.fullmatch(text) else None
+
+
+def _image_bytes(image):
+    """Encode a pasted bitmap as a cover: JPEG, or PNG when it has real transparency."""
+    if image.mode == "RGBA":
+        low, high = image.getchannel("A").getextrema()
+        if low == high:  # Windows bitmaps often carry an alpha channel nobody filled in
+            image = image.convert("RGB")
+    buffer = io.BytesIO()
+    if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+        image.save(buffer, format="PNG")
+    else:
+        image.convert("RGB").save(buffer, format="JPEG", quality=95)
+    return buffer.getvalue()
+
+
 class CoverSearchDialog(tk.Toplevel):
     """Search Apple Music / Deezer / MusicBrainz for one album's cover and metadata."""
 
@@ -80,6 +128,8 @@ class CoverSearchDialog(tk.Toplevel):
         self.selected_index = -1
         self.cards = []
         self.photos = {}
+        self.pasted = {}
+        self.paste_count = 0
         self.downloading = False
         self.searching = False
         self.search_gen = 0
@@ -164,8 +214,21 @@ class CoverSearchDialog(tk.Toplevel):
         self.clear_fields_button = ttk.Button(search_row, text=tr("清空"), command=self.clear_fields)
         self.clear_fields_button.grid(row=1, column=5, pady=px(2, 0))
 
-        tk.Label(top, textvariable=self.status_var, bg=theme.BAR, fg=theme.MUTED, anchor="w",
-                 font=(theme.FONT, 9)).grid(row=1, sticky="ew", pady=px(6, 0))
+        status_row = tk.Frame(top, bg=theme.BAR)
+        status_row.grid(row=1, sticky="ew", pady=px(6, 0))
+        status_row.columnconfigure(0, weight=1)
+        status = tk.Label(status_row, textvariable=self.status_var, bg=theme.BAR, fg=theme.MUTED, anchor="w",
+                          justify="left", font=(theme.FONT, 9))
+        status.grid(row=0, column=0, sticky="ew")
+        status.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(e.width - 2, 40)))
+        self.web_menu = tk.Menu(self, tearoff=False)
+        for name, address in WEB_SEARCHES:
+            self.web_menu.add_command(label=tr("{site}（需登录）", site=tr(name)),
+                                      command=lambda a=address: self.open_web_search(a))
+        self.web_button = ttk.Button(status_row, text=tr("网页搜索 ▾"), command=self.web_search_menu)
+        self.web_button.grid(row=0, column=1, sticky="ne", padx=px(8, 5))
+        self.paste_button = ttk.Button(status_row, text=tr("粘贴图片"), command=self.paste_image)
+        self.paste_button.grid(row=0, column=2, sticky="ne")
 
         body = tk.Frame(self, bg=theme.SURFACE, padx=px(12), pady=px(10))
         body.grid(row=1, sticky="nsew")
@@ -267,6 +330,68 @@ class CoverSearchDialog(tk.Toplevel):
 
         Thread(target=worker, daemon=True).start()
 
+    def web_search_menu(self):
+        button = self.web_button
+        self.web_menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
+    def open_web_search(self, address):
+        query = self._composed_query()
+        if not query:
+            self.status_var.set(tr("请至少输入歌手、专辑名或歌名中的一项再搜索。"))
+            self.album_entry.focus_set()
+            return
+        webbrowser.open(address.format(query=quote(query)), new=2)
+        self.status_var.set(tr("已在浏览器打开搜索页。要先在网页上登录，登录后才会显示搜索结果。找到封面后右键选「复制图片地址」或「复制图片」，再回来点「粘贴图片」。"))
+
+    def paste_image(self):
+        if self.downloading:
+            return
+        clip = _read_clipboard(self)
+        if clip is None:
+            self.status_var.set(tr("剪贴板里没有图片或图片地址。在网页上右键封面，选「复制图片地址」或「复制图片」，再点「粘贴图片」。"))
+            return
+        kind, value = clip
+        if kind == "image":
+            try:
+                data = _image_bytes(value)
+                cover_size(data)
+            except Exception as exc:
+                self.status_var.set(tr("粘贴的图片无法使用：{value}", value=diagnostics.friendly_error(exc)))
+                return
+            self._show_pasted(data, tr("剪贴板图片"))
+            return
+        self.status_var.set(tr("正在下载粘贴的图片…"))
+        gen = self.search_gen
+        messages, cancelled = self.messages, self.cancelled
+
+        def worker():
+            try:
+                data = online_covers.download_pasted_image(value)
+                if not cancelled.is_set():
+                    messages.put(("pasted", gen, data, online_covers.image_source_name(value)))
+            except Exception as exc:
+                if not cancelled.is_set():
+                    messages.put(("paste_error", gen, diagnostics.friendly_error(exc)))
+
+        Thread(target=worker, daemon=True).start()
+
+    def _show_pasted(self, data, source):
+        """Show a pasted image as the only, selected card. It applies like a search result, without metadata."""
+        width, height = cover_size(data)
+        self.paste_count += 1
+        key = f"{_PASTED}{self.paste_count}"
+        self.pasted = {key: data}
+        self.search_gen += 1
+        self.searching = False
+        self.search_button.configure(state="normal")
+        self._show_candidates([online_covers.AlbumCandidate(source=source, album="", artist="", cover_url=key,
+                                                            score=100.0)])
+        if min(width, height) < _SHARP_SIDE:
+            self.status_var.set(tr("已粘贴 {width}×{height} 的图片，尺寸偏小，在 iPod 上可能不清晰。改为复制图片地址再粘贴，QQ 音乐和网易云音乐的图片会自动换成大图。",
+                                   width=width, height=height))
+        else:
+            self.status_var.set(tr("已粘贴 {width}×{height} 的图片，点「使用所选封面」使用它。", width=width, height=height))
+
     def _clear_cards(self, placeholder=""):
         for child in self.cards_frame.winfo_children():
             child.destroy()
@@ -300,13 +425,18 @@ class CoverSearchDialog(tk.Toplevel):
             center = thumb_side // 2 + 1
             canvas.create_text(center, center, text="…", fill=theme.MUTED, font=(theme.FONT, 9))
 
-            title_lbl = tk.Label(card, text=cand.album, bg=theme.SURFACE, fg=theme.NAVY, anchor="w",
+            title, info = cand.album, cand.summary
+            badge_text = tr("推荐匹配") if cand.score >= online_covers.AUTO_SELECT_SCORE else ""
+            if _is_pasted(cand):
+                width, height = cover_size(self.pasted[cand.cover_url])
+                title, info = tr("粘贴的图片"), f"{cand.source} · {width}×{height}"
+                badge_text = tr("尺寸偏小") if min(width, height) < _SHARP_SIDE else ""
+            title_lbl = tk.Label(card, text=title, bg=theme.SURFACE, fg=theme.NAVY, anchor="w",
                                  justify="left", font=(theme.FONT, 10, "bold"))
             title_lbl.grid(row=0, column=1, sticky="ew")
-            info_lbl = tk.Label(card, text=cand.summary, bg=theme.SURFACE, fg=theme.MUTED, anchor="w",
+            info_lbl = tk.Label(card, text=info, bg=theme.SURFACE, fg=theme.MUTED, anchor="w",
                                 justify="left", font=(theme.FONT, 9))
             info_lbl.grid(row=1, column=1, sticky="ew", pady=px(2, 0))
-            badge_text = tr("推荐匹配") if cand.score >= online_covers.AUTO_SELECT_SCORE else ""
             badge_lbl = tk.Label(card, text=badge_text, bg=theme.SURFACE,
                                  fg=theme.BLUE if badge_text else theme.MUTED,
                                  anchor="w", font=(theme.FONT, 8))
@@ -326,13 +456,14 @@ class CoverSearchDialog(tk.Toplevel):
     def _load_thumbnails(self, gen, hits):
         messages, cancelled = self.messages, self.cancelled
         side = self.px(64)
+        pasted = dict(self.pasted)
 
         def worker():
             def fetch_one(idx, url):
                 if cancelled.is_set() or not url:
                     return
                 try:
-                    data = online_covers.download_image(url)
+                    data = pasted.get(url) or online_covers.download_image(url)
                     img = thumbnail(data, side)
                     if not cancelled.is_set():
                         messages.put(("thumb", gen, idx, img))
@@ -357,6 +488,9 @@ class CoverSearchDialog(tk.Toplevel):
             card.configure(bg=bg, highlightbackground=border)
             for lbl in (title_lbl, info_lbl, badge_lbl):
                 lbl.configure(bg=bg)
+        # A pasted image has no artist or album to fill in.
+        pasted = idx < len(self.candidates) and _is_pasted(self.candidates[idx])
+        self.meta_check.configure(state="disabled" if pasted else "normal")
         if not self.downloading:
             self.apply_button.configure(state="normal")
 
@@ -367,8 +501,11 @@ class CoverSearchDialog(tk.Toplevel):
         self.downloading = True
         self.apply_button.configure(state="disabled")
         self.search_button.configure(state="disabled")
-        self.status_var.set(tr("正在下载高清封面 · {album}…", album=cand.album))
         gen = self.search_gen
+        if _is_pasted(cand):
+            self.messages.put(("downloaded", gen, cand, self.pasted[cand.cover_url]))
+            return
+        self.status_var.set(tr("正在下载高清封面 · {album}…", album=cand.album))
         messages, cancelled = self.messages, self.cancelled
 
         def worker():
@@ -423,6 +560,10 @@ class CoverSearchDialog(tk.Toplevel):
                     self._close()
                     self.on_apply(data, cand, apply_meta)
                     return
+                elif kind == "pasted":
+                    self._show_pasted(msg[2], msg[3])
+                elif kind == "paste_error":
+                    self.status_var.set(tr("粘贴的图片无法使用：{value}", value=msg[2]))
                 elif kind == "download_error":
                     self.downloading = False
                     self.search_button.configure(state="normal")
@@ -737,7 +878,9 @@ class BatchCoverDialog(tk.Toplevel):
             canvas.create_image(center, center, image=photo)
         else:
             canvas.create_text(center, center, text=tr("有图") if cand else tr("未命中"), fill=theme.MUTED, font=(theme.FONT, 8))
-        if cand is not None:
+        if cand is not None and _is_pasted(cand):
+            row["info_lbl"].configure(text=tr("已选用：{summary}", summary=cand.summary), fg=theme.MUTED)
+        elif cand is not None:
             hint = "" if cand.score >= online_covers.AUTO_SELECT_SCORE else tr("（低置信度，请确认）")
             row["info_lbl"].configure(text=tr("匹配：{album} · {summary}{hint}", album=cand.album, summary=cand.summary, hint=hint), fg=theme.MUTED)
 

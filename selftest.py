@@ -126,11 +126,12 @@ def self_test(output):
         import sys
         if getattr(sys, "frozen", False):
             folder = Path(sys._MEIPASS) / "licenses"
-            wanted = [folder / name for name in ("LICENSE", "COPYING.md", "PATCHES.md", "calcHashAB.NOTICE")]
+            wanted = [folder / name for name in ("LICENSE", "COPYING.md", "PATCHES.md", "calcHashAB.NOTICE",
+                                                         "OpenCC-LICENSE.txt")]
         else:
             root = Path(__file__).resolve().parent
             wanted = [root / "LICENSE", root / "vendor/COPYING.md", root / "vendor/PATCHES.md",
-                      root / "vendor/iPodDB/iTunesDB/writer/calcHashAB.NOTICE"]
+                      root / "vendor/iPodDB/iTunesDB/writer/calcHashAB.NOTICE", root / "licenses/OpenCC-LICENSE.txt"]
         missing = [path.name for path in wanted if not path.is_file()]
         if missing:
             raise ValueError(tr("缺少许可文件：") + tr("、").join(missing))

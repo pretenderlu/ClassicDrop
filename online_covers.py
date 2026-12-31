@@ -9,11 +9,12 @@ import re
 from threading import Lock
 import unicodedata
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 import diagnostics
 from music_import import cover_size
+import opencc_chars
 import updates
 from version import __version__
 from i18n import tr
@@ -75,6 +76,22 @@ _CJK = re.compile(r"[\u3400-\u9fff\uac00-\ud7af]")
 _SPAM_WORDS = ("karaoke", "tribute", "lullaby", "ringtone", "piano cover", "instrumental cover",
                "karaoke version", "伴奏", "铃声", "翻唱")
 _LIVE_WORDS = ("(live", "[live", "live at", "live in", "演唱会", "演唱會", "in concert")
+
+
+
+def _char_map(pairs):
+    return {ord(pairs[i]): pairs[i + 1] for i in range(0, len(pairs), 2)}
+
+
+# 简体/繁體 character tables from OpenCC (see opencc_chars.py). _TO_SIMPLIFIED folds every 繁體 character for
+# matching. _TO_SIMPLIFIED_SAFE leaves out the characters 简体 text uses too (乾, 於…), so it can rewrite names.
+_TO_TRADITIONAL = _char_map(opencc_chars.S2T)
+_TO_SIMPLIFIED = _char_map(opencc_chars.T2S)
+_TO_SIMPLIFIED_SAFE = {code: ch for code, ch in _TO_SIMPLIFIED.items() if chr(code) not in opencc_chars.T2S_SHARED}
+_SIMPLIFIED_ONLY = frozenset(_TO_TRADITIONAL).difference(map(ord, opencc_chars.S2T_SHARED))
+_TRADITIONAL_ONLY = frozenset(_TO_SIMPLIFIED_SAFE)
+
+_QQ_COVER = re.compile(r"(/music/photo_new/T002R)\d+x\d+(M000)", re.I)
 
 _CACHE_LOCK = Lock()
 _IMAGE_CACHE: OrderedDict[str, bytes] = OrderedDict()
@@ -165,7 +182,32 @@ def default_query(artist="", album="", title=""):
 
 
 def _norm(text):
-    return _NON_WORD.sub("", unicodedata.normalize("NFKC", (text or "")).casefold())
+    folded = unicodedata.normalize("NFKC", text or "").casefold().translate(_TO_SIMPLIFIED)
+    return _NON_WORD.sub("", folded)
+
+
+def _chinese_script(text):
+    """'hans' or 'hant' when the text has characters only that script uses and none only the other uses, else ''."""
+    codes = set(map(ord, text or ""))
+    hans = not codes.isdisjoint(_SIMPLIFIED_ONLY)
+    hant = not codes.isdisjoint(_TRADITIONAL_ONLY)
+    return "" if hans == hant else ("hans" if hans else "hant")
+
+
+def _other_script(text):
+    """The text written in the other Chinese script, or "" when that changes nothing or the text is Japanese."""
+    if not text or _KANA.search(text) or not _CJK.search(text):
+        return ""
+    variant = text.translate(_TO_SIMPLIFIED if _chinese_script(text) == "hant" else _TO_TRADITIONAL)
+    return "" if variant == text else variant
+
+
+def _in_simplified(candidate):
+    """The candidate with the 繁體-only characters of its names in 简体. Names with kana stay as they are."""
+    def convert(text):
+        return text if not text or _KANA.search(text) else text.translate(_TO_SIMPLIFIED_SAFE)
+    return replace(candidate, album=convert(candidate.album), artist=convert(candidate.artist),
+                   track_name=convert(candidate.track_name))
 
 
 def _allowed_image_url(url):
@@ -424,30 +466,40 @@ def search_albums(query="", *, artist="", album="", title="", limit=10, include_
     search_songs = (not clean_text(album)) or (include_songs and bool(song_query))
 
     primary_limit = 10 if preferred_country else 8
-    tasks = [
-        ("iTunes-" + code, lambda c=code, lim=(primary_limit if idx == 0 else 6): _search_itunes(
-            primary, country=c, entity="album", limit=lim))
-        for idx, code in enumerate(countries)
-    ]
-    tasks.append(("Deezer", lambda: _search_deezer(primary, limit=8)))
-    if search_songs:
-        sq = song_query or primary
-        tasks.append(("iTunes-song", lambda c=countries[0], q=sq: _search_itunes(q, country=c, entity="song", limit=8)))
-        tasks.append(("Deezer-track", lambda q=sq: _search_deezer_tracks(q, limit=6)))
 
-    raw_hits = []
-    errors = []
-    succeeded = 0
-    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-        futures = {pool.submit(fn): name for name, fn in tasks}
-        for fut in as_completed(futures):
-            name = futures[fut]
-            try:
-                raw_hits.extend(fut.result())
-                succeeded += 1
-            except (OSError, ValueError, HTTPError, URLError) as exc:
-                diagnostics.log.info("在线封面检索 %s 失败：%s", name, exc)
-                errors.append(exc)
+    def catalog_tasks(text, song_text):
+        tasks = []
+        if text:
+            tasks += [
+                ("iTunes-" + code, lambda c=code, lim=(primary_limit if idx == 0 else 6), q=text: _search_itunes(
+                    q, country=c, entity="album", limit=lim))
+                for idx, code in enumerate(countries)
+            ]
+            tasks.append(("Deezer", lambda q=text: _search_deezer(q, limit=8)))
+        if search_songs and song_text:
+            tasks.append(("iTunes-song", lambda c=countries[0], q=song_text: _search_itunes(
+                q, country=c, entity="song", limit=8)))
+            tasks.append(("Deezer-track", lambda q=song_text: _search_deezer_tracks(q, limit=6)))
+        return tasks
+
+    def score_all(hits):
+        return [
+            replace(cand, score=_score_candidate(
+                cand, rank, query=primary, artist=artist, album=album, title=title,
+                preferred_country=preferred_country,
+            ))
+            for rank, cand in hits
+        ]
+
+    song_text = song_query or primary
+    raw_hits, errors, succeeded = _run_searches(catalog_tasks(primary, song_text))
+
+    # The catalogs don't match 简体 with 繁體, so search once more in the other script when nothing matched well.
+    if succeeded and all(c.score < AUTO_SELECT_SCORE for c in score_all(raw_hits)):
+        hits, failures, answered = _run_searches(catalog_tasks(_other_script(primary), _other_script(song_text)))
+        raw_hits += hits
+        errors += failures
+        succeeded += answered
 
     # Fallback to MusicBrainz + Cover Art Archive when primary catalogs found fewer than 2 hits.
     if len(raw_hits) < 2:
@@ -461,13 +513,7 @@ def search_albums(query="", *, artist="", album="", title="", limit=10, include_
     if not succeeded and errors:
         raise CoverSearchError(diagnostics.friendly_error(errors[0])) from errors[0]
 
-    scored = [
-        replace(cand, score=_score_candidate(
-            cand, rank, query=primary, artist=artist, album=album, title=title,
-            preferred_country=preferred_country,
-        ))
-        for rank, cand in raw_hits
-    ]
+    scored = score_all(raw_hits)
     scored.sort(key=lambda c: (
         -c.score,
         bool(preferred_country and c.country != preferred_country),
@@ -496,7 +542,28 @@ def search_albums(query="", *, artist="", album="", title="", limit=10, include_
         unique.append(cand)
         if len(unique) >= limit:
             break
+    # Results follow the script of what was typed: a 简体 search shows (and fills in) 简体 names.
+    if _chinese_script(" ".join((primary, song_query, artist, album, title))) == "hans":
+        unique = [_in_simplified(cand) for cand in unique]
     return unique
+
+
+def _run_searches(tasks):
+    """Run catalog searches in parallel and return (hits, errors, number of searches that answered)."""
+    hits, errors, answered = [], [], 0
+    if not tasks:
+        return hits, errors, answered
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futures = {pool.submit(fn): name for name, fn in tasks}
+        for fut in as_completed(futures):
+            name = futures[fut]
+            try:
+                hits.extend(fut.result())
+                answered += 1
+            except (OSError, ValueError, HTTPError, URLError) as exc:
+                diagnostics.log.info("在线封面检索 %s 失败：%s", name, exc)
+                errors.append(exc)
+    return hits, errors, answered
 
 
 def download_image(url):
@@ -519,6 +586,52 @@ def download_image(url):
         while len(_IMAGE_CACHE) > MAX_CACHE_ITEMS:
             _IMAGE_CACHE.popitem(last=False)
     return data
+
+
+def image_source_name(url):
+    """What to call the site a pasted image address points to."""
+    host = (urlparse(url).hostname or "").lower()
+    if host in ("y.gtimg.cn", "y.qq.com"):
+        return tr("QQ 音乐")
+    if host.endswith(".music.126.net"):
+        return tr("网易云音乐")
+    return host
+
+
+def _larger_cover_url(url):
+    """QQ 音乐 and 网易云音乐 pages show small thumbnails. The same addresses also serve an 800×800 cover."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host in ("y.gtimg.cn", "y.qq.com") and _QQ_COVER.search(parsed.path):
+        return parsed._replace(scheme="https", path=_QQ_COVER.sub(r"\g<1>800x800\g<2>", parsed.path)).geturl()
+    if host.endswith(".music.126.net"):
+        query = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key != "param"]
+        return parsed._replace(scheme="https", query=urlencode(query + [("param", "800y800")])).geturl()
+    return url
+
+
+def download_pasted_image(url):
+    """Download an image from an address the user pasted. Unlike search results, any http(s) host is allowed,
+    since the user chose it. Known QQ 音乐 and 网易云音乐 thumbnails are fetched at 800×800 first."""
+    url = (url or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(tr("图片地址要以 http:// 或 https:// 开头。"))
+
+    def fetch(address):
+        data, final_url = _http_get(address, accept="image/*", timeout=IMAGE_TIMEOUT, max_bytes=MAX_IMAGE_BYTES)
+        if urlparse(final_url).scheme not in ("http", "https"):
+            raise ValueError(tr("封面图片跳转到了不受支持的地址。"))
+        cover_size(data)
+        return data
+
+    larger = _larger_cover_url(url)
+    if larger != url:
+        try:
+            return fetch(larger)
+        except Exception as exc:
+            diagnostics.log.info("粘贴的图片地址取大图失败，改用原地址：%s", exc)
+    return fetch(url)
 
 
 def clear_cache():
